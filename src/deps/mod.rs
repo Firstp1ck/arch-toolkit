@@ -62,6 +62,36 @@
 //! assert!(data.depends.contains(&"glibc".to_string()));
 //! ```
 //!
+//! ## Dependencies of One Split-Package Output
+//!
+//! `parse_srcinfo_deps_for` applies makepkg's rules for one `pkgname` section and one
+//! architecture: a field set in the output replaces the pkgbase value, and `makedepends` /
+//! `checkdepends` always come from pkgbase.
+//!
+//! ```
+//! use arch_toolkit::deps::parse_srcinfo_deps_for;
+//!
+//! let srcinfo = "pkgbase = suite
+//! \tmakedepends = cmake
+//! \tdepends = glibc
+//! \tdepends_x86_64 = libx86
+//!
+//! pkgname = suite-cli
+//!
+//! pkgname = suite-gui
+//! \tdepends = glibc
+//! \tdepends = qt6-base
+//! ";
+//!
+//! let cli = parse_srcinfo_deps_for(srcinfo, "suite-cli", "x86_64").unwrap_or_default();
+//! assert_eq!(cli.depends, ["glibc", "libx86"]);
+//! assert_eq!(cli.makedepends, ["cmake"]);
+//!
+//! let gui = parse_srcinfo_deps_for(srcinfo, "suite-gui", "x86_64").unwrap_or_default();
+//! assert_eq!(gui.depends, ["glibc", "qt6-base"]);
+//! assert!(parse_srcinfo_deps_for(srcinfo, "missing", "x86_64").is_none());
+//! ```
+//!
 //! ## Parsing PKGBUILD Files
 //!
 //! ```no_run
