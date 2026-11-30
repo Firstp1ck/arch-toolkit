@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DependencyGraphResolution::render_tree` prints a node's dependencies only once; later occurrences appear as `name (*)`. Output for trees and cycles is unchanged. Rendering is iterative and no longer overflows the stack on deep graphs.
 - `ResolverConfig.max_depth` documentation: neither `resolve` nor `resolve_graph` reads it; use `DependencyGraphConfig::max_depth`.
 - New optional Unix dependency `rustix` (enabled by the `deps` and `index` features) to kill a timed-out tool's whole process group. `Cargo.lock` reuses the existing 1.1.x entry.
+- Random jitter (0-500 ms) is now added only while the archlinux.org backoff is raised, not to every rate-limited request. Bursts of AUR requests are spaced exactly 500 ms apart.
+- AUR operations wait between retries for the larger of the policy delay and the remaining server-requested cooldown; the public `retry_with_policy` is unchanged. Timeouts, connection errors and 5xx other than 503 with `Retry-After` no longer change the shared backoff.
 
 ### Deprecated
 
@@ -76,6 +78,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `save_to_disk` replaces the file atomically (temp file + rename in the same directory) when it can create the temp file, writes through symlinks, keeps file permissions, and on a failure in the atomic path leaves the previous file intact. In a read-only directory or for a dangling symlink it keeps 0.3.0's in-place write.
 - The archweb API fallback of `fetch_official_index_async` (used when pacman is unavailable) now queries the repository names archweb accepts. It returns an error instead of an empty index when archweb rejects the query, and it caps the response size and page count.
 - `search_official` lowercases the query once per search.
+- AUR operations now honor `Retry-After` (delay-seconds) on HTTP 429 and 503. The shared archlinux.org backoff is raised on 429 (doubling when no header is sent) and on 503 with `Retry-After`. It is reset only after a successful (2xx) response, and the next request waits out the cooldown, counted from the throttling response. Previously the header was discarded and any response, including the 429 itself, reset the backoff.
+- The shared archlinux.org rate limiter now keeps at least 500 ms between request starts. Previously the timestamp was taken before the wait, so every second queued request was sent immediately. The PKGBUILD limiter keeps its 200 ms spacing the same way, also under concurrent calls.
+- `pkgbuild()` now uses the client's configured timeout instead of a hard-coded 10 seconds. Clients with the default 30 s timeout wait up to 30 s; call `ArchClientBuilder::timeout(Duration::from_secs(10))` to keep the old limit.
+- Health checks read at most 64 KiB of the response body, include the body in the reported latency, and report a body that stalls past the timeout as `Timeout` instead of `Degraded`.
 
 ### Security
 
