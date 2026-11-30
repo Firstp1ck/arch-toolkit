@@ -1431,6 +1431,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "reaches aur.archlinux.org; run manually with --ignored"]
     async fn test_health_check_integration() {
         // Integration test - requires network
         let client = ArchClient::new().expect("client creation should succeed");
@@ -1446,6 +1447,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "reaches aur.archlinux.org; run manually with --ignored"]
     async fn test_health_status_integration() {
         // Integration test - requires network
         let client = ArchClient::new().expect("client creation should succeed");

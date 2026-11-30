@@ -724,132 +724,94 @@ pub async fn fetch_official_index_with_async(
         })?
 }
 
-/// What: Fetch official packages from Arch Packages API.
+/// archweb package search endpoint.
+#[cfg(feature = "aur")]
+const ARCHWEB_SEARCH_URL: &str = "https://archlinux.org/packages/search/json/";
+
+/// (pacman repository name, archweb `repo` filter value). archweb rejects lowercase values with
+/// `valid: false` (checked live 2026-11-30, D7).
+#[cfg(feature = "aur")]
+const ARCHWEB_REPOS: [(&str, &str); 3] = [
+    ("core", "Core"),
+    ("extra", "Extra"),
+    ("multilib", "Multilib"),
+];
+
+/// Architectures queried per repository.
+#[cfg(feature = "aur")]
+const ARCHWEB_ARCHS: [&str; 2] = ["x86_64", "any"];
+
+/// Results per archweb page (the API maximum).
+#[cfg(feature = "aur")]
+const ARCHWEB_PAGE_LIMIT: &str = "250";
+
+/// Most pages accepted per repository and architecture (`extra`/`x86_64` is about 60 today).
+#[cfg(feature = "aur")]
+const MAX_ARCHWEB_PAGES: u64 = 200;
+
+/// Largest accepted page body; one 250-result page is well under 1 MiB.
+#[cfg(feature = "aur")]
+const MAX_ARCHWEB_PAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// What: Fetch official packages from the archweb package search API.
 ///
 /// Inputs:
-/// - `client`: HTTP client for making requests (must have `aur` feature enabled).
+/// - `client`: HTTP client (requires the `aur` feature).
 ///
 /// Output:
-/// - `Ok(OfficialIndex)` with packages from API, deduplicated and indexed.
+/// - `Ok(OfficialIndex)` with packages from the API, deduplicated and indexed.
 /// - `Err` if API requests fail or responses cannot be parsed.
 ///
 /// Details:
-/// - Fetches from `https://archlinux.org/packages/search/json/` endpoint.
-/// - Paginates through all results for each repository (core, extra, multilib).
-/// - Parses JSON response structure with package metadata.
-/// - Uses rate limiting via `rate_limit_archlinux()`.
-/// - Deduplicates packages by `(repo, name)` tuple.
-/// - Rebuilds name index after fetching.
+/// - Queries `https://archlinux.org/packages/search/json/` for core, extra and multilib; see
+///   [`fetch_via_api_from`].
 ///
 /// # Errors
 ///
-/// - Returns `Err(ArchToolkitError::Parse)` if HTTP requests fail or response structure is invalid.
-/// - Returns `Err(ArchToolkitError::Json)` if JSON parsing fails.
+/// - Returns `Err(ArchToolkitError::Parse)` if HTTP requests fail, archweb rejects the query,
+///   the page count exceeds the cap, or the response structure is invalid.
+/// - Returns `Err(ArchToolkitError::InputTooLong)` for an oversized page.
 #[cfg(feature = "aur")]
 async fn fetch_via_api(client: &ArchClient) -> Result<OfficialIndex> {
-    let repos = ["core", "extra", "multilib"];
-    let archs = ["x86_64", "any"];
-    let limit = 250; // API limit per page
+    fetch_via_api_from(
+        client.http_client(),
+        ARCHWEB_SEARCH_URL,
+        &ARCHWEB_REPOS,
+        &ARCHWEB_ARCHS,
+    )
+    .await
+}
+
+/// What: Fetch official packages from an archweb-compatible search endpoint.
+///
+/// Inputs:
+/// - `http`: HTTP client.
+/// - `search_url`: Search endpoint URL.
+/// - `repos`: `(pacman repository name, archweb repo filter)` pairs.
+/// - `archs`: Architectures to query.
+///
+/// Output:
+/// - `Ok(OfficialIndex)` sorted and deduplicated by `(repo, name)`, with the name index built.
+///
+/// Details:
+/// - Paginates per repository and architecture with rate limiting, bounded page bodies and a
+///   page-count cap. `valid: false` (rejected filter) is an error instead of an empty result.
+///   Packages carry the pacman repository name.
+///
+/// # Errors
+///
+/// Same as [`fetch_via_api`].
+#[cfg(feature = "aur")]
+async fn fetch_via_api_from(
+    http: &reqwest::Client,
+    search_url: &str,
+    repos: &[(&str, &str)],
+    archs: &[&str],
+) -> Result<OfficialIndex> {
     let mut pkgs = Vec::new();
-
-    for repo in &repos {
-        for arch in &archs {
-            let mut page = 1;
-            let mut has_more = true;
-
-            while has_more {
-                let url = format!(
-                    "https://archlinux.org/packages/search/json/?repo={repo}&arch={arch}&limit={limit}&page={page}"
-                );
-
-                tracing::debug!(
-                    repo = repo,
-                    arch = arch,
-                    page = page,
-                    "Fetching package page from API"
-                );
-
-                // Apply rate limiting
-                let _permit = rate_limit_archlinux().await;
-
-                let response = client.http_client().get(&url).send().await.map_err(|e| {
-                    ArchToolkitError::Parse(format!(
-                        "Failed to fetch packages from API (repo={repo}, arch={arch}, page={page}): {e}"
-                    ))
-                })?;
-
-                let status = response.status();
-                if !status.is_success() {
-                    return Err(ArchToolkitError::Parse(format!(
-                        "API returned error status {status} for repo={repo}, arch={arch}, page={page}"
-                    )));
-                }
-
-                let json: serde_json::Value = response.json().await.map_err(|e| {
-                    ArchToolkitError::Parse(format!("Failed to parse JSON response: {e}"))
-                })?;
-
-                // Parse results array
-                let results = json
-                    .get("results")
-                    .and_then(|v| v.as_array())
-                    .ok_or_else(|| {
-                        ArchToolkitError::Parse(format!(
-                            "Invalid API response: missing 'results' array for repo={repo}, arch={arch}, page={page}"
-                        ))
-                    })?;
-
-                for result in results {
-                    let pkgname =
-                        result
-                            .get("pkgname")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| {
-                                ArchToolkitError::Parse(
-                                    "Invalid API response: missing 'pkgname' field".to_string(),
-                                )
-                            })?;
-
-                    let repo_name = result.get("repo").and_then(|v| v.as_str()).unwrap_or(repo);
-
-                    let arch_name = result.get("arch").and_then(|v| v.as_str()).unwrap_or(arch);
-
-                    let version = result
-                        .get("pkgver")
-                        .and_then(|v| v.as_str())
-                        .map(|v| {
-                            let rel = result.get("pkgrel").and_then(|r| r.as_str()).unwrap_or("");
-                            if rel.is_empty() {
-                                v.to_string()
-                            } else {
-                                format!("{v}-{rel}")
-                            }
-                        })
-                        .unwrap_or_default();
-
-                    let description = result
-                        .get("pkgdesc")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-
-                    pkgs.push(OfficialPackage {
-                        name: pkgname.to_string(),
-                        repo: repo_name.to_string(),
-                        arch: arch_name.to_string(),
-                        version,
-                        description,
-                    });
-                }
-
-                // Check if there are more pages
-                let num_pages = json
-                    .get("num_pages")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(1);
-                has_more = page < num_pages;
-                page += 1;
-            }
+    for &repo in repos {
+        for &arch in archs {
+            fetch_archweb_repo(http, search_url, repo, arch, &mut pkgs).await?;
         }
     }
 
@@ -865,6 +827,168 @@ async fn fetch_via_api(client: &ArchClient) -> Result<OfficialIndex> {
 
     tracing::debug!("Fetched {} packages via API", index.pkgs.len());
     Ok(index)
+}
+
+/// What: Fetch every page of one repository and architecture.
+///
+/// Inputs:
+/// - `http`, `search_url`: Client and endpoint.
+/// - `repo`: `(pacman name, archweb filter)`.
+/// - `arch`: Architecture.
+/// - `pkgs`: Output list.
+///
+/// Output:
+/// - Appends the packages; `Err` on the first failed page.
+///
+/// Details:
+/// - The page count from page 1 is checked against [`MAX_ARCHWEB_PAGES`] before page 2.
+#[cfg(feature = "aur")]
+async fn fetch_archweb_repo(
+    http: &reqwest::Client,
+    search_url: &str,
+    repo: (&str, &str),
+    arch: &str,
+    pkgs: &mut Vec<OfficialPackage>,
+) -> Result<()> {
+    let (pacman_repo, repo_filter) = repo;
+    let mut page: u64 = 1;
+    loop {
+        let json = fetch_archweb_page(http, search_url, repo_filter, arch, page).await?;
+        push_archweb_results(&json, pacman_repo, arch, page, pkgs)?;
+        let num_pages = json
+            .get("num_pages")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1);
+        if num_pages > MAX_ARCHWEB_PAGES {
+            return Err(ArchToolkitError::Parse(format!(
+                "archweb reported {num_pages} pages for repo={repo_filter} arch={arch}; refusing more than {MAX_ARCHWEB_PAGES} pages"
+            )));
+        }
+        if page >= num_pages {
+            return Ok(());
+        }
+        page += 1;
+    }
+}
+
+/// What: Request and decode one archweb search page.
+///
+/// Inputs:
+/// - `http`, `search_url`: Client and endpoint.
+/// - `repo_filter`: archweb `repo` filter value.
+/// - `arch`: Architecture.
+/// - `page`: 1-based page number.
+///
+/// Output:
+/// - The page's JSON value.
+///
+/// Details:
+/// - Holds the archlinux.org rate-limit permit for the request. A body above
+///   [`MAX_ARCHWEB_PAGE_BYTES`] is refused; `valid: false` is an error naming the request URL.
+#[cfg(feature = "aur")]
+async fn fetch_archweb_page(
+    http: &reqwest::Client,
+    search_url: &str,
+    repo_filter: &str,
+    arch: &str,
+    page: u64,
+) -> Result<serde_json::Value> {
+    tracing::debug!(
+        repo = %repo_filter,
+        arch = %arch,
+        page,
+        "Fetching package page from API"
+    );
+    let _permit = rate_limit_archlinux().await;
+    let mut request_url = reqwest::Url::parse(search_url).map_err(|e| {
+        ArchToolkitError::Parse(format!("invalid archweb search URL {search_url}: {e}"))
+    })?;
+    request_url
+        .query_pairs_mut()
+        .append_pair("repo", repo_filter)
+        .append_pair("arch", arch)
+        .append_pair("limit", ARCHWEB_PAGE_LIMIT)
+        .append_pair("page", &page.to_string());
+    let response = http.get(request_url).send().await.map_err(|e| {
+        ArchToolkitError::Parse(format!(
+            "Failed to fetch packages from API (repo={repo_filter}, arch={arch}, page={page}): {e}"
+        ))
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(ArchToolkitError::Parse(format!(
+            "API returned error status {status} for repo={repo_filter}, arch={arch}, page={page}"
+        )));
+    }
+    let url = response.url().to_string();
+    let body = crate::http::read_bounded_response_text(
+        response,
+        MAX_ARCHWEB_PAGE_BYTES,
+        &format!("archweb package search (repo={repo_filter}, arch={arch}, page={page})"),
+        |e| ArchToolkitError::Parse(format!("failed to read archweb response: {e}")),
+    )
+    .await?;
+    let json: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| ArchToolkitError::Parse(format!("Failed to parse JSON response: {e}")))?;
+    if json.get("valid").and_then(serde_json::Value::as_bool) == Some(false) {
+        return Err(ArchToolkitError::Parse(format!(
+            "archweb rejected the package search for repo={repo_filter} arch={arch} ({url}); the repository filter is not accepted"
+        )));
+    }
+    Ok(json)
+}
+
+/// What: Convert one page's `results` into packages.
+///
+/// Inputs:
+/// - `json`: Page value.
+/// - `pacman_repo`: Repository name recorded on every package.
+/// - `arch`: Fallback architecture.
+/// - `page`: Page number for error messages.
+/// - `pkgs`: Output list.
+///
+/// Output:
+/// - Appends packages; `Err` when `results` or a `pkgname` is missing.
+///
+/// Details:
+/// - The repository is the pacman name whatever case archweb returns, so the index matches
+///   `pacman -Sl` naming.
+#[cfg(feature = "aur")]
+fn push_archweb_results(
+    json: &serde_json::Value,
+    pacman_repo: &str,
+    arch: &str,
+    page: u64,
+    pkgs: &mut Vec<OfficialPackage>,
+) -> Result<()> {
+    let results = json
+        .get("results")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            ArchToolkitError::Parse(format!(
+                "Invalid API response: missing 'results' array for repo={pacman_repo}, arch={arch}, page={page}"
+            ))
+        })?;
+    for result in results {
+        let field = |key: &str| result.get(key).and_then(|v| v.as_str());
+        let pkgname = field("pkgname").ok_or_else(|| {
+            ArchToolkitError::Parse("Invalid API response: missing 'pkgname' field".to_string())
+        })?;
+        let version = field("pkgver")
+            .map(|ver| match field("pkgrel").unwrap_or("") {
+                "" => ver.to_string(),
+                rel => format!("{ver}-{rel}"),
+            })
+            .unwrap_or_default();
+        pkgs.push(OfficialPackage {
+            name: pkgname.to_string(),
+            repo: pacman_repo.to_string(),
+            arch: field("arch").unwrap_or(arch).to_string(),
+            version,
+            description: field("pkgdesc").unwrap_or_default().to_string(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1566,5 +1690,206 @@ mod tests {
             classify_sl_failure("a", "error: repository \"b\" was not found.\n"),
             RepoFailureKind::CommandFailed
         );
+    }
+    /// archweb fallback tests (SON-12) against a loopback wiremock server.
+    #[cfg(feature = "aur")]
+    mod archweb_tests {
+        use super::super::fetch_via_api_from;
+        use crate::error::ArchToolkitError;
+        use crate::types::index::OfficialIndex;
+        use wiremock::matchers::{method, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        /// What: One valid archweb page (fixture B) with the given page count and package.
+        ///
+        /// Inputs:
+        /// - `num_pages`: Reported page count.
+        /// - `page`: Page number.
+        /// - `pkgname`: Package name.
+        ///
+        /// Output:
+        /// - JSON body in the archweb search format.
+        ///
+        /// Details:
+        /// - `repo` is lowercase as archweb returns it.
+        fn page_body(num_pages: u64, page: u64, pkgname: &str) -> serde_json::Value {
+            serde_json::json!({
+                "version": 2, "limit": 250, "valid": true, "num_pages": num_pages, "page": page,
+                "results": [{
+                    "pkgname": pkgname, "pkgbase": pkgname, "repo": "core", "arch": "x86_64",
+                    "pkgver": "7.1.0", "pkgrel": "1", "epoch": 0,
+                    "pkgdesc": "A library-based package manager with dependency support"
+                }]
+            })
+        }
+
+        /// What: Run the fallback against the mock server for `Core`/`x86_64`.
+        ///
+        /// Inputs:
+        /// - `server`: Mock server.
+        ///
+        /// Output:
+        /// - Fetch result.
+        ///
+        /// Details:
+        /// - None.
+        async fn fetch(server: &MockServer) -> crate::error::Result<OfficialIndex> {
+            fetch_via_api_from(
+                &reqwest::Client::new(),
+                &format!("{}/packages/search/json/", server.uri()),
+                &[("core", "Core")],
+                &["x86_64"],
+            )
+            .await
+        }
+
+        /// What: T-SON12-1, the repository filter is sent capitalized.
+        ///
+        /// Inputs:
+        /// - Mock matching `repo=Core`, `arch=x86_64`, `limit=250`, `page=1`.
+        ///
+        /// Output:
+        /// - One package `core/pacman 7.1.0-1`.
+        ///
+        /// Details:
+        /// - 0.3.0 sent `repo=core`, which archweb rejects.
+        #[tokio::test]
+        async fn api_queries_capitalized_repo() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(query_param("repo", "Core"))
+                .and(query_param("arch", "x86_64"))
+                .and(query_param("limit", "250"))
+                .and(query_param("page", "1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page_body(1, 1, "pacman")))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let index = fetch(&server).await.expect("fetch");
+            let summary: Vec<(String, String, String)> = index
+                .pkgs
+                .iter()
+                .map(|p| (p.repo.clone(), p.name.clone(), p.version.clone()))
+                .collect();
+            assert_eq!(
+                summary,
+                [(
+                    "core".to_string(),
+                    "pacman".to_string(),
+                    "7.1.0-1".to_string()
+                )]
+            );
+        }
+
+        /// What: T-SON12-2, `valid: false` is an error naming the filter and URL.
+        ///
+        /// Inputs:
+        /// - Fixture A `{"valid": false, "results": []}` (observed live for `repo=core`).
+        ///
+        /// Output:
+        /// - `Err(Parse)` containing `repo=Core` and the server URI.
+        ///
+        /// Details:
+        /// - 0.3.0 returned `Ok` with no packages.
+        #[tokio::test]
+        async fn api_valid_false_is_err() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"valid": false, "results": []})),
+                )
+                .mount(&server)
+                .await;
+            match fetch(&server).await {
+                Err(ArchToolkitError::Parse(message)) => {
+                    assert!(message.contains("repo=Core"), "{message}");
+                    assert!(message.contains(&server.uri()), "{message}");
+                }
+                other => panic!("expected Parse error, got {other:?}"),
+            }
+        }
+
+        /// What: T-SON12-3, an absurd page count is refused before page 2.
+        ///
+        /// Inputs:
+        /// - Page 1 reporting `num_pages: 1000000`.
+        ///
+        /// Output:
+        /// - `Err` mentioning `1000000` and `200`; exactly one request.
+        ///
+        /// Details:
+        /// - None.
+        #[tokio::test]
+        async fn api_caps_num_pages() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(page_body(1_000_000, 1, "pacman")),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let error = fetch(&server).await.expect_err("page cap");
+            let message = error.to_string();
+            assert!(
+                message.contains("1000000") && message.contains("200"),
+                "{message}"
+            );
+        }
+
+        /// What: T-SON12-4, an oversized page body is refused.
+        ///
+        /// Inputs:
+        /// - A body one byte above 8 MiB.
+        ///
+        /// Output:
+        /// - `Err(InputTooLong)`.
+        ///
+        /// Details:
+        /// - Bounded by `read_bounded_response_text`.
+        #[tokio::test]
+        async fn api_rejects_oversized_body() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_bytes(vec![b' '; 8 * 1024 * 1024 + 1]),
+                )
+                .mount(&server)
+                .await;
+            let result = fetch(&server).await;
+            assert!(
+                matches!(result, Err(ArchToolkitError::InputTooLong { .. })),
+                "{result:?}"
+            );
+        }
+
+        /// What: T-SON12-5, all pages are fetched.
+        ///
+        /// Inputs:
+        /// - Two pages (`num_pages: 2`) with one package each.
+        ///
+        /// Output:
+        /// - Both packages.
+        ///
+        /// Details:
+        /// - None.
+        #[tokio::test]
+        async fn api_paginates() {
+            let server = MockServer::start().await;
+            for (page, name) in [(1, "pacman"), (2, "zstd")] {
+                Mock::given(method("GET"))
+                    .and(query_param("page", page.to_string()))
+                    .respond_with(
+                        ResponseTemplate::new(200).set_body_json(page_body(2, page, name)),
+                    )
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            let index = fetch(&server).await.expect("fetch");
+            let names: Vec<&str> = index.pkgs.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, ["pacman", "zstd"]);
+        }
     }
 }
