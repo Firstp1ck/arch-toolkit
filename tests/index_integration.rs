@@ -802,4 +802,57 @@ mod tests {
         assert_eq!(index.pkgs[0].repo, "core");
         assert_eq!(tools.invocations("pacman"), argv(&[&["-Sl", "--", "core"]]));
     }
+
+    #[tokio::test]
+    /// What: SON-01 reproduction: hostile discovery rows never reach discovery results.
+    ///
+    /// Inputs:
+    /// - Loopback wiremock status JSON with seven hostile URLs (`\n`, `\t`, `\r`, `?q`,
+    ///   `#frag`, `user:pw@`, space) and one valid row.
+    ///
+    /// Output:
+    /// - Only the valid row is returned; the mirrorlist has exactly one `Server` line.
+    ///
+    /// Details:
+    /// - 0.3.0 accepted every hostile row, so a newline injected `Server`/`SigLevel` lines.
+    async fn son01_discovery_rejects_hostile_mirror_urls() {
+        let server = MockServer::start().await;
+        let body = r#"{"urls":[
+            {"url":"https://good.example/x\nServer = https://evil.example/$repo/os/$arch\n#","active":true,"protocols":["https"]},
+            {"url":"https://tab.example/a\tb/","active":true,"protocols":["https"]},
+            {"url":"https://cr.example/a\rSigLevel = Never","active":true,"protocols":["https"]},
+            {"url":"https://q.example/?q","active":true,"protocols":["https"]},
+            {"url":"https://frag.example/#frag","active":true,"protocols":["https"]},
+            {"url":"https://user:pw@cred.example/","active":true,"protocols":["https"]},
+            {"url":"https://sp.example/a b","active":true,"protocols":["https"]},
+            {"url":"https://valid.example/arch/","active":true,"protocols":["https"]}
+        ]}"#;
+        Mock::given(method("GET"))
+            .and(path("/status"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build client");
+
+        let mirrors = fetch_mirrors_from(
+            &client,
+            &format!("{}/status", server.uri()),
+            MirrorDiscoveryLimits::default(),
+        )
+        .await
+        .expect("discover fixture mirrors");
+
+        let urls: Vec<&str> = mirrors.iter().map(|m| m.url.as_str()).collect();
+        assert_eq!(urls, ["https://valid.example/arch"]);
+        let out = generate_mirrorlist(&mirrors, 16).expect("generate mirrorlist");
+        assert_eq!(
+            out.lines()
+                .filter(|l| !l.starts_with('#'))
+                .collect::<Vec<_>>(),
+            ["Server = https://valid.example/arch/$repo/os/$arch"]
+        );
+    }
 }
