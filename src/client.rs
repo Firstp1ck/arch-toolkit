@@ -61,6 +61,50 @@ const ARCHLINUX_MAX_BACKOFF_MS: u64 = 60_000;
 /// Maximum jitter in milliseconds to add to rate limiting delays (prevents thundering herd).
 const JITTER_MAX_MS: u64 = 500;
 
+/// What: Compute how long an admission must wait.
+///
+/// Inputs:
+/// - `elapsed`: Time since the last request start or throttling response.
+/// - `interval_ms`: Required start-to-start interval.
+/// - `jitter_ms`: Extra random delay, added only when a wait is needed.
+///
+/// Output:
+/// - `interval - elapsed + jitter` when `elapsed < interval`, otherwise zero.
+///
+/// Details:
+/// - At `elapsed == interval` no wait is needed, as in 0.3.0. Saturating arithmetic.
+#[cfg(feature = "aur")]
+pub(crate) fn admission_delay(elapsed: Duration, interval_ms: u64, jitter_ms: u64) -> Duration {
+    let interval = Duration::from_millis(interval_ms);
+    if elapsed < interval {
+        interval
+            .saturating_sub(elapsed)
+            .saturating_add(Duration::from_millis(jitter_ms))
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// What: Upper bound of the admission jitter for the current failure count.
+///
+/// Inputs:
+/// - `consecutive_failures`: Failures counted by the limiter.
+///
+/// Output:
+/// - `0` at the base delay, `JITTER_MAX_MS` while the backoff is raised.
+///
+/// Details:
+/// - One process with a one-permit semaphore cannot cause a thundering herd at the base
+///   interval; jitter only spreads out clients that were throttled together.
+#[cfg(feature = "aur")]
+const fn admission_jitter_max_ms(consecutive_failures: u32) -> u64 {
+    if consecutive_failures == 0 {
+        0
+    } else {
+        JITTER_MAX_MS
+    }
+}
+
 /// What: Apply rate limiting specifically for archlinux.org requests with exponential backoff.
 ///
 /// Inputs: None
@@ -74,7 +118,10 @@ const JITTER_MAX_MS: u64 = 500;
 /// - Acquires a semaphore permit to serialize archlinux.org requests (only 1 at a time).
 /// - Uses base delay (500ms) for archlinux.org to reduce request frequency.
 /// - Implements exponential backoff: increases delay on consecutive failures (500ms → 1s → 2s → 4s, max 60s).
-/// - Adds random jitter (0-500ms) to prevent thundering herd when multiple clients retry simultaneously.
+/// - Adds random jitter (0-500 ms) only while the backoff is raised after a 429/503; at the
+///   base delay requests are spaced exactly 500 ms apart (start to start).
+/// - The admission time is recorded after the wait, so queued requests never skip the gap.
+/// - Never waits less than the 500 ms base interval, even after `Retry-After: 0`.
 /// - Resets backoff after successful requests.
 /// - Thread-safe via mutex guarding the rate limiter state.
 /// - The returned permit MUST be held until the HTTP request completes to ensure serialization.
@@ -87,37 +134,26 @@ pub async fn rate_limit_archlinux() -> tokio::sync::OwnedSemaphorePermit {
         .await
         .expect("archlinux.org request semaphore should never be closed");
 
-    // 2. Now that we have exclusive access, compute and apply the rate limiting delay
-    let delay_needed = {
-        let mut limiter = match ARCHLINUX_RATE_LIMITER.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+    // 2. The permit serializes admissions, so reading here and stamping after the sleep
+    //    cannot race with another admission. Never hold the std mutex across `.await`.
+    let (delay, jitter_ms) = {
+        let limiter = lock_archlinux_limiter();
         let elapsed = limiter.last_request.elapsed();
-        let min_delay = Duration::from_millis(limiter.current_backoff_ms);
-        let delay = if elapsed < min_delay {
-            min_delay.checked_sub(elapsed).unwrap_or(Duration::ZERO)
-        } else {
-            Duration::ZERO
-        };
-        limiter.last_request = Instant::now();
-        delay
+        let interval_ms = limiter.current_backoff_ms.max(ARCHLINUX_BASE_DELAY_MS);
+        let jitter_ms =
+            rand::rng().random_range(0..=admission_jitter_max_ms(limiter.consecutive_failures));
+        (admission_delay(elapsed, interval_ms, jitter_ms), jitter_ms)
     };
 
-    if !delay_needed.is_zero() {
-        // Add random jitter to prevent thundering herd when multiple clients retry simultaneously
-        let jitter_ms = rand::rng().random_range(0..=JITTER_MAX_MS);
-        let delay_with_jitter = delay_needed + Duration::from_millis(jitter_ms);
-        #[allow(clippy::cast_possible_truncation)] // Delay will be small (max 60s = 60000ms)
-        let delay_ms = delay_needed.as_millis() as u64;
+    if !delay.is_zero() {
         debug!(
-            delay_ms,
-            jitter_ms,
-            total_ms = delay_with_jitter.as_millis(),
-            "rate limiting archlinux.org request with jitter"
+            delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            jitter_ms, "rate limiting archlinux.org request"
         );
-        tokio::time::sleep(delay_with_jitter).await;
+        tokio::time::sleep(delay).await;
     }
+
+    lock_archlinux_limiter().last_request = Instant::now();
 
     // 3. Return the permit - caller MUST hold it during the request
     permit
@@ -2095,6 +2131,42 @@ mod tests {
     }
 
     #[tokio::test]
+    /// What: SOL-06: back-to-back admissions start at least 500 ms apart.
+    ///
+    /// Inputs:
+    /// - Reset limiter; four admissions, each permit dropped at once.
+    ///
+    /// Output:
+    /// - Every gap between admissions is at least 500 ms.
+    ///
+    /// Details:
+    /// - 0.3.0 stamped before the sleep, so every second admission had no gap
+    ///   (observed `[940, 0, 887]`). Lower bounds only.
+    async fn sol06_consecutive_admissions_are_spaced() {
+        let _limiter = LimiterReset::new();
+        let run = async {
+            let mut admitted = Vec::new();
+            for _ in 0..4 {
+                let permit = rate_limit_archlinux().await;
+                admitted.push(Instant::now());
+                drop(permit);
+            }
+            admitted
+        };
+        let admitted = tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .expect("watchdog");
+        let gaps: Vec<Duration> = admitted
+            .windows(2)
+            .map(|pair| pair[1].saturating_duration_since(pair[0]))
+            .collect();
+        assert!(
+            gaps.iter().all(|gap| *gap >= Duration::from_millis(500)),
+            "gaps below the 500 ms base interval: {gaps:?}"
+        );
+    }
+
+    #[tokio::test]
     /// What: The public `retry_with_policy` ignores a raised AUR backoff.
     ///
     /// Inputs:
@@ -2304,5 +2376,99 @@ mod tests {
         assert_eq!(retry_sleep_ms(4000, Duration::from_secs(1)), 4000);
         assert_eq!(retry_sleep_ms(1000, Duration::from_mins(1)), 60_000);
         assert_eq!(retry_sleep_ms(0, Duration::MAX), u64::MAX);
+    }
+
+    #[test]
+    /// What: `admission_delay` waits the rest of the interval plus jitter.
+    ///
+    /// Inputs:
+    /// - Interval 500 ms with elapsed 100/500/900 ms and various jitter; extreme values.
+    ///
+    /// Output:
+    /// - 400 ms, 600 ms, 0, 0; no panic for `u64::MAX`.
+    ///
+    /// Details:
+    /// - No jitter is added when no wait is needed, as in 0.3.0.
+    fn admission_delay_table() {
+        let ms = Duration::from_millis;
+        assert_eq!(admission_delay(ms(100), 500, 0), ms(400));
+        assert_eq!(admission_delay(ms(100), 500, 200), ms(600));
+        assert_eq!(admission_delay(ms(500), 500, 0), Duration::ZERO);
+        assert_eq!(admission_delay(ms(900), 500, 300), Duration::ZERO);
+        let extreme = admission_delay(Duration::ZERO, u64::MAX, u64::MAX);
+        assert!(extreme >= Duration::from_millis(u64::MAX));
+    }
+
+    #[test]
+    /// What: Admission jitter is only drawn while the backoff is raised.
+    ///
+    /// Inputs:
+    /// - Failure counts 0 and 1.
+    ///
+    /// Output:
+    /// - 0 and 500.
+    ///
+    /// Details:
+    /// - Proves the base delay has no jitter without asserting elapsed upper bounds.
+    fn admission_jitter_only_when_backoff_raised() {
+        assert_eq!(admission_jitter_max_ms(0), 0);
+        assert_eq!(admission_jitter_max_ms(1), 500);
+    }
+
+    #[tokio::test]
+    /// What: `Retry-After: 0` cannot disable spacing, and doubling recovers from it.
+    ///
+    /// Inputs:
+    /// - Pure floor check; then 429 + `Retry-After: 0`, 429 without header, and an admission.
+    ///
+    /// Output:
+    /// - 500 ms delay; backoff at least 1000 ms; the admission waits at least 500 ms.
+    ///
+    /// Details:
+    /// - W06-R1-2: the admission interval is `max(backoff, 500 ms)`.
+    async fn admission_floor_after_zero_retry_after() {
+        use reqwest::StatusCode;
+        assert_eq!(
+            admission_delay(Duration::ZERO, ARCHLINUX_BASE_DELAY_MS, 0),
+            Duration::from_millis(500)
+        );
+        let _limiter = LimiterReset::new();
+        record_archlinux_response(StatusCode::TOO_MANY_REQUESTS, Some(0));
+        record_archlinux_response(StatusCode::TOO_MANY_REQUESTS, None);
+        let (backoff_ms, failures) = archlinux_limiter_snapshot();
+        assert!(backoff_ms >= 1000, "{backoff_ms}");
+        assert_eq!(failures, 2);
+        lock_archlinux_limiter().current_backoff_ms = 0;
+        let start = Instant::now();
+        note_archlinux_request_start();
+        let permit = tokio::time::timeout(Duration::from_secs(30), rate_limit_archlinux())
+            .await
+            .expect("watchdog");
+        let elapsed = start.elapsed();
+        drop(permit);
+        assert!(elapsed >= Duration::from_millis(500), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    /// What: A recorded cooldown delays the next admission.
+    ///
+    /// Inputs:
+    /// - 429 with `Retry-After: 1`, then `rate_limit_archlinux()`.
+    ///
+    /// Output:
+    /// - At least 1 s elapsed since before the response was recorded.
+    ///
+    /// Details:
+    /// - RFC 9110 §10.2.3: the delay counts from the response.
+    async fn cooldown_applies_to_next_admission() {
+        let _limiter = LimiterReset::new();
+        let start = Instant::now();
+        record_archlinux_response(reqwest::StatusCode::TOO_MANY_REQUESTS, Some(1));
+        let permit = tokio::time::timeout(Duration::from_secs(30), rate_limit_archlinux())
+            .await
+            .expect("watchdog");
+        let elapsed = start.elapsed();
+        drop(permit);
+        assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
     }
 }
