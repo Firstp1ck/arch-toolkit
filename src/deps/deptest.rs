@@ -68,14 +68,18 @@ impl DepTest {
 /// - `spec`: Candidate dependency spec.
 ///
 /// Output:
-/// - `true` when the spec is non-empty, has no whitespace or control characters, and its
-///   name part is non-empty and does not start with `-`.
+/// - `true` when the spec is non-empty, fits the per-invocation byte budget with its
+///   terminator, has no whitespace or control characters, and its name part is non-empty
+///   and does not start with `-`.
 ///
 /// Details:
 /// - Pacman echoes unsatisfied specs one per line, so a spec with a newline could not be
 ///   matched back; option-like names follow the wave 1 operand guard.
+/// - An oversized spec could exceed the kernel's per-argument limit and fail the whole
+///   batch, so it is left unanswered instead.
 fn is_askable_spec(spec: &str) -> bool {
     if spec.is_empty()
+        || spec.len() + 1 > MAX_OPERAND_BYTES_PER_CALL
         || spec
             .chars()
             .any(|character| character.is_whitespace() || character.is_control())
@@ -92,11 +96,11 @@ fn is_askable_spec(spec: &str) -> bool {
 /// - `specs`: Deduplicated, sorted specs.
 ///
 /// Output:
-/// - Chunks of at most [`MAX_SPECS_PER_CALL`] specs and about
-///   [`MAX_OPERAND_BYTES_PER_CALL`] operand bytes each.
+/// - Chunks of at most [`MAX_SPECS_PER_CALL`] specs and [`MAX_OPERAND_BYTES_PER_CALL`]
+///   operand bytes (specs plus terminators) each.
 ///
 /// Details:
-/// - A single spec larger than the byte budget still gets its own chunk.
+/// - Callers pass only specs accepted by [`is_askable_spec`], so every spec fits a chunk.
 fn chunk_specs(specs: &[String]) -> Vec<&[String]> {
     let mut chunks = Vec::new();
     let mut start = 0;
@@ -217,8 +221,8 @@ fn collect_unsatisfied(
 ///
 /// Details:
 /// - Specs are deduplicated and sorted so argv is deterministic. Specs that are empty,
-///   contain whitespace or control characters, or have an empty or option-like name are
-///   not asked (their answer is `None`).
+///   longer than the 32 KiB operand budget, contain whitespace or control characters, or
+///   have an empty or option-like name are not asked (their answer is `None`).
 /// - Empty input (after filtering) spawns nothing.
 /// - Every invocation passes `--` before the specs and sets `LC_ALL=C`.
 /// - If any invocation fails, the whole result is unanswered.
@@ -494,5 +498,47 @@ mod tests {
         assert_eq!(result.satisfied("foo"), None);
         let _ = run_deptest(&specs(&["--help", ""]));
         assert_eq!(tools.invocations("pacman"), NO_CALLS);
+    }
+
+    /// What: Spec byte budget boundaries (W02-I1-2).
+    ///
+    /// Inputs:
+    /// - One spec whose bytes plus terminator equal 32 KiB; one a byte longer; a
+    ///   140 000-byte spec next to `foo`.
+    ///
+    /// Output:
+    /// - The spec at the limit is asked; longer specs are unanswered and never sent; `foo`
+    ///   still answers; every recorded invocation stays within 32 KiB of operands.
+    ///
+    /// Details:
+    /// - Linux rejects a single argument over 128 KiB, which used to fail the whole batch.
+    #[test]
+    fn deptest_oversized_spec_is_unaskable() {
+        let tools = FakeTools::new();
+        tools.canned("pacman", &[], &FakeReply::ok(""));
+        let _path_guard = tools.isolate_path();
+
+        let at_limit = format!("a{}", "x".repeat(32 * 1024 - 2));
+        let over_limit = format!("b{}", "x".repeat(32 * 1024 - 1));
+        let huge = format!("c{}", "x".repeat(140_000));
+        assert_eq!(
+            run_deptest(std::slice::from_ref(&at_limit)).satisfied(&at_limit),
+            Some(true)
+        );
+        assert_eq!(
+            run_deptest(std::slice::from_ref(&over_limit)).satisfied(&over_limit),
+            None
+        );
+        let mixed = run_deptest(&[huge.clone(), "foo".to_string()]);
+        assert_eq!(mixed.satisfied(&huge), None);
+        assert_eq!(mixed.satisfied("foo"), Some(true));
+
+        let calls = tools.invocations("pacman");
+        assert_eq!(calls.len(), 2, "only the at-limit spec and foo are sent");
+        assert_eq!(calls[1], specs(&["-T", "--", "foo"]));
+        for call in &calls {
+            let bytes: usize = call[2..].iter().map(|spec| spec.len() + 1).sum();
+            assert!(bytes <= 32 * 1024, "{bytes}");
+        }
     }
 }
