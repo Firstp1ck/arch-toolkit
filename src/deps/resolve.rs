@@ -7,7 +7,10 @@ use crate::cli_operands::is_option_like;
 use crate::deps::graph::{
     DependencyMetadataProvider, intersect_requirement, resolve_dependency_graph,
 };
-use crate::deps::parse::{parse_dep_spec, parse_pacman_si_conflict_specs, parse_pacman_si_deps};
+use crate::deps::parse::{
+    optdepend_spec, parse_dep_spec, parse_pacman_si_conflict_specs, parse_pacman_si_deps,
+    parse_pacman_si_field_deps, parse_pacman_si_optdeps,
+};
 use crate::deps::pkgbuild::parse_pkgbuild_deps;
 use crate::deps::query::{
     get_available_full_version, get_installed_full_version, get_installed_packages,
@@ -143,6 +146,124 @@ pub fn determine_status<S: BuildHasher>(
 /// ```
 #[must_use]
 pub fn batch_fetch_official_deps(names: &[&str]) -> HashMap<String, Vec<String>> {
+    batch_fetch_official_info(names)
+        .into_iter()
+        .map(|(name, categories)| (name, categories.depends))
+        .collect()
+}
+
+/// What: Dependency lists of one package, by category.
+///
+/// Inputs:
+/// - Filled from `-Si`/`-Qi` output or a PKGBUILD.
+///
+/// Output:
+/// - Specs per category; a source that does not list a category leaves it empty.
+///
+/// Details:
+/// - [`select_categories`] picks the categories a `ResolverConfig` asks for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DepCategories {
+    /// `depends` / `Depends On`.
+    depends: Vec<String>,
+    /// `optdepends` / `Optional Deps`, as specs without descriptions.
+    optdepends: Vec<String>,
+    /// `makedepends` / `Make Deps`.
+    makedepends: Vec<String>,
+    /// `checkdepends` / `Check Deps`.
+    checkdepends: Vec<String>,
+}
+
+impl DepCategories {
+    /// What: Read every category from pacman or helper info output.
+    ///
+    /// Inputs:
+    /// - `text`: One package's `-Si`/`-Qi` record.
+    ///
+    /// Output:
+    /// - Categories found in the record.
+    ///
+    /// Details:
+    /// - pacman prints `Depends On` and `Optional Deps`; paru and yay also print `Make Deps` and
+    ///   `Check Deps` for AUR packages.
+    fn from_info(text: &str) -> Self {
+        Self {
+            depends: parse_pacman_si_deps(text),
+            optdepends: parse_pacman_si_optdeps(text),
+            makedepends: parse_pacman_si_field_deps(text, "Make Deps"),
+            checkdepends: parse_pacman_si_field_deps(text, "Check Deps"),
+        }
+    }
+}
+
+/// What: Dependency specs selected by the resolver's category flags.
+///
+/// Inputs:
+/// - `categories`: All categories of one package.
+/// - `config`: Resolver flags.
+///
+/// Output:
+/// - `depends`, then optional, make and check deps when included, deduplicated first-seen.
+///
+/// Details:
+/// - None.
+fn select_categories(categories: DepCategories, config: &ResolverConfig) -> Vec<String> {
+    let mut selected = categories.depends;
+    if config.include_optdepends {
+        selected.extend(categories.optdepends);
+    }
+    if config.include_makedepends {
+        selected.extend(categories.makedepends);
+    }
+    if config.include_checkdepends {
+        selected.extend(categories.checkdepends);
+    }
+    let mut seen = HashSet::new();
+    selected.retain(|spec| seen.insert(spec.clone()));
+    selected
+}
+
+/// What: Split multi-package `pacman -Si` output into per-package records.
+///
+/// Inputs:
+/// - `text`: Output for several packages, separated by blank lines.
+///
+/// Output:
+/// - Records, each newline-terminated.
+///
+/// Details:
+/// - None.
+fn split_info_records(text: &str) -> Vec<String> {
+    let mut records = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                records.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    if !current.is_empty() {
+        records.push(current);
+    }
+    records
+}
+
+/// What: Batch fetch dependency categories for official packages using `pacman -Si`.
+///
+/// Inputs:
+/// - `names`: Official (non-local) package names.
+///
+/// Output:
+/// - Map from package name to its categories; names whose chunk failed are absent.
+///
+/// Details:
+/// - Chunks of 50 names. A failed chunk is skipped (W1-D1: it used to stop the loop and drop
+///   every later chunk); callers resolve absent names individually.
+fn batch_fetch_official_info(names: &[&str]) -> HashMap<String, DepCategories> {
     const BATCH_SIZE: usize = 50;
     let mut result_map = HashMap::new();
 
@@ -161,48 +282,34 @@ pub fn batch_fetch_official_deps(names: &[&str]) -> HashMap<String, Vec<String>>
         if operands.is_empty() {
             continue;
         }
-        match ToolCommand::pacman()
+        let output = match ToolCommand::pacman()
             .args(["-Si"])
             .operands(&operands)
             .run()
         {
-            Ok(output) if output.status.success() => {
-                let text = String::from_utf8_lossy(&output.stdout);
-                // Parse multi-package output: packages are separated by blank lines
-                let mut package_blocks = Vec::new();
-                let mut current_block = String::new();
-                for line in text.lines() {
-                    if line.trim().is_empty() {
-                        if !current_block.is_empty() {
-                            package_blocks.push(current_block.clone());
-                            current_block.clear();
-                        }
-                    } else {
-                        current_block.push_str(line);
-                        current_block.push('\n');
-                    }
-                }
-                if !current_block.is_empty() {
-                    package_blocks.push(current_block);
-                }
-
-                // Parse each block to extract package name and dependencies
-                for block in package_blocks {
-                    let dep_names = parse_pacman_si_deps(&block);
-                    // Extract package name from block
-                    if let Some(name_line) =
-                        block.lines().find(|l| l.trim_start().starts_with("Name"))
-                        && let Some((_, name)) = name_line.split_once(':')
-                    {
-                        let pkg_name = name.trim().to_string();
-                        result_map.insert(pkg_name, dep_names);
-                    }
-                }
+            Ok(output) if output.status.success() => output,
+            Ok(output) => {
+                tracing::debug!(
+                    "pacman -Si batch of {} names failed with status {:?}; resolving them individually",
+                    operands.len(),
+                    output.status.code()
+                );
+                continue;
             }
-            _ => {
-                // If batch fails, fall back to individual queries (but don't do it here to avoid recursion)
-                // The caller will handle individual queries
-                break;
+            Err(error) => {
+                tracing::debug!(
+                    "pacman -Si batch of {} names failed: {error}; resolving them individually",
+                    operands.len()
+                );
+                continue;
+            }
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        for record in split_info_records(&text) {
+            if let Some(name_line) = record.lines().find(|l| l.trim_start().starts_with("Name"))
+                && let Some((_, name)) = name_line.split_once(':')
+            {
+                result_map.insert(name.trim().to_string(), DepCategories::from_info(&record));
             }
         }
     }
@@ -334,6 +441,7 @@ fn process_dependency_specs<S: BuildHasher>(
 /// - `installed`: Set of locally installed packages.
 /// - `provided`: Set of package names provided by installed packages.
 /// - `upgradable`: Set of packages flagged for upgrades.
+/// - `config`: Dependency category flags.
 ///
 /// Output:
 /// - Returns a vector of `Dependency` records or an error string.
@@ -345,6 +453,7 @@ fn resolve_local_package_deps<S: BuildHasher>(
     installed: &HashSet<String, S>,
     provided: &HashSet<String, S>,
     upgradable: &HashSet<String, S>,
+    config: &ResolverConfig,
 ) -> Result<Vec<Dependency>> {
     if is_option_like(name) {
         tracing::debug!("Skipping pacman -Qi {}: operand starts with '-'", name);
@@ -374,7 +483,7 @@ fn resolve_local_package_deps<S: BuildHasher>(
     let text = String::from_utf8_lossy(&output.stdout);
     tracing::debug!("pacman -Qi {} output ({} bytes)", name, text.len());
 
-    let dep_names = parse_pacman_si_deps(&text);
+    let dep_names = select_categories(DepCategories::from_info(&text), config);
     tracing::debug!(
         "Parsed {} dependency names from pacman -Qi output",
         dep_names.len()
@@ -393,6 +502,7 @@ fn resolve_local_package_deps<S: BuildHasher>(
 /// - `installed`: Set of locally installed packages.
 /// - `provided`: Set of package names provided by installed packages.
 /// - `upgradable`: Set of packages flagged for upgrades.
+/// - `config`: Dependency category flags.
 ///
 /// Output:
 /// - Returns a vector of `Dependency` records or an error string.
@@ -405,6 +515,7 @@ fn resolve_official_package_deps<S: BuildHasher>(
     installed: &HashSet<String, S>,
     provided: &HashSet<String, S>,
     upgradable: &HashSet<String, S>,
+    config: &ResolverConfig,
 ) -> Result<Vec<Dependency>> {
     if is_option_like(name) {
         tracing::debug!("Skipping pacman -Si {}: operand starts with '-'", name);
@@ -438,7 +549,7 @@ fn resolve_official_package_deps<S: BuildHasher>(
     let text = String::from_utf8_lossy(&output.stdout);
     tracing::debug!("pacman -Si {} output ({} bytes)", name, text.len());
 
-    let dep_names = parse_pacman_si_deps(&text);
+    let dep_names = select_categories(DepCategories::from_info(&text), config);
     tracing::debug!(
         "Parsed {} dependency names from pacman -Si output",
         dep_names.len()
@@ -457,6 +568,7 @@ fn resolve_official_package_deps<S: BuildHasher>(
 /// - `installed`: Set of locally installed packages.
 /// - `provided`: Set of package names provided by installed packages.
 /// - `upgradable`: Set of packages flagged for upgrades.
+/// - `config`: Dependency category flags.
 ///
 /// Output:
 /// - Returns Some(Vec<Dependency>) if successful, None otherwise.
@@ -469,6 +581,7 @@ fn try_helper_resolution<S: BuildHasher>(
     installed: &HashSet<String, S>,
     provided: &HashSet<String, S>,
     upgradable: &HashSet<String, S>,
+    config: &ResolverConfig,
 ) -> Option<Vec<Dependency>> {
     if is_option_like(name) {
         tracing::debug!("Skipping {} -Si {}: operand starts with '-'", helper, name);
@@ -494,7 +607,7 @@ fn try_helper_resolution<S: BuildHasher>(
 
     let text = String::from_utf8_lossy(&output.stdout);
     tracing::debug!("{} -Si {} output ({} bytes)", helper, name, text.len());
-    let dep_names = parse_pacman_si_deps(&text);
+    let dep_names = select_categories(DepCategories::from_info(&text), config);
 
     if dep_names.is_empty() {
         return None;
@@ -576,6 +689,7 @@ const fn enhance_with_srcinfo<S: BuildHasher>(
 /// - `installed`: Set of locally installed packages.
 /// - `provided`: Set of package names provided by installed packages.
 /// - `upgradable`: Set of packages flagged for upgrades.
+/// - `config`: Dependency category flags.
 ///
 /// Output:
 /// - Returns a vector of `Dependency` records if `PKGBUILD` is found, empty vector otherwise.
@@ -588,6 +702,7 @@ fn fallback_to_pkgbuild<S: BuildHasher>(
     installed: &HashSet<String, S>,
     provided: &HashSet<String, S>,
     upgradable: &HashSet<String, S>,
+    config: &ResolverConfig,
 ) -> Vec<Dependency> {
     let Some(pkgbuild_text) = pkgbuild_cache.and_then(|f| f(name)) else {
         tracing::debug!(
@@ -601,9 +716,20 @@ fn fallback_to_pkgbuild<S: BuildHasher>(
         "Using cached PKGBUILD for {} to resolve dependencies (offline fallback)",
         name
     );
-    let (pkgbuild_depends, _, _, _) = parse_pkgbuild_deps(&pkgbuild_text);
+    let (depends, makedepends, checkdepends, optdepends) = parse_pkgbuild_deps(&pkgbuild_text);
+    let categories = DepCategories {
+        depends,
+        optdepends: optdepends
+            .iter()
+            .map(|entry| optdepend_spec(entry).to_string())
+            .filter(|spec| !spec.is_empty())
+            .collect(),
+        makedepends,
+        checkdepends,
+    };
+    let dep_specs = select_categories(categories, config);
 
-    let deps = process_dependency_specs(pkgbuild_depends, name, installed, provided, upgradable);
+    let deps = process_dependency_specs(dep_specs, name, installed, provided, upgradable);
     tracing::info!(
         "Resolved {} dependencies from cached PKGBUILD for {}",
         deps.len(),
@@ -620,6 +746,7 @@ fn fallback_to_pkgbuild<S: BuildHasher>(
 /// - `provided`: Set of package names provided by installed packages.
 /// - `upgradable`: Set of packages flagged for upgrades.
 /// - `pkgbuild_cache`: Optional callback to fetch PKGBUILD from cache.
+/// - `config`: Dependency category flags.
 ///
 /// Output:
 /// - Returns a vector of `Dependency` records.
@@ -632,6 +759,7 @@ fn resolve_aur_package_deps<S: BuildHasher>(
     provided: &HashSet<String, S>,
     upgradable: &HashSet<String, S>,
     pkgbuild_cache: Option<&PkgbuildCacheFn>,
+    config: &ResolverConfig,
 ) -> Vec<Dependency> {
     tracing::debug!(
         "Attempting to resolve AUR package: {} (will skip if not found)",
@@ -641,7 +769,7 @@ fn resolve_aur_package_deps<S: BuildHasher>(
     // Try paru first
     let (mut deps, mut used_helper) = if is_command_available("paru")
         && let Some(helper_deps) =
-            try_helper_resolution("paru", name, installed, provided, upgradable)
+            try_helper_resolution("paru", name, installed, provided, upgradable, config)
     {
         (helper_deps, true)
     } else {
@@ -652,7 +780,7 @@ fn resolve_aur_package_deps<S: BuildHasher>(
     if !used_helper
         && is_command_available("yay")
         && let Some(helper_deps) =
-            try_helper_resolution("yay", name, installed, provided, upgradable)
+            try_helper_resolution("yay", name, installed, provided, upgradable, config)
     {
         deps = helper_deps;
         used_helper = true;
@@ -670,7 +798,14 @@ fn resolve_aur_package_deps<S: BuildHasher>(
 
     // Fallback to PKGBUILD if no dependencies were found
     if !used_helper && deps.is_empty() {
-        deps = fallback_to_pkgbuild(name, pkgbuild_cache, installed, provided, upgradable);
+        deps = fallback_to_pkgbuild(
+            name,
+            pkgbuild_cache,
+            installed,
+            provided,
+            upgradable,
+            config,
+        );
     }
 
     deps
@@ -684,7 +819,7 @@ fn resolve_aur_package_deps<S: BuildHasher>(
 /// - `installed`: Set of locally installed packages for status determination.
 /// - `provided`: Set of package names provided by installed packages.
 /// - `upgradable`: Set of packages flagged for upgrades, used to detect stale dependencies.
-/// - `pkgbuild_cache`: Optional callback to fetch PKGBUILD from cache.
+/// - `config`: Category flags and the optional PKGBUILD cache callback.
 ///
 /// Output:
 /// - Returns a vector of `Dependency` records or an error string when resolution fails.
@@ -697,19 +832,28 @@ fn resolve_package_deps<S: BuildHasher>(
     installed: &HashSet<String, S>,
     provided: &HashSet<String, S>,
     upgradable: &HashSet<String, S>,
-    pkgbuild_cache: Option<&PkgbuildCacheFn>,
+    config: &ResolverConfig,
 ) -> Result<Vec<Dependency>> {
+    let pkgbuild_cache = config
+        .pkgbuild_cache
+        .as_ref()
+        .map(|f| f.as_ref() as &PkgbuildCacheFn);
     let deps = match source {
         PackageSource::Official { repo, .. } => {
             if repo == "local" {
-                resolve_local_package_deps(name, installed, provided, upgradable)?
+                resolve_local_package_deps(name, installed, provided, upgradable, config)?
             } else {
-                resolve_official_package_deps(name, repo, installed, provided, upgradable)?
+                resolve_official_package_deps(name, repo, installed, provided, upgradable, config)?
             }
         }
-        PackageSource::Aur => {
-            resolve_aur_package_deps(name, installed, provided, upgradable, pkgbuild_cache)
-        }
+        PackageSource::Aur => resolve_aur_package_deps(
+            name,
+            installed,
+            provided,
+            upgradable,
+            pkgbuild_cache,
+            config,
+        ),
     };
 
     tracing::debug!("Resolved {} dependencies for package {}", deps.len(), name);
@@ -1332,7 +1476,11 @@ impl DependencyResolver {
     /// - Merges duplicates by name, retaining the most severe status across all requesters.
     /// - Detects conflicts between packages being installed and already installed packages.
     /// - Sorts dependencies by priority (conflicts first, then missing, then to-install, then installed).
-    /// - Uses batch fetching for official packages to reduce pacman command overhead.
+    /// - Uses batch fetching for official packages to reduce pacman command overhead; a failed
+    ///   batch falls back to per-package queries.
+    /// - `include_optdepends`, `include_makedepends` and `include_checkdepends` add those
+    ///   categories where the source lists them: optional deps from pacman and AUR helpers,
+    ///   make/check deps from AUR helper `-Si` output and cached PKGBUILDs.
     ///
     /// # Errors
     ///
@@ -1421,7 +1569,7 @@ impl DependencyResolver {
         let batched_deps_cache = if official_packages.is_empty() {
             HashMap::new()
         } else {
-            batch_fetch_official_deps(&official_packages)
+            batch_fetch_official_info(&official_packages)
         };
 
         // Resolve ONLY direct dependencies (non-recursive)
@@ -1433,10 +1581,13 @@ impl DependencyResolver {
 
             let resolved_deps = if use_batched {
                 // Use batched dependency list
-                let dep_names = batched_deps_cache
-                    .get(package.name.as_str())
-                    .cloned()
-                    .unwrap_or_default();
+                let dep_names = select_categories(
+                    batched_deps_cache
+                        .get(package.name.as_str())
+                        .cloned()
+                        .unwrap_or_default(),
+                    &self.config,
+                );
                 process_dependency_specs(
                     dep_names,
                     &package.name,
@@ -1452,10 +1603,7 @@ impl DependencyResolver {
                     &installed,
                     &provided,
                     &upgradable,
-                    self.config
-                        .pkgbuild_cache
-                        .as_ref()
-                        .map(|f| f.as_ref() as &(dyn Fn(&str) -> Option<String> + Send + Sync)),
+                    &self.config,
                 ) {
                     Ok(deps) => deps,
                     Err(e) => {
@@ -1562,28 +1710,45 @@ mod tests {
 
     #[test]
     fn test_batch_fetch_official_deps_parsing() {
-        // Test parsing logic with sample output
         let sample_output = "Name            : firefox\nDepends On      : glibc\n\nName            : vim\nDepends On      : glibc\n";
-        let mut package_blocks = Vec::new();
-        let mut current_block = String::new();
-        for line in sample_output.lines() {
-            if line.trim().is_empty() {
-                if !current_block.is_empty() {
-                    package_blocks.push(current_block.clone());
-                    current_block.clear();
-                }
-            } else {
-                current_block.push_str(line);
-                current_block.push('\n');
-            }
-        }
-        if !current_block.is_empty() {
-            package_blocks.push(current_block);
-        }
-
+        let package_blocks = split_info_records(sample_output);
         assert_eq!(package_blocks.len(), 2);
         assert!(package_blocks[0].contains("firefox"));
         assert!(package_blocks[1].contains("vim"));
+    }
+
+    /// What: Category selection keeps `depends` first and deduplicates.
+    ///
+    /// Inputs:
+    /// - Categories sharing `glibc`; all flags on.
+    ///
+    /// Output:
+    /// - `depends`, optional, make, check order without the repeat.
+    ///
+    /// Details:
+    /// - None.
+    #[test]
+    fn select_categories_orders_and_dedups() {
+        let categories = DepCategories {
+            depends: vec!["glibc".into()],
+            optdepends: vec!["cups".into(), "glibc".into()],
+            makedepends: vec!["cmake".into()],
+            checkdepends: vec!["check".into()],
+        };
+        let all = ResolverConfig {
+            include_optdepends: true,
+            include_makedepends: true,
+            include_checkdepends: true,
+            ..ResolverConfig::default()
+        };
+        assert_eq!(
+            select_categories(categories.clone(), &all),
+            ["glibc", "cups", "cmake", "check"]
+        );
+        assert_eq!(
+            select_categories(categories, &ResolverConfig::default()),
+            ["glibc"]
+        );
     }
 
     /// What: Build a `(version_req, parent)` list for requirement tests.
@@ -1848,5 +2013,196 @@ mod tests {
             .expect("resolve");
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
         assert!(resolution.dependencies.is_empty());
+    }
+    /// `(include_optdepends, include_makedepends, include_checkdepends, expected names)` rows.
+    #[cfg(unix)]
+    const CATEGORY_TABLE: &[(bool, bool, bool, &[&str])] = &[
+        (false, false, false, &["glibc"]),
+        (false, true, false, &["cmake", "glibc"]),
+        (false, false, true, &["check", "glibc"]),
+        (true, false, false, &["cups", "glibc"]),
+        (true, true, true, &["check", "cmake", "cups", "glibc"]),
+    ];
+
+    /// What: Fake tools for an empty system without AUR helpers.
+    ///
+    /// Inputs:
+    /// - `extra`: Additional canned `pacman` replies.
+    ///
+    /// Output:
+    /// - Fake tool directory (keep it alive while resolving).
+    ///
+    /// Details:
+    /// - `-Qq` answers no installed packages; everything else fails.
+    #[cfg(unix)]
+    fn empty_system(
+        extra: &[(&str, crate::test_support::FakeReply)],
+    ) -> crate::test_support::FakeTools {
+        use crate::test_support::{FakeReply, FakeTools};
+        let tools = FakeTools::new();
+        let mut replies = vec![("-Qq", FakeReply::ok(""))];
+        replies.extend(extra.iter().cloned());
+        tools.canned("pacman", &replies, &FakeReply::fail(1, ""));
+        tools
+    }
+
+    /// What: Resolve one package with the given category flags.
+    ///
+    /// Inputs:
+    /// - `package`: Root package.
+    /// - `flags`: `(optdepends, makedepends, checkdepends)`.
+    /// - `pkgbuild`: Cached PKGBUILD returned for every name, if any.
+    ///
+    /// Output:
+    /// - Sorted dependency names.
+    ///
+    /// Details:
+    /// - Runs against whatever fake `PATH` the caller isolated.
+    #[cfg(unix)]
+    fn resolved_names(
+        package: &PackageRef,
+        flags: (bool, bool, bool),
+        pkgbuild: Option<&'static str>,
+    ) -> Vec<String> {
+        let config = ResolverConfig {
+            include_optdepends: flags.0,
+            include_makedepends: flags.1,
+            include_checkdepends: flags.2,
+            pkgbuild_cache: pkgbuild.map(|text| {
+                Box::new(move |_: &str| Some(text.to_string()))
+                    as Box<dyn Fn(&str) -> Option<String> + Send + Sync>
+            }),
+            ..ResolverConfig::default()
+        };
+        let resolution = DependencyResolver::with_config(config)
+            .resolve(std::slice::from_ref(package))
+            .expect("resolve");
+        let mut names: Vec<String> = resolution
+            .dependencies
+            .into_iter()
+            .map(|dep| dep.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// What: T-AST21-1, PKGBUILD fallback honors the category flags.
+    ///
+    /// Inputs:
+    /// - AUR `aurx` with a cached PKGBUILD listing all four categories; no helpers.
+    ///
+    /// Output:
+    /// - Each flag adds its category; defaults give `depends` only.
+    ///
+    /// Details:
+    /// - Expected sets follow makepkg array semantics of the fixture. Before AST-21 the flags
+    ///   were ignored.
+    #[cfg(unix)]
+    #[test]
+    fn ast21_pkgbuild_fallback_honors_categories() {
+        let tools = empty_system(&[]);
+        let _path = tools.isolate_path();
+        let pkgbuild = "depends=('glibc')\nmakedepends=('cmake')\ncheckdepends=('check')\noptdepends=('cups: printing support')\n";
+        for (opt, make, check, expected) in CATEGORY_TABLE {
+            let names = resolved_names(
+                &PackageRef::aur("aurx", "1-1"),
+                (*opt, *make, *check),
+                Some(pkgbuild),
+            );
+            assert_eq!(names, *expected, "flags {opt} {make} {check}");
+        }
+    }
+
+    /// What: T-AST21-2, official optional dependencies from `pacman -Si`.
+    ///
+    /// Inputs:
+    /// - Official `foo` whose batched `-Si` record has `Depends On : bar` and two optional deps,
+    ///   one marked `[installed]`.
+    ///
+    /// Output:
+    /// - Default `{bar}`; with `include_optdepends` `{bar, gd, perl}`.
+    ///
+    /// Details:
+    /// - Record format of the host `pacman -Si glibc` output.
+    #[cfg(unix)]
+    #[test]
+    fn ast21_official_optdepends() {
+        use crate::test_support::FakeReply;
+        let record = "Repository      : core\nName            : foo\nDepends On      : bar\nOptional Deps   : gd: for memusagestat\n                  perl: for mtrace [installed]\nConflicts With  : None\n";
+        let tools = empty_system(&[("-Si foo", FakeReply::ok(record))]);
+        let _path = tools.isolate_path();
+        let foo = PackageRef {
+            name: "foo".to_string(),
+            version: "1-1".to_string(),
+            source: PackageSource::Official {
+                repo: "core".to_string(),
+                arch: "x86_64".to_string(),
+            },
+        };
+        assert_eq!(resolved_names(&foo, (false, false, false), None), ["bar"]);
+        assert_eq!(
+            resolved_names(&foo, (true, false, false), None),
+            ["bar", "gd", "perl"]
+        );
+    }
+
+    /// What: T-AST21-3, helper `-Si` make/check/optional deps honor the flags.
+    ///
+    /// Inputs:
+    /// - Fake `paru` answering `-Si aurx` with all four fields.
+    ///
+    /// Output:
+    /// - Same selections as T-AST21-1.
+    ///
+    /// Details:
+    /// - Field names follow paru/yay AUR `-Si` output.
+    #[cfg(unix)]
+    #[test]
+    fn ast21_helper_categories() {
+        let tools = empty_system(&[]);
+        tools.script(
+            "paru",
+            r#"[ "$1" = --version ] && { echo paru; exit 0; }
+[ "$1" = -Si ] && { printf 'Repository      : aur\nName            : aurx\nDepends On      : glibc\nOptional Deps   : cups: printing support\nMake Deps       : cmake\nCheck Deps      : check\n'; exit 0; }
+exit 1"#,
+        );
+        let _path = tools.isolate_path();
+        for (opt, make, check, expected) in CATEGORY_TABLE {
+            let names =
+                resolved_names(&PackageRef::aur("aurx", "1-1"), (*opt, *make, *check), None);
+            assert_eq!(names, *expected, "flags {opt} {make} {check}");
+        }
+    }
+
+    /// What: T-W1D1, a failed `pacman -Si` chunk does not drop later chunks.
+    ///
+    /// Inputs:
+    /// - 51 names; the first 50-name chunk fails, `-Si n50` succeeds.
+    ///
+    /// Output:
+    /// - The result contains `n50`.
+    ///
+    /// Details:
+    /// - Before the fix the loop stopped at the first failed chunk.
+    #[cfg(unix)]
+    #[test]
+    fn batch_continues_after_failed_chunk() {
+        use crate::test_support::FakeReply;
+        let names: Vec<String> = (0..=50).map(|i| format!("n{i:02}")).collect();
+        let first_chunk = format!("-Si {}", names[..50].join(" "));
+        let tools = empty_system(&[
+            (
+                first_chunk.as_str(),
+                FakeReply::fail(1, "error: package 'n07' was not found\n"),
+            ),
+            (
+                "-Si n50",
+                FakeReply::ok("Name            : n50\nDepends On      : x\n"),
+            ),
+        ]);
+        let _path = tools.isolate_path();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let result = batch_fetch_official_deps(&refs);
+        assert_eq!(result.get("n50"), Some(&vec!["x".to_string()]));
     }
 }

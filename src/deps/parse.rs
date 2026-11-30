@@ -18,6 +18,12 @@ const NONE_LABELS: &[&str] = &["None"];
 /// Labels that indicate the "Conflicts With" field in pacman output.
 const CONFLICTS_LABELS: &[&str] = &["Conflicts With"];
 
+/// Label of the optional dependency field in pacman and helper `-Si`/`-Qi` output.
+const OPTDEPENDS_LABEL: &str = "Optional Deps";
+
+/// Suffix pacman appends to an installed optional dependency.
+const INSTALLED_SUFFIX: &str = "[installed]";
+
 /// What: Split a dependency specification into name and version requirement.
 ///
 /// Inputs:
@@ -209,13 +215,25 @@ fn collect_continuation_lines(lines: &[&str], start_index: usize, field_value: &
 /// ```
 #[must_use]
 pub fn parse_pacman_si_deps(text: &str) -> Vec<String> {
+    whitespace_field_deps(text, DEPENDS_LABELS)
+}
+
+/// What: Dependency tokens of a whitespace-separated pacman info field.
+///
+/// Inputs:
+/// - `text`: Raw `-Si`/`-Qi` output.
+/// - `labels`: Accepted field labels.
+///
+/// Output:
+/// - Valid, deduplicated tokens of the first matching field; empty for `None` or no field.
+///
+/// Details:
+/// - Shared by `Depends On`, `Make Deps` and `Check Deps`.
+fn whitespace_field_deps(text: &str, labels: &[&str]) -> Vec<String> {
     let lines: Vec<&str> = text.lines().collect();
 
     for (i, line) in lines.iter().enumerate() {
-        if let Some(initial_value) = DEPENDS_LABELS
-            .iter()
-            .find_map(|label| field_value(line, label))
-        {
+        if let Some(initial_value) = labels.iter().find_map(|label| field_value(line, label)) {
             // Collect continuation lines (indented lines without field names)
             let deps_str = collect_continuation_lines(&lines, i, initial_value);
 
@@ -247,6 +265,92 @@ pub fn parse_pacman_si_deps(text: &str) -> Vec<String> {
         }
     }
     Vec::new()
+}
+
+/// What: Extract the dependency tokens of a whitespace-separated info field.
+///
+/// Inputs:
+/// - `text`: Raw `-Si` output.
+/// - `label`: Field label such as `Make Deps` or `Check Deps`.
+///
+/// Output:
+/// - Valid, deduplicated dependency specs; empty when the field is absent or `None`.
+///
+/// Details:
+/// - paru and yay print `Make Deps` and `Check Deps` for AUR packages; pacman's own `-Si` does
+///   not. Same token rules as [`parse_pacman_si_deps`].
+pub fn parse_pacman_si_field_deps(text: &str, label: &str) -> Vec<String> {
+    whitespace_field_deps(text, &[label])
+}
+
+/// What: Extract optional dependency specs from the `Optional Deps` field.
+///
+/// Inputs:
+/// - `text`: Raw `-Si`/`-Qi` output.
+///
+/// Output:
+/// - Deduplicated dependency specs such as `gd` or `perl`, in field order.
+///
+/// Details:
+/// - Each line (field line and indented continuation lines) is one entry
+///   `name: description`, optionally ending in ` [installed]`. The spec is the text before the
+///   first `:` followed by whitespace ([`optdepend_spec`]). `None` and invalid names are dropped.
+pub fn parse_pacman_si_optdeps(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(index) = lines
+        .iter()
+        .position(|line| field_value(line, OPTDEPENDS_LABEL).is_some())
+    else {
+        return Vec::new();
+    };
+    let first = field_value(lines[index], OPTDEPENDS_LABEL).unwrap_or_default();
+    let continuation = lines[index + 1..]
+        .iter()
+        .take_while(|line| line.starts_with(char::is_whitespace) && !line.trim().is_empty())
+        .map(|line| line.trim());
+    let mut seen = HashSet::new();
+    std::iter::once(first)
+        .chain(continuation)
+        .map(|entry| {
+            let entry = entry.trim();
+            optdepend_spec(entry.strip_suffix(INSTALLED_SUFFIX).unwrap_or(entry))
+        })
+        .filter(|spec| {
+            !NONE_LABELS
+                .iter()
+                .any(|none| spec.eq_ignore_ascii_case(none))
+        })
+        .filter(|spec| is_valid_package_token(spec))
+        .filter(|spec| seen.insert(*spec))
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// What: The package specification of an optional dependency entry.
+///
+/// Inputs:
+/// - `entry`: Optional dependency entry such as `cups: printing support`.
+///
+/// Output:
+/// - The trimmed text before the first `:` that is followed by whitespace, or the whole
+///   trimmed entry.
+///
+/// Details:
+/// - Same delimiter as makepkg (`${optdepend%%:[[:space:]]*}`), so an epoch in
+///   `foo>=1:2.0` stays part of the requirement. Shared by the graph resolver, PKGBUILD
+///   fallback and `Optional Deps` parsing.
+pub fn optdepend_spec(entry: &str) -> &str {
+    entry
+        .char_indices()
+        .find(|&(index, character)| {
+            character == ':'
+                && entry[index + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
+        })
+        .map_or(entry, |(index, _)| &entry[..index])
+        .trim()
 }
 
 /// What: Extract conflict specifications from pacman -Si "Conflicts With" field.
@@ -352,6 +456,74 @@ pub fn parse_pacman_si_conflict_specs(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What: `Optional Deps` parsing on the host `pacman -Si glibc` format.
+    ///
+    /// Inputs:
+    /// - Two optional deps, one marked `[installed]`; a `None` field; no field.
+    ///
+    /// Output:
+    /// - `["gd", "perl"]`, then empty lists.
+    ///
+    /// Details:
+    /// - Reference: `Optional Deps   : gd: for memusagestat` / `perl: for mtrace`.
+    #[test]
+    fn optdeps_parse_glibc_record() {
+        let text = "Name            : glibc\nOptional Deps   : gd: for memusagestat\n                  perl: for mtrace [installed]\nRequired By     : None\n";
+        assert_eq!(parse_pacman_si_optdeps(text), ["gd", "perl"]);
+        assert_eq!(
+            parse_pacman_si_optdeps("Optional Deps   : None\n"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_pacman_si_optdeps("Depends On      : glibc\n"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// What: Optional dependency specs keep versions, drop descriptions and duplicates.
+    ///
+    /// Inputs:
+    /// - Entries with an epoch requirement, no description and a repeat.
+    ///
+    /// Output:
+    /// - `["foo>=1:2.0", "bar"]`.
+    ///
+    /// Details:
+    /// - The epoch colon is not followed by whitespace, so it is not a description delimiter.
+    #[test]
+    fn optdeps_keep_epoch_requirement() {
+        let text = "Optional Deps   : foo>=1:2.0: newer foo\n                  bar\n                  bar: again\n";
+        assert_eq!(parse_pacman_si_optdeps(text), ["foo>=1:2.0", "bar"]);
+    }
+
+    /// What: Helper `Make Deps` / `Check Deps` fields parse like `Depends On`.
+    ///
+    /// Inputs:
+    /// - paru-style record.
+    ///
+    /// Output:
+    /// - Field tokens; absent field gives an empty list.
+    ///
+    /// Details:
+    /// - None.
+    #[test]
+    fn field_deps_parse_helper_fields() {
+        let text =
+            "Name            : aurx\nMake Deps       : cmake ninja\nCheck Deps      : None\n";
+        assert_eq!(
+            parse_pacman_si_field_deps(text, "Make Deps"),
+            ["cmake", "ninja"]
+        );
+        assert_eq!(
+            parse_pacman_si_field_deps(text, "Check Deps"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_pacman_si_field_deps("Name : x\n", "Make Deps"),
+            Vec::<String>::new()
+        );
+    }
 
     /// What: Full conflict specs keep version constraints; the name parser is unchanged.
     ///

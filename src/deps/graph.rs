@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::deps::host_architecture;
-use crate::deps::parse::parse_dep_spec;
+use crate::deps::parse::{optdepend_spec, parse_dep_spec};
 use crate::deps::srcinfo::{GraphSrcinfoData, SrcinfoPackage, parse_srcinfo_graph};
 use crate::deps::version::{parse_evr, rpmvercmp, version_satisfies};
 use crate::error::{ArchToolkitError, Result};
@@ -914,32 +914,6 @@ fn selected_dependencies(
     dependencies.sort();
     dependencies.dedup();
     dependencies
-}
-
-/// What: The package specification of an optional dependency entry.
-///
-/// Inputs:
-/// - `entry`: `.SRCINFO` optdepends value such as `cups: printing support`.
-///
-/// Output:
-/// - The trimmed text before the first `:` that is followed by whitespace, or the whole
-///   trimmed entry.
-///
-/// Details:
-/// - Same delimiter as makepkg (`${optdepend%%:[[:space:]]*}`), so an epoch in
-///   `foo>=1:2.0` stays part of the requirement.
-fn optdepend_spec(entry: &str) -> &str {
-    entry
-        .char_indices()
-        .find(|&(index, character)| {
-            character == ':'
-                && entry[index + 1..]
-                    .chars()
-                    .next()
-                    .is_some_and(char::is_whitespace)
-        })
-        .map_or(entry, |(index, _)| &entry[..index])
-        .trim()
 }
 
 /// What: Process verified metadata and enqueue its bounded child dependency requests.

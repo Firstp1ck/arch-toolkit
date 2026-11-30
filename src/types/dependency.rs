@@ -842,13 +842,21 @@ pub struct DependencyResolution {
 /// a function pointer (`pkgbuild_cache`) that cannot be cloned or debugged.
 #[allow(clippy::struct_excessive_bools, clippy::type_complexity)]
 pub struct ResolverConfig {
-    /// Whether to include optional dependencies.
+    /// Also resolve optional dependencies in `DependencyResolver::resolve` (where the source
+    /// lists them: optional deps from pacman and helpers, make/check deps from AUR helpers and
+    /// cached PKGBUILDs) and in `resolve_graph`.
     pub include_optdepends: bool,
-    /// Whether to include make dependencies.
+    /// Also resolve make dependencies in `DependencyResolver::resolve` (where the source lists
+    /// them: optional deps from pacman and helpers, make/check deps from AUR helpers and cached
+    /// PKGBUILDs) and in `resolve_graph`.
     pub include_makedepends: bool,
-    /// Whether to include check dependencies.
+    /// Also resolve check dependencies in `DependencyResolver::resolve` (where the source lists
+    /// them: optional deps from pacman and helpers, make/check deps from AUR helpers and cached
+    /// PKGBUILDs) and in `resolve_graph`.
     pub include_checkdepends: bool,
-    /// Maximum depth for transitive dependency resolution (0 = direct only).
+    /// Not read by either resolver. `DependencyResolver::resolve` always returns direct
+    /// dependencies only; `resolve_graph` takes its depth from `DependencyGraphConfig::max_depth`.
+    /// Kept for compatibility.
     pub max_depth: usize,
     /// Custom callback for fetching PKGBUILD from cache (optional).
     pub pkgbuild_cache: Option<Box<dyn Fn(&str) -> Option<String> + Send + Sync>>,
