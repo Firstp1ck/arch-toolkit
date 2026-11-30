@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `index::try_refresh_installed_cache`, `try_refresh_explicit_cache` and their `_async` twins: return `Err` when pacman fails and leave the caller's cache untouched.
 - `index::try_spawn_index_refresh`, which returns `Err(IndexError::NoRuntime)` outside a Tokio runtime instead of panicking, and `IndexRefreshHandle::wait_detailed` with typed cancellation and task errors.
 - `deps::parse_srcinfo_deps_for(srcinfo, pkgname, arch)` returns the dependencies of one split-package output for one architecture, using makepkg's override rules. `deps::parse_pkgbuild_deps_for(pkgbuild, arch)` also reads `<field>_<arch>` arrays. `deps::host_architecture()` gives the pacman architecture name of the build host. `PackageDependencies` holds the four lists; `into_parts()` returns the old tuple shape. Migration (optional): `parse_srcinfo_deps(text)` → `parse_srcinfo_deps_for(text, pkgname, deps::host_architecture()).map(PackageDependencies::into_parts)`.
+- `OfficialIndex::get`: name lookup that never scans on a miss and never returns a package with a different name when the name map is stale.
+- `index::save_to_disk_if_nonempty`: saves like `save_to_disk` but keeps the previous file when the index is empty (`Ok(false)`).
 
 ### Changed
 
@@ -24,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DependencyStatus::Installed { version }`, `ToUpgrade { current, required }` and `DependencyDelta.installed_version` now carry the full version including pkgrel (`1.2-1` instead of `1.2`).
 - `sandbox` analysis now reports foreign (AUR/local) installed dependencies like every other dependency, including their version constraints. Before, they were left out of the result.
 - `ReverseDependencyAnalyzer::analyze` now returns `Err` when `pacman -Qi` cannot run or fails for a reason other than "package not found", including when pacman is not installed. It used to report such packages as having no dependents, which made a removal look safe. Packages that are not installed are still skipped.
+- `DependencyGraphResolution::render_tree` prints a node's dependencies only once; later occurrences appear as `name (*)`. Output for trees and cycles is unchanged. Rendering is iterative and no longer overflows the stack on deep graphs.
+- `ResolverConfig.max_depth` documentation: neither `resolve` nor `resolve_graph` reads it; use `DependencyGraphConfig::max_depth`.
+- New optional Unix dependency `rustix` (enabled by the `deps` and `index` features) to kill a timed-out tool's whole process group. `Cargo.lock` reuses the existing 1.1.x entry.
 
 ### Deprecated
 
@@ -35,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `index::fetch_official_index_for_repos` and `fetch_official_index_for_repos_async`: one unknown repository fails the whole fetch, and packages are sorted by repository name. Migrate: `fetch_official_index_for_repos_async(repos).await?` → `fetch_official_index_with_async(repos, IndexFetchOptions::new()).await?.index` (check `.failures`).
 - `index::refresh_installed_cache`, `refresh_installed_cache_async`, `refresh_explicit_cache`, `refresh_explicit_cache_async`: on failure they clear the cache and return `Ok` with an empty set. Migrate: `refresh_installed_cache(Some(&mut c))?` → `try_refresh_installed_cache(Some(&mut c))?` (same for the others).
 - `index::get_installed_packages`: returns an empty set on failure. Migrate: `index::get_installed_packages()?` → `index::try_refresh_installed_cache(None)?` or `deps::get_installed_packages()?`.
+- `OfficialIndex::find_package_by_name`: use `OfficialIndex::get`. Migration: `index.find_package_by_name(name)` → `index.get(name)`. Difference: `get` returns `None` for a package added to `pkgs` after the last `rebuild_name_index` (call `rebuild_name_index` or build with `OfficialIndex::from_packages`).
 
 ### Removed
 
@@ -61,6 +67,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sandbox::analyze_pkgbuild` includes `depends_<arch>`-style arrays for the host architecture.
 - `pacman -Si` dependency and conflict parsing no longer drops real packages such as `which`, `at` and `r`; tokens are checked against pacman's package-name rules, and `.so` entries are still skipped. Only a line that starts with `Depends On`/`Conflicts With` is read as that field, so a `Description` mentioning those words no longer is.
 - Dependency graph: optional dependencies resolve the package instead of its description; split outputs no longer inherit overridden pkgbase dependencies; other architectures' dependencies are ignored; large `.SRCINFO` files no longer take quadratic time.
+- pacman, paru and yay calls no longer hang: local pacman queries are stopped after 10 s, AUR helper calls and the full `pacman -Qi` snapshot after 30 s, and output above 64 MiB is rejected. The process is killed and reaped, and the call reports failure through its existing error or fallback path.
+- Reverse-dependency analysis starts at most 8 per-package `pacman -Qi` calls plus one full `pacman -Qi`, instead of one call per visited package.
+- `determine_dependency_source` reports installed foreign (AUR/local) packages as `Local` and installed repository packages with their sync repository. It used to guess `core`/`extra` from the package name. Reverse-dependency reports now carry the sync repository and `is_core` instead of `Local` for every package.
+- `resolve_graph` no longer fetches metadata for packages beyond `max_nodes`.
+- `DependencyResolver::resolve` honors `ResolverConfig::include_optdepends`, `include_makedepends` and `include_checkdepends`.
+- `batch_fetch_official_deps` keeps going after a failed batch of 50 names.
+- `save_to_disk` replaces the file atomically (temp file + rename in the same directory) when it can create the temp file, writes through symlinks, keeps file permissions, and on a failure in the atomic path leaves the previous file intact. In a read-only directory or for a dangling symlink it keeps 0.3.0's in-place write.
+- The archweb API fallback of `fetch_official_index_async` (used when pacman is unavailable) now queries the repository names archweb accepts. It returns an error instead of an empty index when archweb rejects the query, and it caps the response size and page count.
+- `search_official` lowercases the query once per search.
 
 ### Security
 
