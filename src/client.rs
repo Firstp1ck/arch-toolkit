@@ -1432,7 +1432,7 @@ impl ArchClientBuilder {
     ///
     /// Details:
     /// - Reads configuration from `ARCH_TOOLKIT_*` environment variables
-    /// - Falls back to defaults for missing or invalid environment variables
+    /// - Falls back to defaults for missing values; invalid values are ignored and logged as a warning
     /// - Environment variables override default values
     /// - See module documentation for supported environment variables
     #[must_use]
@@ -1453,6 +1453,7 @@ impl ArchClientBuilder {
     /// - Reads configuration from `ARCH_TOOLKIT_*` environment variables
     /// - Environment variable values override existing builder values
     /// - Only sets values for environment variables that are present and valid
+    /// - Invalid values are ignored and logged as a warning naming the variable
     #[must_use]
     #[allow(clippy::missing_const_for_fn)] // Cannot be const: reads environment variables
     pub fn from_env_chain(self) -> Self {
@@ -1470,7 +1471,7 @@ impl ArchClientBuilder {
     /// - Reads configuration from `ARCH_TOOLKIT_*` environment variables
     /// - Environment variable values override existing builder values
     /// - Only sets values for environment variables that are present and valid
-    /// - Invalid environment variables are silently ignored
+    /// - Invalid values are ignored and logged as a warning naming the variable (the value is not logged)
     /// - Useful for allowing environment overrides of code-specified defaults
     #[must_use]
     #[allow(clippy::missing_const_for_fn)] // Cannot be const: reads environment variables
@@ -1778,7 +1779,7 @@ impl Default for ArchClientBuilder {
 #[allow(clippy::significant_drop_tightening)]
 mod tests {
     use super::*;
-    use crate::env::test_support::lock_env;
+    use crate::env::test_support::{capture_warnings, lock_env};
 
     #[test]
     fn test_arch_client_new() {
@@ -2162,6 +2163,32 @@ mod tests {
         assert_eq!(client.timeout, Duration::from_secs(DEFAULT_TIMEOUT_SECS));
         assert_eq!(client.retry_policy().max_retries, 3); // Default
         assert!(client.retry_policy().enabled); // Default
+    }
+
+    #[test]
+    /// What: Verify `with_env` ignores invalid values and logs one warning per variable.
+    ///
+    /// Inputs:
+    /// - `ARCH_TOOLKIT_TIMEOUT=abc`, `ARCH_TOOLKIT_MAX_RETRIES=-1` and a 60 s code timeout.
+    ///
+    /// Output:
+    /// - The code timeout and default retry count survive; exactly two warnings are logged.
+    ///
+    /// Details:
+    /// - SOL-20: before 0.4.0 these values were dropped without any diagnostic.
+    fn with_env_ignores_invalid_values_with_one_warning_each() {
+        let env = lock_env();
+        env.set("ARCH_TOOLKIT_TIMEOUT", "abc");
+        env.set("ARCH_TOOLKIT_MAX_RETRIES", "-1");
+        let (builder, warnings) = capture_warnings(|| {
+            ArchClientBuilder::new()
+                .timeout(Duration::from_mins(1))
+                .with_env()
+        });
+        assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
+        let client = builder.build().expect("client creation should succeed");
+        assert_eq!(client.timeout, Duration::from_mins(1));
+        assert_eq!(client.retry_policy().max_retries, 3);
     }
 
     #[test]
