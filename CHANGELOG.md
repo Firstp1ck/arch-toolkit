@@ -90,7 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `invalidate_cache().package(name)` now also removes info entries for the package, including batched entries.
 - Concurrent writers of the same disk-cache key no longer share one temporary file, which could publish a corrupt entry.
 - A disk-cache hit promoted to memory keeps its remaining lifetime instead of a fresh five minutes.
-- Expired disk-cache files and stale temporary files are now deleted every 64 disk writes; previously they accumulated forever. The sweep moves each candidate aside and re-checks it before deleting, so it never removes a fresh entry another thread or process wrote at the same moment.
+- Expired disk-cache files and stale temporary files are now deleted every 64 disk writes; previously they accumulated forever. The sweep re-checks and deletes each candidate while holding a per-directory lock file (`<subdir>/.lock`) that disk-cache writes and invalidations also take, so it never removes a fresh entry or undoes an invalidation from another thread or arch-toolkit process. Without lock support the sweep deletes no entries.
 
 ### Security
 

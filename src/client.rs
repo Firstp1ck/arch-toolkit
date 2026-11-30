@@ -2752,6 +2752,47 @@ mod cache_invalidation_tests {
         client
     }
 
+    #[cfg(feature = "cache-disk")]
+    #[test]
+    /// What: W07-I2-2: `try_package` during a sweep's check is never undone.
+    ///
+    /// Inputs:
+    /// - Live `comments:yay` and `pkgbuild:yay`; a sweep paused on each; a concurrent
+    ///   `invalidate_cache().try_package("yay")` on another client.
+    ///
+    /// Output:
+    /// - `try_package` returns `Ok` and both keys miss afterwards.
+    ///
+    /// Details:
+    /// - Port of the round-2 reproduction through the public client API.
+    fn try_package_during_sweep_check_stays_invalidated() {
+        use crate::cache::race_harness::{entry_path, pause_sweep, set_entry, spawn_op};
+        let temp = tempfile::TempDir::new().expect("tmp");
+        let dir = temp.path().to_path_buf();
+        drop(disk_cache_client(&dir));
+        for key in ["comments:yay", "pkgbuild:yay"] {
+            set_entry(&dir, key, "before-package-invalidation");
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            let sweep =
+                pause_sweep(&entry_path(&dir, key), now).expect("sweep takes the candidate");
+            let op_dir = dir.clone();
+            let invalidation = spawn_op(move || {
+                disk_cache_client(&op_dir)
+                    .invalidate_cache()
+                    .try_package("yay")
+                    .map(|_| ())
+                    .expect("try_package");
+            });
+            invalidation.wait_briefly();
+            sweep.finish();
+            invalidation.join();
+            let value: Option<String> = crate::cache::wrapper_at(&dir).get(key);
+            assert_eq!(value, None, "sweep resurrected {key} after try_package");
+        }
+    }
+
     /// What: Make a directory read-only and report whether that is enforced.
     ///
     /// Inputs:

@@ -8,6 +8,8 @@ mod config;
 #[cfg(feature = "cache-disk")]
 #[cfg(feature = "aur")]
 mod disk;
+#[cfg(all(test, feature = "cache-disk", feature = "aur"))]
+pub(crate) use disk::race_harness;
 #[cfg(feature = "aur")]
 mod memory;
 

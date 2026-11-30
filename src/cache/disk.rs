@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Subdirectories of the cache root, one per operation type.
@@ -23,10 +23,11 @@ const DISK_SWEEP_INTERVAL_WRITES: u32 = 64;
 /// file within milliseconds, so the margin keeps another process's in-flight file safe.
 const STALE_TEMP_AGE: Duration = Duration::from_mins(10);
 
-/// Extension of a file the sweep has renamed aside to re-check it (`<stem>.<pid>-<n>.sweep`).
-/// Such a name is never read as an entry; a leftover from a crashed sweep is removed like a
-/// stale temp file.
-const SWEEP_QUARANTINE_EXTENSION: &str = "sweep";
+/// Name of the advisory lock file in each cache subdirectory. Writers and explicit deletes
+/// hold it shared while they publish or unlink; the sweep holds it exclusively while it
+/// re-checks and unlinks one candidate. It has no extension, so it is never an entry or a
+/// temp file.
+const LOCK_FILE_NAME: &str = ".lock";
 
 /// Encoded names longer than this are replaced by a hash so the full temp file name
 /// (`<name>.<pid>-<counter>.tmp`, at most 236 bytes) stays under the 255-byte limit.
@@ -103,6 +104,11 @@ pub struct DiskCache {
     pub(crate) cache_dir: PathBuf,
     /// Successful writes so far; drives the sweep cadence (wraps on overflow).
     writes_since_sweep: AtomicU32,
+    /// Opens a subdirectory's lock file; `open_lock_file` except in tests that simulate a
+    /// filesystem without lock support.
+    lock_opener: fn(&Path) -> std::io::Result<File>,
+    /// Set once the "lock unavailable" debug message was logged for this instance.
+    lock_failure_logged: AtomicBool,
 }
 
 impl DiskCache {
@@ -145,6 +151,39 @@ impl DiskCache {
         Self {
             cache_dir,
             writes_since_sweep: AtomicU32::new(0),
+            lock_opener: open_lock_file,
+            lock_failure_logged: AtomicBool::new(false),
+        }
+    }
+
+    /// What: Take the shared lock of one cache subdirectory for a publish or unlink.
+    ///
+    /// Inputs:
+    /// - `dir`: Cache subdirectory that holds the file being published or removed
+    ///
+    /// Output:
+    /// - `Some(file)` holding the shared lock until dropped, or `None` without a lock
+    ///
+    /// Details:
+    /// - Blocks only while a sweep holds the lock for one candidate's check and unlink.
+    /// - If the lock file cannot be opened or locked (read-only directory, no lock
+    ///   support), the caller proceeds unlocked; the sweep then skips deletions itself, so
+    ///   writes and deletes never fail because locking is unsupported. Logged once per
+    ///   instance at debug level.
+    fn shared_lock(&self, dir: &Path) -> Option<File> {
+        let locked = (self.lock_opener)(dir).and_then(|file| file.lock_shared().map(|()| file));
+        match locked {
+            Ok(file) => Some(file),
+            Err(error) => {
+                if !self.lock_failure_logged.swap(true, Ordering::Relaxed) {
+                    tracing::debug!(
+                        dir = %dir.display(),
+                        %error,
+                        "disk cache lock unavailable; writing without it"
+                    );
+                }
+                None
+            }
         }
     }
 
@@ -201,7 +240,9 @@ impl DiskCache {
     /// Details:
     /// - A file with a different or missing stored key is left in place: the next `set`
     ///   for this key overwrites it and the sweep removes it once expired.
-    /// - An expired file for this key is removed (best effort).
+    /// - An expired file for this key is removed (best effort) the way the sweep removes
+    ///   one: under the exclusive lock and only if it is still expired, so a value another
+    ///   writer has just published is kept.
     /// - `remaining` is zero at the expiry second and huge for never-expiring entries.
     pub(crate) fn get_with_remaining_ttl<V: DeserializeOwned>(
         &self,
@@ -215,7 +256,7 @@ impl DiskCache {
         }
         let now = now_since_epoch();
         if expired_at(entry.cached_at, entry.ttl_seconds, now.as_secs()) {
-            let _ = fs::remove_file(&path);
+            self.remove_if_still_removable(&path, now.as_secs());
             return None;
         }
         let value = serde_json::from_str(&entry.data).ok()?;
@@ -233,26 +274,78 @@ impl DiskCache {
     ///
     /// Details:
     /// - `.json`: removed when expired or unparseable; keyless (0.3.0) files are kept
-    ///   until they expire. A candidate is first renamed to a sweep-owned quarantine name
-    ///   and re-checked there, so a live entry another writer published at the same path
-    ///   after the first check is put back instead of deleted (see `sweep_json_candidate`).
-    /// - `.tmp` and `.sweep`: removed when older than `STALE_TEMP_AGE`.
+    ///   until they expire. Each candidate is re-checked and unlinked under the
+    ///   subdirectory's exclusive lock (see `sweep_json_candidate`), so the sweep deletes
+    ///   only the content it judged; a contended lock skips the candidate until a later
+    ///   sweep.
+    /// - If the subdirectory's lock file cannot be opened, no `.json` file there is
+    ///   deleted.
+    /// - `.tmp`: removed when older than `STALE_TEMP_AGE`, without the lock (temp files are
+    ///   never entries).
     /// - Missing subdirectories are skipped; removal errors are logged at debug level and
     ///   never fail the caller.
     pub(crate) fn sweep_expired(&self) {
         let now_secs = now_since_epoch().as_secs();
         for subdir in SUBDIRS {
-            self.for_each_file(
-                subdir,
-                &mut |path| sweep_file(path, now_secs),
-                &mut |path, error| {
+            self.sweep_subdir(subdir, now_secs);
+        }
+    }
+
+    /// What: Sweep one cache subdirectory.
+    ///
+    /// Inputs:
+    /// - `subdir`: Subdirectory name
+    /// - `now_secs`: Sweep time in Unix seconds
+    ///
+    /// Output: None (errors are logged at debug level)
+    ///
+    /// Details:
+    /// - Opens the lock file once and locks it per candidate.
+    fn sweep_subdir(&self, subdir: &str, now_secs: u64) {
+        let dir = self.cache_dir.join(subdir);
+        let lock = match (self.lock_opener)(&dir) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                if error.kind() != ErrorKind::NotFound {
                     tracing::debug!(
-                        path = %path.display(),
+                        dir = %dir.display(),
                         %error,
-                        "disk cache sweep could not remove a file"
+                        "disk cache lock unavailable; sweep keeps every entry"
                     );
-                },
-            );
+                }
+                None
+            }
+        };
+        self.for_each_file(
+            subdir,
+            &mut |path| sweep_file(path, now_secs, lock.as_ref()),
+            &mut |path, error| {
+                tracing::debug!(
+                    path = %path.display(),
+                    %error,
+                    "disk cache sweep could not remove a file"
+                );
+            },
+        );
+    }
+
+    /// What: Remove an entry file if it is still expired or unparseable, under the lock.
+    ///
+    /// Inputs:
+    /// - `path`: Entry `.json` path
+    /// - `now_secs`: Current Unix seconds
+    ///
+    /// Output: None (best effort)
+    ///
+    /// Details:
+    /// - Same protocol as one sweep candidate; does nothing when the lock is contended or
+    ///   unavailable.
+    fn remove_if_still_removable(&self, path: &Path, now_secs: u64) {
+        let Some(dir) = path.parent() else {
+            return;
+        };
+        if let Ok(lock) = (self.lock_opener)(dir) {
+            let _ = sweep_json_candidate(path, now_secs, &lock, &mut || {});
         }
     }
 
@@ -267,8 +360,7 @@ impl DiskCache {
     ///
     /// Details:
     /// - Keyless (0.3.0) and unparseable files are skipped; a 0.4.0 reader never serves them.
-    /// - Also removes matching entries a concurrent sweep holds under a `.sweep` name, so the
-    ///   sweep cannot put an invalidated entry back.
+    /// - Unlinks under the subdirectory's shared lock (see `remove_files_where`).
     /// - A missing subdirectory is `Ok`.
     ///
     /// # Errors
@@ -283,7 +375,7 @@ impl DiskCache {
         self.remove_files_where(
             subdir,
             |path| {
-                (has_extension(path, "json") || has_extension(path, SWEEP_QUARANTINE_EXTENSION))
+                has_extension(path, "json")
                     && read_meta(path)
                         .and_then(|meta| meta.key)
                         .is_some_and(|stored| matches(&stored))
@@ -307,6 +399,8 @@ impl DiskCache {
     /// Details:
     /// - A missing subdirectory and files that vanish before removal are not errors.
     /// - Continues past every error so one bad file never blocks the rest.
+    /// - Holds the subdirectory's shared lock for the whole pass, so no sweep check and
+    ///   unlink runs in between; proceeds unlocked when the lock is unavailable.
     /// - Unlinks whatever is at the path when it is removed, so it suits explicit deletes
     ///   (`clear`, `invalidate_matching`) only; the sweep uses `sweep_file` instead.
     fn remove_files_where(
@@ -315,6 +409,7 @@ impl DiskCache {
         should_remove: impl Fn(&Path) -> bool,
         on_error: &mut impl FnMut(&Path, std::io::Error),
     ) {
+        let _lock = self.shared_lock(&self.cache_dir.join(subdir));
         self.for_each_file(
             subdir,
             &mut |path| {
@@ -339,6 +434,7 @@ impl DiskCache {
     ///
     /// Details:
     /// - A missing subdirectory is not an error.
+    /// - The lock file (`LOCK_FILE_NAME`) is never passed to `action`.
     /// - Continues past every error so one bad file never blocks the rest.
     fn for_each_file(
         &self,
@@ -354,6 +450,7 @@ impl DiskCache {
         };
         for entry in entries {
             let path = match entry {
+                Ok(entry) if entry.file_name() == LOCK_FILE_NAME => continue,
                 Ok(entry) => entry.path(),
                 Err(error) => {
                     on_error(&dir, error);
@@ -377,16 +474,22 @@ impl DiskCache {
     ///
     /// Details:
     /// - No `sync_all`: this is a cache, and a lost entry is only a miss.
+    /// - Only the rename runs under the subdirectory's shared lock; writing the temp file
+    ///   does not wait for a sweep.
     /// - The temp file is removed when the write or the rename fails.
     ///
     /// # Errors
     /// - Returns `Err(CacheError::Io)` if the temp file cannot be created or written, or
     ///   the rename fails.
-    fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), CacheError> {
+    fn write_atomically(&self, path: &Path, bytes: &[u8]) -> Result<(), CacheError> {
         let (temp_path, mut file) = create_unique_temp(path).map_err(CacheError::Io)?;
         let written = file.write_all(bytes);
         drop(file);
-        if let Err(error) = written.and_then(|()| fs::rename(&temp_path, path)) {
+        let published = written.and_then(|()| {
+            let _lock = path.parent().and_then(|dir| self.shared_lock(dir));
+            fs::rename(&temp_path, path)
+        });
+        if let Err(error) = published {
             let _ = fs::remove_file(&temp_path);
             return Err(CacheError::Io(error));
         }
@@ -595,6 +698,30 @@ fn read_meta(path: &Path) -> Option<DiskCacheMeta> {
     serde_json::from_reader(BufReader::new(file)).ok()
 }
 
+/// What: Open (creating if needed) the advisory lock file of one cache subdirectory.
+///
+/// Inputs:
+/// - `dir`: Cache subdirectory
+///
+/// Output:
+/// - The open lock file
+///
+/// Details:
+/// - Every caller opens its own descriptor; `flock`-style locks then exclude each other
+///   between threads of one process and between processes alike.
+/// - The file stays empty and is never removed.
+///
+/// # Errors
+/// - Returns the open error (for example a missing or read-only directory).
+fn open_lock_file(dir: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(LOCK_FILE_NAME))
+}
+
 /// What: Decide whether the sweep removes a file.
 ///
 /// Inputs:
@@ -602,18 +729,18 @@ fn read_meta(path: &Path) -> Option<DiskCacheMeta> {
 /// - `now_secs`: Current Unix seconds
 ///
 /// Output:
-/// - `true` for expired or unparseable `.json` files and stale `.tmp` and `.sweep` files
+/// - `true` for expired or unparseable `.json` files and stale `.tmp` files
 ///
 /// Details:
 /// - A `.json` file that cannot be opened is kept (it may be a permission problem).
-/// - A `.tmp` or `.sweep` file with an unknown age is kept.
-/// - This is only a pre-check for `.json` files; `sweep_json_candidate` decides again on
-///   the file it has taken ownership of.
+/// - A `.tmp` file with an unknown age is kept.
+/// - This is only a pre-check for `.json` files; `sweep_json_candidate` decides again
+///   under the lock.
 fn should_sweep(path: &Path, now_secs: u64) -> bool {
     if has_extension(path, "json") {
         return entry_is_removable(path, now_secs);
     }
-    (has_extension(path, "tmp") || has_extension(path, SWEEP_QUARANTINE_EXTENSION))
+    has_extension(path, "tmp")
         && fs::metadata(path)
             .and_then(|metadata| metadata.modified())
             .ok()
@@ -624,12 +751,12 @@ fn should_sweep(path: &Path, now_secs: u64) -> bool {
 /// What: Decide whether an entry file is expired or unparseable.
 ///
 /// Inputs:
-/// - `path`: Entry file (a `.json` or `.sweep` name)
+/// - `path`: Entry `.json` file
 /// - `now_secs`: Current Unix seconds
 ///
 /// Output:
-/// - `true` when the file parses as expired or does not parse; `false` when it is live
-///   or cannot be opened
+/// - `true` when the file parses as expired or does not parse; `false` when it is live,
+///   missing or cannot be opened
 ///
 /// Details:
 /// - Reads metadata only; the `data` payload is skipped.
@@ -647,138 +774,72 @@ fn entry_is_removable(path: &Path, now_secs: u64) -> bool {
 /// Inputs:
 /// - `path`: File in a cache subdirectory
 /// - `now_secs`: Current Unix seconds
+/// - `lock`: The subdirectory's open lock file, or `None` when it is unavailable
 ///
 /// Output:
-/// - `Ok(())` when the file was kept or removed
+/// - `Ok(())` when the file was kept, skipped or removed
 ///
 /// Details:
-/// - `.json` candidates go through `sweep_json_candidate`; stale temp files are removed.
+/// - `.json` candidates go through `sweep_json_candidate`, and are kept when `lock` is
+///   `None`; stale temp files are removed without the lock.
 ///
 /// # Errors
-/// - Returns a removal error other than `NotFound`.
-fn sweep_file(path: &Path, now_secs: u64) -> std::io::Result<()> {
+/// - Returns a lock or removal error other than `NotFound`.
+fn sweep_file(path: &Path, now_secs: u64, lock: Option<&File>) -> std::io::Result<()> {
     if !should_sweep(path, now_secs) {
         return Ok(());
     }
     if has_extension(path, "json") {
-        return sweep_json_candidate(path, now_secs);
+        return lock.map_or(Ok(()), |lock| {
+            sweep_json_candidate(path, now_secs, lock, &mut || {})
+        });
     }
     remove_ignoring_missing(path)
 }
 
-/// What: Remove a `.json` file the sweep judged expired or unparseable, without ever
-/// removing a live entry published at the same path in the meantime.
+/// What: Re-check one sweep candidate under the exclusive lock and unlink it if it is
+/// still expired or unparseable.
 ///
 /// Inputs:
-/// - `path`: Entry path that passed `should_sweep`
+/// - `path`: Entry path whose unlocked pre-check passed
 /// - `now_secs`: Current Unix seconds
+/// - `lock`: The subdirectory's open lock file
+/// - `after_check`: Called after the re-check, before the unlink, with the lock held; a
+///   no-op in production, a pause point in race tests
 ///
 /// Output:
-/// - `Ok(())` when the file was removed, put back, or already gone
+/// - `Ok(())` when the candidate was removed, kept, already gone, or skipped because the
+///   lock is held by a writer, an explicit delete or another sweep
 ///
 /// Details:
-/// - The pre-check and the removal are separate steps, and another writer (in this or
-///   another process) can rename a fresh entry onto `path` between them. Unlinking `path`
-///   would then delete that fresh entry. Instead the file at `path` is renamed atomically
-///   to a unique `.sweep` name, so the sweep owns exactly the inode it re-checks.
-/// - Readers miss the entry while it is held aside; they never see stale data.
+/// - Writers rename and explicit deletes unlink only under the shared lock, so between
+///   this re-check and this unlink no other arch-toolkit instance can change the file at
+///   `path`: the sweep deletes exactly the content it judged.
+/// - `try_lock` never waits, so a busy directory only postpones the candidate.
 ///
 /// # Errors
-/// - Returns a rename, restore or removal error other than `NotFound`.
-fn sweep_json_candidate(path: &Path, now_secs: u64) -> std::io::Result<()> {
-    quarantine_entry(path)?.map_or(Ok(()), |quarantine| {
-        settle_quarantined(&quarantine, path, now_secs)
-    })
-}
-
-/// What: Atomically move an entry file to a unique, sweep-owned name.
-///
-/// Inputs:
-/// - `path`: Entry path
-///
-/// Output:
-/// - `Some(quarantine_path)` (`<stem>.<pid>-<n>.sweep` next to `path`), or `None` when
-///   `path` no longer exists
-///
-/// Details:
-/// - Same-directory rename, so the move is atomic and keeps the file's mtime.
-///
-/// # Errors
-/// - Returns a rename error other than `NotFound`.
-fn quarantine_entry(path: &Path) -> std::io::Result<Option<PathBuf>> {
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let quarantine = path.with_file_name(format!(
-        "{stem}.{}-{counter}.{SWEEP_QUARANTINE_EXTENSION}",
-        std::process::id()
-    ));
-    match fs::rename(path, &quarantine) {
-        Ok(()) => Ok(Some(quarantine)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+/// - Returns a lock error other than contention (the candidate is then kept), or a
+///   removal or unlock error other than `NotFound`.
+fn sweep_json_candidate(
+    path: &Path,
+    now_secs: u64,
+    lock: &File,
+    after_check: &mut dyn FnMut(),
+) -> std::io::Result<()> {
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(std::fs::TryLockError::Error(error)) => return Err(error),
     }
-}
-
-/// What: Re-check a quarantined entry, put it back if it is live, then drop the quarantine name.
-///
-/// Inputs:
-/// - `quarantine`: Sweep-owned name from `quarantine_entry`
-/// - `path`: Original entry path
-/// - `now_secs`: Current Unix seconds
-///
-/// Output:
-/// - `Ok(())` when the quarantine name is gone and a live entry is back (or a newer one won)
-///
-/// Details:
-/// - Expired or unparseable: the quarantined file is deleted.
-/// - Live or unreadable: restored with `restore_without_replacing`, so an entry written
-///   to `path` after the quarantine rename is never overwritten.
-/// - If the restore fails, the quarantine file is kept; the stale-file cleanup removes it
-///   after `STALE_TEMP_AGE`.
-///
-/// # Errors
-/// - Returns a restore or removal error other than `NotFound`.
-fn settle_quarantined(quarantine: &Path, path: &Path, now_secs: u64) -> std::io::Result<()> {
-    if !entry_is_removable(quarantine, now_secs) {
-        restore_without_replacing(quarantine, path)?;
-    }
-    remove_ignoring_missing(quarantine)
-}
-
-/// What: Make a quarantined entry visible at `path` again unless something is already there.
-///
-/// Inputs:
-/// - `quarantine`: Sweep-owned name
-/// - `path`: Original entry path
-///
-/// Output:
-/// - `Ok(())` when the entry is back, `path` already holds a newer entry, or the quarantine
-///   file is gone (an explicit `clear` or invalidation removed it)
-///
-/// Details:
-/// - `hard_link` fails with `AlreadyExists` instead of replacing, which makes "restore
-///   only if absent" atomic. The caller removes the quarantine name afterwards.
-/// - On filesystems without hard links it falls back to an existence check plus rename.
-///   That fallback can only replace a newer live entry with an older live one that
-///   raced into the gap; it never publishes expired data.
-///
-/// # Errors
-/// - Returns the fallback's metadata or rename error.
-fn restore_without_replacing(quarantine: &Path, path: &Path) -> std::io::Result<()> {
-    match fs::hard_link(quarantine, path) {
-        Ok(()) => Ok(()),
-        Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound) => {
-            Ok(())
-        }
-        Err(_) => match fs::symlink_metadata(path) {
-            Ok(_) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => fs::rename(quarantine, path),
-            Err(error) => Err(error),
-        },
-    }
+    let removable = entry_is_removable(path, now_secs);
+    after_check();
+    let removed = if removable {
+        remove_ignoring_missing(path)
+    } else {
+        Ok(())
+    };
+    let unlocked = lock.unlock();
+    removed.and(unlocked)
 }
 
 /// What: Remove a file, treating "not found" as success.
@@ -856,7 +917,7 @@ where
 
         let json =
             serde_json::to_string(&entry).map_err(|e| CacheError::Serialization(e.to_string()))?;
-        Self::write_atomically(&path, json.as_bytes())?;
+        self.write_atomically(&path, json.as_bytes())?;
 
         if self
             .writes_since_sweep
@@ -877,10 +938,13 @@ where
     /// - `Result<(), CacheError>` indicating success or failure
     ///
     /// Details:
-    /// - Removes the cache file from disk
+    /// - Removes the cache file from disk under the subdirectory's shared lock, so a sweep
+    ///   never re-checks it across this unlink
     /// - A missing file is success
     fn invalidate(&self, key: &K) -> Result<(), CacheError> {
-        remove_ignoring_missing(&self.get_file_path(key.as_ref())).map_err(CacheError::Io)
+        let path = self.get_file_path(key.as_ref());
+        let _lock = path.parent().and_then(|dir| self.shared_lock(dir));
+        remove_ignoring_missing(&path).map_err(CacheError::Io)
     }
 
     /// What: Clear all entries from the disk cache.
@@ -891,19 +955,15 @@ where
     /// - `Result<(), CacheError>` indicating success or failure
     ///
     /// Details:
-    /// - Removes all `.json`, `.tmp` and `.sweep` files from the four subdirectories,
-    ///   regardless of age
+    /// - Removes all `.json` and `.tmp` files from the four subdirectories, regardless of
+    ///   age, under each subdirectory's shared lock; the lock file stays
     /// - Missing subdirectories are skipped; continues past errors and returns the first
     fn clear(&self) -> Result<(), CacheError> {
         let mut first_error = None;
         for subdir in SUBDIRS {
             self.remove_files_where(
                 subdir,
-                |path| {
-                    has_extension(path, "json")
-                        || has_extension(path, "tmp")
-                        || has_extension(path, SWEEP_QUARANTINE_EXTENSION)
-                },
+                |path| has_extension(path, "json") || has_extension(path, "tmp"),
                 &mut |_, error| {
                     first_error.get_or_insert(error);
                 },
@@ -1408,18 +1468,17 @@ mod correctness_tests {
         );
     }
     #[test]
-    /// What: W07-I1-1: a sweep must not delete a live entry published after its expiry check.
+    /// What: W07-I1-1: a sweep must not delete a live entry published after its pre-check.
     ///
     /// Inputs:
-    /// - An expired `search/refresh.json`; the sweep's check runs, then a real
-    ///   `DiskCache::set` publishes a fresh value, then the sweep acts on its decision.
+    /// - An expired `search/refresh.json`; the sweep's unlocked pre-check runs, then a real
+    ///   `DiskCache::set` publishes a fresh value, then the sweep handles the candidate.
     ///
     /// Output:
     /// - The fresh value is still readable afterwards.
     ///
     /// Details:
-    /// - Deterministic port of the reviewer's interleaving: the check and the action are
-    ///   called in sequence with the write in between.
+    /// - Sequential form of the reviewer's interleaving; the locked re-check decides.
     fn sweep_keeps_live_replacement_published_after_check() {
         let (cache, temp) = temp_cache();
         let path = cache.get_file_path("search:refresh");
@@ -1432,29 +1491,13 @@ mod correctness_tests {
         assert!(should_sweep(&path, now), "seed must be a sweep candidate");
         let writer = DiskCache::with_dir(temp.path().to_path_buf());
         set_str(&writer, "search:refresh", "fresh", Duration::from_hours(1)).expect("set");
-        sweep_json_candidate(&path, now).expect("sweep action");
+        let lock = open_lock_file(&temp.path().join("search")).expect("lock file");
+        sweep_json_candidate(&path, now, &lock, &mut || {}).expect("sweep action");
         assert_eq!(
             get_str(&cache, "search:refresh").as_deref(),
             Some("fresh"),
             "sweep deleted an unexpired replacement"
         );
-    }
-    /// What: List the `.sweep` quarantine files left in one subdirectory.
-    ///
-    /// Inputs:
-    /// - `dir`: Subdirectory path
-    ///
-    /// Output:
-    /// - Paths with the quarantine extension
-    ///
-    /// Details:
-    /// - Lets the sweep tests assert that no quarantine name is left behind.
-    fn quarantine_files(dir: &Path) -> Vec<PathBuf> {
-        fs::read_dir(dir)
-            .expect("read dir")
-            .map(|entry| entry.expect("dir entry").path())
-            .filter(|path| has_extension(path, SWEEP_QUARANTINE_EXTENSION))
-            .collect()
     }
 
     /// What: Publish raw entry text at `path` the way a writer does, by rename.
@@ -1473,6 +1516,31 @@ mod correctness_tests {
         fs::rename(temp_path, path).expect("rename");
     }
 
+    /// What: File names in one directory, sorted.
+    ///
+    /// Inputs:
+    /// - `dir`: Directory
+    ///
+    /// Output:
+    /// - Sorted file names
+    ///
+    /// Details:
+    /// - Lets tests assert that no aside copy of an entry exists.
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     /// What: W07-I1-1: a replacement that is itself expired is still removed.
     ///
@@ -1480,13 +1548,14 @@ mod correctness_tests {
     /// - Expired entry; after the pre-check another expired entry is renamed onto the path.
     ///
     /// Output:
-    /// - The path is gone and no quarantine file remains.
+    /// - The path is gone and only the lock file remains.
     ///
     /// Details:
-    /// - The re-check on the quarantined inode decides, not the stale pre-check.
+    /// - The locked re-check decides, not the stale pre-check.
     fn sweep_removes_expired_replacement() {
         let (_, temp) = temp_cache();
-        let path = temp.path().join("search").join("refresh.json");
+        let dir = temp.path().join("search");
+        let path = dir.join("refresh.json");
         publish_raw(
             &path,
             r#"{"key":"search:refresh","data":"\"old\"","cached_at":1,"ttl_seconds":1}"#,
@@ -1497,163 +1566,570 @@ mod correctness_tests {
             &path,
             r#"{"key":"search:refresh","data":"\"also old\"","cached_at":2,"ttl_seconds":1}"#,
         );
-        sweep_json_candidate(&path, now).expect("sweep action");
+        let lock = open_lock_file(&dir).expect("lock file");
+        sweep_json_candidate(&path, now, &lock, &mut || {}).expect("sweep action");
         assert!(!path.exists(), "expired replacement was kept");
-        assert_eq!(
-            quarantine_files(&temp.path().join("search")),
-            Vec::<PathBuf>::new()
-        );
+        assert_eq!(file_names(&dir), vec![LOCK_FILE_NAME.to_string()]);
     }
 
     #[test]
-    /// What: W07-I1-1: an unparseable entry is removed through the quarantine path.
+    /// What: An unparseable entry is removed by the locked candidate step.
     ///
     /// Inputs:
     /// - A `.json` file holding invalid JSON.
     ///
     /// Output:
-    /// - The file is gone and no quarantine file remains.
+    /// - The file is gone.
     ///
     /// Details:
-    /// - Unparseable files can never be served, so they are not restored.
+    /// - Unparseable files can never be served.
     fn sweep_removes_unparseable_candidate() {
         let (_, temp) = temp_cache();
-        let path = temp.path().join("info").join("broken.json");
+        let dir = temp.path().join("info");
+        let path = dir.join("broken.json");
         fs::write(&path, "{not json").expect("seed");
         let now = now_since_epoch().as_secs();
         assert!(should_sweep(&path, now));
-        sweep_json_candidate(&path, now).expect("sweep action");
+        let lock = open_lock_file(&dir).expect("lock file");
+        sweep_json_candidate(&path, now, &lock, &mut || {}).expect("sweep action");
         assert!(!path.exists(), "unparseable entry was kept");
-        assert_eq!(
-            quarantine_files(&temp.path().join("info")),
-            Vec::<PathBuf>::new()
-        );
     }
 
     #[test]
-    /// What: W07-I1-1: an entry published after the quarantine rename wins over the restore.
+    /// What: A sweep skips a candidate while a writer or delete holds the shared lock.
     ///
     /// Inputs:
-    /// - A live `older` entry held aside under a quarantine name, then a `newer` value
-    ///   written with `DiskCache::set` before the sweep settles.
+    /// - An expired entry; the test holds the subdirectory lock shared during one sweep.
     ///
     /// Output:
-    /// - Readers get `newer`; the quarantine file is gone.
+    /// - The entry survives that sweep and is removed by the next one.
     ///
     /// Details:
-    /// - Calls `quarantine_entry` and `settle_quarantined` separately to force the order.
-    fn sweep_restore_never_overwrites_newer_entry() {
-        let (cache, temp) = temp_cache();
-        set_str(&cache, "search:refresh", "older", Duration::from_hours(1)).expect("set");
-        let path = cache.get_file_path("search:refresh");
-        let quarantine = quarantine_entry(&path)
-            .expect("quarantine")
-            .expect("entry existed");
-        assert_eq!(get_str(&cache, "search:refresh"), None);
-        set_str(&cache, "search:refresh", "newer", Duration::from_hours(1)).expect("set");
-        settle_quarantined(&quarantine, &path, now_since_epoch().as_secs()).expect("settle");
-        assert_eq!(get_str(&cache, "search:refresh").as_deref(), Some("newer"));
-        assert_eq!(
-            quarantine_files(&temp.path().join("search")),
-            Vec::<PathBuf>::new()
-        );
-    }
-
-    #[test]
-    /// What: W07-I1-1: a live quarantined entry with nothing at its path is put back.
-    ///
-    /// Inputs:
-    /// - A live entry moved to its quarantine name.
-    ///
-    /// Output:
-    /// - The value is readable again and the quarantine file is gone.
-    ///
-    /// Details:
-    /// - Covers the restore branch without a competing writer.
-    fn sweep_restores_live_quarantined_entry() {
-        let (cache, temp) = temp_cache();
-        set_str(&cache, "info:yay", "v", Duration::from_hours(1)).expect("set");
-        let path = cache.get_file_path("info:yay");
-        let quarantine = quarantine_entry(&path)
-            .expect("quarantine")
-            .expect("entry existed");
-        settle_quarantined(&quarantine, &path, now_since_epoch().as_secs()).expect("settle");
-        assert_eq!(get_str(&cache, "info:yay").as_deref(), Some("v"));
-        assert_eq!(
-            quarantine_files(&temp.path().join("info")),
-            Vec::<PathBuf>::new()
-        );
-    }
-
-    #[test]
-    /// What: W07-I1-1: quarantine files left by a crashed sweep are removed after `STALE_TEMP_AGE`.
-    ///
-    /// Inputs:
-    /// - A live-content `.sweep` file with mtime an hour ago and a fresh one.
-    ///
-    /// Output:
-    /// - The old one is removed and not restored; the fresh one (another sweep's
-    ///   in-flight file) stays.
-    ///
-    /// Details:
-    /// - Age decides, as for `.tmp`, so a leftover never resurrects an entry.
-    fn sweep_removes_only_stale_quarantine_files() {
+    /// - `try_lock` never waits, so a busy directory only postpones deletion.
+    fn sweep_skips_candidate_while_lock_is_held() {
         let (cache, temp) = temp_cache();
         let dir = temp.path().join("search");
-        let now = now_since_epoch().as_secs();
-        let content =
-            format!(r#"{{"key":"search:x","data":"\"v\"","cached_at":{now},"ttl_seconds":3600}}"#);
-        let stale = dir.join("x.1-1.sweep");
-        let fresh = dir.join("x.1-2.sweep");
-        fs::write(&stale, &content).expect("stale");
-        fs::write(&fresh, &content).expect("fresh");
+        let path = dir.join("held.json");
+        fs::write(
+            &path,
+            r#"{"key":"search:held","data":"\"v\"","cached_at":1,"ttl_seconds":1}"#,
+        )
+        .expect("seed");
+        let holder = open_lock_file(&dir).expect("lock file");
+        holder.lock_shared().expect("shared lock");
+        cache.sweep_expired();
+        assert!(path.exists(), "sweep deleted a candidate under a held lock");
+        drop(holder);
+        cache.sweep_expired();
+        assert!(
+            !path.exists(),
+            "expired candidate was kept after the lock was released"
+        );
+    }
+
+    /// What: Lock opener that fails like a filesystem without lock support.
+    ///
+    /// Inputs:
+    /// - `_dir`: Ignored
+    ///
+    /// Output:
+    /// - Always `Err(ErrorKind::Unsupported)`
+    ///
+    /// Details:
+    /// - Injected through `DiskCache::lock_opener`.
+    fn unsupported_lock(_dir: &Path) -> std::io::Result<File> {
+        Err(std::io::Error::new(
+            ErrorKind::Unsupported,
+            "locks unsupported in this test",
+        ))
+    }
+
+    #[test]
+    /// What: Without a usable lock the sweep deletes no entry, while `set`, `get`,
+    /// `invalidate` and `clear` keep working.
+    ///
+    /// Inputs:
+    /// - A cache whose lock opener always fails; an expired entry; a stale temp file.
+    ///
+    /// Output:
+    /// - The first `set` (which sweeps) succeeds and the expired entry stays; reads hit;
+    ///   `invalidate` and `clear` succeed; the stale temp file is still cleaned up.
+    ///
+    /// Details:
+    /// - Locking problems must never fail a cache operation.
+    fn unavailable_lock_skips_sweep_but_not_operations() {
+        let (mut cache, temp) = temp_cache();
+        cache.lock_opener = unsupported_lock;
+        let dir = temp.path().join("search");
+        let expired = dir.join("expired.json");
+        fs::write(
+            &expired,
+            r#"{"key":"search:expired","data":"\"v\"","cached_at":1,"ttl_seconds":1}"#,
+        )
+        .expect("seed");
+        let stale = dir.join("old.1-1.tmp");
+        let file = File::create(&stale).expect("stale temp");
         let hour_ago = SystemTime::now()
             .checked_sub(Duration::from_hours(1))
             .expect("time an hour ago");
-        let file = OpenOptions::new().write(true).open(&stale).expect("open");
         file.set_modified(hour_ago).expect("set mtime");
         drop(file);
-        cache.sweep_expired();
-        assert!(!stale.exists(), "stale quarantine file was kept");
-        assert!(fresh.exists(), "fresh quarantine file was removed");
-        assert!(!dir.join("x.json").exists(), "quarantine file was restored");
+        set_str(&cache, "search:live", "v", Duration::from_hours(1)).expect("set");
+        assert!(expired.exists(), "sweep deleted an entry without the lock");
+        assert!(!stale.exists(), "stale temp cleanup needs no lock");
+        assert_eq!(get_str(&cache, "search:live").as_deref(), Some("v"));
+        assert_eq!(get_str(&cache, "search:expired"), None);
+        assert!(expired.exists(), "get deleted an entry without the lock");
+        <DiskCache as Cache<String, String>>::invalidate(&cache, &"search:live".to_string())
+            .expect("invalidate");
+        assert_eq!(get_str(&cache, "search:live"), None);
+        <DiskCache as Cache<String, String>>::clear(&cache).expect("clear");
+        assert!(!expired.exists(), "clear kept an entry without the lock");
     }
 
     #[test]
-    /// What: Explicit deletes also reach entries a sweep holds under a quarantine name.
+    /// What: The lock file is never treated as an entry or a temp file.
     ///
     /// Inputs:
-    /// - Two quarantined entries; `invalidate_matching` for one key, then `clear`.
+    /// - A `.lock` file that holds expired-entry JSON and is an hour old.
     ///
     /// Output:
-    /// - The matching one goes first, the other with `clear`; settling a removed one
-    ///   restores nothing.
+    /// - It survives the sweep, `invalidate_matching` for every key, and `clear`, and none
+    ///   of them report an error.
     ///
     /// Details:
-    /// - Keeps an invalidated entry from being put back by a concurrent sweep.
-    fn explicit_deletes_remove_quarantined_entries() {
+    /// - Its content would make it removable if it were listed as an entry.
+    fn lock_file_is_never_an_entry() {
         let (cache, temp) = temp_cache();
-        set_str(&cache, "info:yay", "v", Duration::from_hours(1)).expect("set");
-        set_str(&cache, "info:paru", "v", Duration::from_hours(1)).expect("set");
-        let yay = cache.get_file_path("info:yay");
-        let paru = cache.get_file_path("info:paru");
-        let yay_q = quarantine_entry(&yay).expect("q").expect("existed");
-        let paru_q = quarantine_entry(&paru).expect("q").expect("existed");
+        let dir = temp.path().join("search");
+        let lock_path = dir.join(LOCK_FILE_NAME);
+        fs::write(
+            &lock_path,
+            r#"{"key":"search:x","data":"\"v\"","cached_at":1,"ttl_seconds":1}"#,
+        )
+        .expect("seed lock file");
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .expect("open");
+        let hour_ago = SystemTime::now()
+            .checked_sub(Duration::from_hours(1))
+            .expect("time an hour ago");
+        file.set_modified(hour_ago).expect("set mtime");
+        drop(file);
+        cache.sweep_expired();
+        assert!(lock_path.exists(), "sweep removed the lock file");
         cache
-            .invalidate_matching("info", |key| key == "info:yay")
-            .expect("invalidate");
-        assert!(!yay_q.exists());
-        assert!(paru_q.exists());
-        settle_quarantined(&yay_q, &yay, now_since_epoch().as_secs()).expect("settle");
-        assert_eq!(
-            get_str(&cache, "info:yay"),
-            None,
-            "invalidated entry came back"
+            .invalidate_matching("search", |_| true)
+            .expect("invalidate_matching");
+        assert!(
+            lock_path.exists(),
+            "invalidate_matching removed the lock file"
         );
         <DiskCache as Cache<String, String>>::clear(&cache).expect("clear");
+        assert!(lock_path.exists(), "clear removed the lock file");
+    }
+}
+
+/// What: Test-only tools that pause a sweep inside its locked check-and-unlink step.
+///
+/// Inputs: None (module)
+///
+/// Output:
+/// - `pause_sweep`, `spawn_op` and entry helpers for deterministic race tests
+///
+/// Details:
+/// - Shared by the disk-cache tests and the client `try_package` race test.
+#[cfg(test)]
+pub mod race_harness {
+    use super::{Cache, DiskCache, open_lock_file, sweep_json_candidate};
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    /// How long a background operation gets to finish while a sweep is paused. With the lock
+    /// in place it stays blocked for this whole time; without it, it finishes well within it.
+    const BLOCKED_WAIT: Duration = Duration::from_millis(300);
+
+    /// What: A sweep candidate step stopped right after its re-check, before any unlink.
+    ///
+    /// Inputs: None (built by `pause_sweep`)
+    ///
+    /// Output:
+    /// - Handle to resume and join the sweep thread
+    ///
+    /// Details:
+    /// - The sweep thread holds the directory lock exclusively while paused.
+    pub struct PausedSweep {
+        /// Wakes the paused sweep.
+        resume: mpsc::Sender<()>,
+        /// Sweep thread; returns the candidate step's result.
+        handle: JoinHandle<std::io::Result<()>>,
+    }
+
+    impl PausedSweep {
+        /// What: Let the paused sweep finish its candidate and wait for it.
+        ///
+        /// Inputs: None
+        ///
+        /// Output: None
+        ///
+        /// Details:
+        /// - Panics if the sweep step returned an error.
+        pub fn finish(self) {
+            let _ = self.resume.send(());
+            self.handle
+                .join()
+                .expect("sweep thread")
+                .expect("sweep candidate step");
+        }
+    }
+
+    /// What: Start one sweep candidate step on a thread and pause it after its re-check.
+    ///
+    /// Inputs:
+    /// - `path`: Entry path the sweep treats as a candidate (its pre-check already passed)
+    /// - `now_secs`: Sweep time
+    ///
+    /// Output:
+    /// - `Some(PausedSweep)` when the sweep took the candidate; `None` when it skipped it
+    ///   (the step returned without reaching the pause point)
+    ///
+    /// Details:
+    /// - Opens its own lock file descriptor, like a sweep in another process.
+    pub fn pause_sweep(path: &Path, now_secs: u64) -> Option<PausedSweep> {
+        let path = path.to_path_buf();
+        let (reached_tx, reached_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+            let lock = open_lock_file(&dir)?;
+            sweep_json_candidate(&path, now_secs, &lock, &mut || {
+                let _ = reached_tx.send(());
+                let _ = resume_rx.recv();
+            })
+        });
+        if reached_rx.recv_timeout(Duration::from_secs(10)).is_ok() {
+            return Some(PausedSweep {
+                resume: resume_tx,
+                handle,
+            });
+        }
+        handle
+            .join()
+            .expect("sweep thread")
+            .expect("sweep candidate step");
+        None
+    }
+
+    /// What: A cache operation running on its own thread.
+    ///
+    /// Inputs: None (built by `spawn_op`)
+    ///
+    /// Output:
+    /// - Handle to wait for and join the operation
+    ///
+    /// Details:
+    /// - Assertions inside the operation surface on `join`.
+    pub struct BackgroundOp {
+        /// Signalled when the operation returns.
+        done: mpsc::Receiver<()>,
+        /// Operation thread.
+        handle: JoinHandle<()>,
+    }
+
+    impl BackgroundOp {
+        /// What: Give the operation `BLOCKED_WAIT` to finish.
+        ///
+        /// Inputs: None
+        ///
+        /// Output:
+        /// - `true` if it finished, `false` if it is still blocked
+        ///
+        /// Details:
+        /// - Never fails the test by itself; callers assert on the final state.
+        pub fn wait_briefly(&self) -> bool {
+            self.done.recv_timeout(BLOCKED_WAIT).is_ok()
+        }
+
+        /// What: Wait for the operation to return.
+        ///
+        /// Inputs: None
+        ///
+        /// Output: None
+        ///
+        /// Details:
+        /// - Re-raises a panic from the operation.
+        pub fn join(self) {
+            self.handle.join().expect("background cache operation");
+        }
+    }
+
+    /// What: Run a cache operation on a new thread.
+    ///
+    /// Inputs:
+    /// - `op`: Operation, typically a `set`, `invalidate` or `try_package` on a fresh cache
+    ///
+    /// Output:
+    /// - `BackgroundOp` handle
+    ///
+    /// Details:
+    /// - The operation runs concurrently with a paused sweep, as another thread or
+    ///   process would.
+    pub fn spawn_op(op: impl FnOnce() + Send + 'static) -> BackgroundOp {
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            op();
+            let _ = done_tx.send(());
+        });
+        BackgroundOp {
+            done: done_rx,
+            handle,
+        }
+    }
+
+    /// What: Path of the disk entry for `key` under `dir`.
+    ///
+    /// Inputs:
+    /// - `dir`: Cache root; `key`: Full cache key
+    ///
+    /// Output:
+    /// - Entry `.json` path
+    ///
+    /// Details:
+    /// - Same mapping `DiskCache` uses.
+    pub fn entry_path(dir: &Path, key: &str) -> PathBuf {
+        DiskCache::with_dir(dir.to_path_buf()).get_file_path(key)
+    }
+
+    /// What: Store a string entry with a one-hour TTL through a fresh `DiskCache`.
+    ///
+    /// Inputs:
+    /// - `dir`: Cache root; `key`: Full cache key; `value`: Value
+    ///
+    /// Output: None
+    ///
+    /// Details:
+    /// - Panics if the write fails.
+    pub fn set_entry(dir: &Path, key: &str, value: &str) {
+        <DiskCache as Cache<String, String>>::set(
+            &DiskCache::with_dir(dir.to_path_buf()),
+            &key.to_string(),
+            &value.to_string(),
+            Duration::from_hours(1),
+        )
+        .expect("set");
+    }
+}
+
+#[cfg(test)]
+mod sweep_race_tests {
+    use super::race_harness::{pause_sweep, set_entry, spawn_op};
+    use super::*;
+    use tempfile::TempDir;
+
+    /// What: Create a temp directory with the four cache subdirectories.
+    ///
+    /// Inputs: None
+    ///
+    /// Output:
+    /// - `TempDir`; keep it alive for the test's duration
+    ///
+    /// Details:
+    /// - Never touches the user's cache directory.
+    fn temp_root() -> TempDir {
+        let temp = TempDir::new().expect("temp dir");
+        for subdir in SUBDIRS {
+            fs::create_dir_all(temp.path().join(subdir)).expect("subdir");
+        }
+        temp
+    }
+
+    /// What: Read a string value through a fresh disk cache on `dir`.
+    ///
+    /// Inputs:
+    /// - `dir`: Cache root; `key`: Full cache key
+    ///
+    /// Output:
+    /// - Cached value or `None`
+    ///
+    /// Details:
+    /// - A fresh instance reads disk only, as another process would.
+    fn read(dir: &Path, key: &str) -> Option<String> {
+        DiskCache::with_dir(dir.to_path_buf())
+            .get_with_remaining_ttl::<String>(key)
+            .map(|(value, _)| value)
+    }
+
+    #[test]
+    /// What: W07-I1-1: a value written while a sweep checks an expired entry survives.
+    ///
+    /// Inputs:
+    /// - Expired `search:refresh`; a sweep paused after its check; a concurrent `set`.
+    ///
+    /// Output:
+    /// - The fresh value is readable afterwards.
+    ///
+    /// Details:
+    /// - Port of the round-1 reproduction. On 76571d1 the write lands between check and
+    ///   unlink and is deleted.
+    fn sweep_keeps_value_written_during_its_check() {
+        let temp = temp_root();
+        let dir = temp.path().to_path_buf();
+        let key = "search:refresh";
+        let path = super::race_harness::entry_path(&dir, key);
+        fs::write(
+            &path,
+            r#"{"key":"search:refresh","data":"\"old\"","cached_at":1,"ttl_seconds":1}"#,
+        )
+        .expect("seed");
+        let now = now_since_epoch().as_secs();
+        let sweep = pause_sweep(&path, now).expect("sweep takes the expired candidate");
+        let writer_dir = dir.clone();
+        let writer = spawn_op(move || set_entry(&writer_dir, key, "fresh"));
+        writer.wait_briefly();
+        sweep.finish();
+        writer.join();
         assert_eq!(
-            quarantine_files(&temp.path().join("info")),
-            Vec::<PathBuf>::new()
+            read(&dir, key).as_deref(),
+            Some("fresh"),
+            "sweep deleted an unexpired replacement"
+        );
+    }
+
+    #[test]
+    /// What: W07-I2-1: overlapping sweeps never roll a completed write back.
+    ///
+    /// Inputs:
+    /// - Live `older`; sweep A paused on it; a `set` of `newest`; sweep B on the same path.
+    ///
+    /// Output:
+    /// - Reads return `newest`.
+    ///
+    /// Details:
+    /// - Port of the round-2 reproduction. On 3c0e3c3 A restores `older` and B drops
+    ///   `newest`.
+    fn overlapping_sweeps_keep_newest_write() {
+        let temp = temp_root();
+        let dir = temp.path().to_path_buf();
+        let key = "search:refresh";
+        set_entry(&dir, key, "older");
+        let path = super::race_harness::entry_path(&dir, key);
+        let now = now_since_epoch().as_secs();
+        let first = pause_sweep(&path, now).expect("first sweep takes the candidate");
+        let writer_dir = dir.clone();
+        let writer = spawn_op(move || set_entry(&writer_dir, key, "newest"));
+        writer.wait_briefly();
+        let second = pause_sweep(&path, now);
+        first.finish();
+        if let Some(second) = second {
+            second.finish();
+        }
+        writer.join();
+        assert_eq!(
+            read(&dir, key).as_deref(),
+            Some("newest"),
+            "sweeps rolled back the last successful write"
+        );
+    }
+
+    #[test]
+    /// What: W07-I2-2: an invalidation during a sweep's check is never undone.
+    ///
+    /// Inputs:
+    /// - Live entries for `pkgbuild:yay` and `info:yay`; a sweep paused on each; a
+    ///   concurrent `CacheWrapper::invalidate` and `invalidate_matching`.
+    ///
+    /// Output:
+    /// - Both invalidations return `Ok` and both keys miss afterwards.
+    ///
+    /// Details:
+    /// - Port of the round-2 reproduction. On 3c0e3c3 the sweep restores the value.
+    fn invalidation_during_sweep_check_stays_invalidated() {
+        let temp = temp_root();
+        let dir = temp.path().to_path_buf();
+        for key in ["pkgbuild:yay", "info:yay"] {
+            set_entry(&dir, key, "before-invalidation");
+            let path = super::race_harness::entry_path(&dir, key);
+            let sweep =
+                pause_sweep(&path, now_since_epoch().as_secs()).expect("sweep takes the candidate");
+            let op_dir = dir.clone();
+            let invalidation = spawn_op(move || {
+                if key.starts_with("info:") {
+                    DiskCache::with_dir(op_dir)
+                        .invalidate_matching("info", |stored| stored == "info:yay")
+                        .expect("invalidate_matching");
+                } else {
+                    crate::cache::wrapper_at(&op_dir)
+                        .invalidate(key)
+                        .expect("invalidate");
+                }
+            });
+            invalidation.wait_briefly();
+            sweep.finish();
+            invalidation.join();
+            assert_eq!(read(&dir, key), None, "sweep resurrected invalidated {key}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: W07-I2-3: no code path can publish an older value over a newer one.
+    ///
+    /// Inputs:
+    /// - Live `older`; a sweep paused on it while a `set` of `newest` runs; then more sweeps.
+    ///
+    /// Output:
+    /// - The writer stays blocked while the sweep holds the lock; reads return `newest`; the
+    ///   entry keeps the inode the writer published, and the directory holds only the entry
+    ///   and the lock file.
+    ///
+    /// Details:
+    /// - The sweep never renames, links or copies an entry, so `set`'s rename is the only
+    ///   way a value is published and the last completed `set` wins.
+    fn sweep_never_republishes_an_entry() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = temp_root();
+        let dir = temp.path().to_path_buf();
+        let key = "search:refresh";
+        set_entry(&dir, key, "older");
+        let path = super::race_harness::entry_path(&dir, key);
+        let now = now_since_epoch().as_secs();
+        let sweep = pause_sweep(&path, now).expect("sweep takes the candidate");
+        let writer_dir = dir.clone();
+        let writer = spawn_op(move || set_entry(&writer_dir, key, "newest"));
+        assert!(
+            !writer.wait_briefly(),
+            "writer published during the sweep's locked check"
+        );
+        sweep.finish();
+        writer.join();
+        let published = fs::metadata(&path).expect("entry").ino();
+        DiskCache::with_dir(dir.clone()).sweep_expired();
+        if let Some(again) = pause_sweep(&path, now) {
+            again.finish();
+        }
+        assert_eq!(read(&dir, key).as_deref(), Some("newest"));
+        assert_eq!(
+            fs::metadata(&path).expect("entry").ino(),
+            published,
+            "sweep republished the entry"
+        );
+        let mut names: Vec<String> = fs::read_dir(dir.join("search"))
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![LOCK_FILE_NAME.to_string(), "refresh.json".to_string()]
         );
     }
 }
