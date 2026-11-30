@@ -304,6 +304,9 @@ mod tests {
     fn all_official_empty_index() {
         let index = OfficialIndex::default();
         let all = all_official(&index);
-        assert!(all.is_empty());
+        assert!(
+            all.is_empty(),
+            "all_official result should be empty, got {all:?}"
+        );
     }
 }

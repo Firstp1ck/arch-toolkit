@@ -150,7 +150,11 @@ mod tests {
         let handle =
             spawn_index_refresh(async { Result::<OfficialIndex>::Ok(OfficialIndex::default()) });
         let index = handle.wait().await.expect("refresh result");
-        assert!(index.pkgs.is_empty());
+        assert!(
+            index.pkgs.is_empty(),
+            "pkgs should be empty, got {:?}",
+            index.pkgs
+        );
     }
 
     #[tokio::test]

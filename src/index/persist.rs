@@ -374,7 +374,11 @@ mod tests {
 
         save_to_disk(&index, &path).expect("save should succeed");
         let loaded = load_from_disk(&path).expect("load should succeed");
-        assert!(loaded.pkgs.is_empty());
+        assert!(
+            loaded.pkgs.is_empty(),
+            "pkgs should be empty, got {:?}",
+            loaded.pkgs
+        );
 
         let _ = std::fs::remove_file(&path);
     }

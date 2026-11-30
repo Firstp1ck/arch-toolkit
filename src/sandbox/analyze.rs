@@ -399,7 +399,10 @@ optdepends=('cups: printing support')
         let (installed, provided) = sets(&["glibc", "rust"]);
         let info = analyze_srcinfo("demo", srcinfo, &installed, &provided);
         assert!(info.is_ready_to_build());
-        assert!(info.missing_packages().is_empty());
+        assert!(
+            info.missing_packages().is_empty(),
+            "ready package must have no missing packages"
+        );
         assert_eq!(info.optdepends.len(), 1);
     }
 
@@ -417,7 +420,11 @@ optdepends=('cups: printing support')
     fn empty_input() {
         let (installed, provided) = sets(&[]);
         let info = analyze_pkgbuild("empty", "", &installed, &provided);
-        assert!(info.depends.is_empty());
+        assert!(
+            info.depends.is_empty(),
+            "depends should be empty, got {:?}",
+            info.depends
+        );
         assert!(info.is_ready_to_build());
     }
 }

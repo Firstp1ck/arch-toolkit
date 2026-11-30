@@ -258,7 +258,11 @@ mod tests {
             ["pacman", "-S", "--needed", "--noconfirm", "--", "a", "b"]
         );
         assert_eq!(plan.official, ["a", "b"]);
-        assert!(plan.aur.is_empty());
+        assert!(
+            plan.aur.is_empty(),
+            "aur should be empty, got {:?}",
+            plan.aur
+        );
     }
 
     #[test]
@@ -421,8 +425,20 @@ mod tests {
     fn empty_targets_empty_plan() {
         let plan = build_batch_install(&[], None, None, &InstallOptions::default(), NO_INSTALLED)
             .expect("plan");
-        assert!(plan.commands.is_empty());
-        assert!(plan.official.is_empty());
-        assert!(plan.aur.is_empty());
+        assert!(
+            plan.commands.is_empty(),
+            "commands should be empty, got {:?}",
+            plan.commands
+        );
+        assert!(
+            plan.official.is_empty(),
+            "official should be empty, got {:?}",
+            plan.official
+        );
+        assert!(
+            plan.aur.is_empty(),
+            "aur should be empty, got {:?}",
+            plan.aur
+        );
     }
 }

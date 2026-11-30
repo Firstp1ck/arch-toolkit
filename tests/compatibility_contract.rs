@@ -171,7 +171,8 @@ mod tests {
         assert!(
             arch_toolkit::index::load_from_disk_or_default(&path)
                 .pkgs
-                .is_empty()
+                .is_empty(),
+            "corrupt index must load as an empty default"
         );
     }
 

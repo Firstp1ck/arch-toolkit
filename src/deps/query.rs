@@ -623,7 +623,7 @@ mod tests {
     fn test_get_installed_version_integration() {
         // Test with a package that should be installed (pacman itself)
         if let Ok(version) = get_installed_version("pacman") {
-            assert!(!version.is_empty());
+            assert_ne!(version, "");
             println!("Installed pacman version: {version}");
         }
     }
@@ -633,7 +633,7 @@ mod tests {
     fn test_get_available_version_integration() {
         // Test with a package that should be in repos
         if let Some(version) = get_available_version("pacman") {
-            assert!(!version.is_empty());
+            assert_ne!(version, "");
             println!("Available pacman version: {version}");
         }
     }

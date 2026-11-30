@@ -301,7 +301,11 @@ fn test_graph_resolver_fixture_transitive_provider_and_cache() -> Result<()> {
             && node.provenance.provider.as_deref() == Some("real-provider")
             && node.provenance.requested_name == "virtual-lib"
     }));
-    assert!(graph.diagnostics.is_empty());
+    assert!(
+        graph.diagnostics.is_empty(),
+        "diagnostics should be empty, got {:?}",
+        graph.diagnostics
+    );
     assert_eq!(graph.render_tree(), graph.render_tree());
     assert!(graph.render_tree().contains("real-provider"));
     Ok(())
@@ -627,12 +631,12 @@ mod aur_tests {
     async fn test_fetch_srcinfo_from_aur() -> Result<()> {
         let client = Client::new();
         let srcinfo: String = fetch_srcinfo(&client, "yay").await?;
-        assert!(!srcinfo.is_empty());
+        assert_ne!(srcinfo, "");
 
         // Should be valid .SRCINFO format
         let data = parse_srcinfo(&srcinfo);
         assert_eq!(data.pkgname, "yay");
-        assert!(!data.pkgver.is_empty());
+        assert_ne!(data.pkgver, "");
         Ok(())
     }
 
@@ -645,7 +649,7 @@ mod aur_tests {
         let data = parse_srcinfo(&srcinfo);
 
         assert_eq!(data.pkgname, "paru");
-        assert!(!data.pkgver.is_empty());
+        assert_ne!(data.pkgver, "");
         // Should have some dependencies
         println!("Found {} dependencies for paru", data.depends.len());
         Ok(())

@@ -650,7 +650,10 @@ pkgver = 1.0.0
 ";
 
         let conflicts = parse_srcinfo_conflicts(srcinfo);
-        assert!(conflicts.is_empty());
+        assert!(
+            conflicts.is_empty(),
+            "conflicts should be empty, got {conflicts:?}"
+        );
     }
 
     #[test]
@@ -783,13 +786,41 @@ pkgver = 1.0.0
         assert_eq!(data.pkgname, "");
         assert_eq!(data.pkgver, "");
         assert_eq!(data.pkgrel, "");
-        assert!(data.depends.is_empty());
-        assert!(data.makedepends.is_empty());
-        assert!(data.checkdepends.is_empty());
-        assert!(data.optdepends.is_empty());
-        assert!(data.conflicts.is_empty());
-        assert!(data.provides.is_empty());
-        assert!(data.replaces.is_empty());
+        assert!(
+            data.depends.is_empty(),
+            "depends should be empty, got {:?}",
+            data.depends
+        );
+        assert!(
+            data.makedepends.is_empty(),
+            "makedepends should be empty, got {:?}",
+            data.makedepends
+        );
+        assert!(
+            data.checkdepends.is_empty(),
+            "checkdepends should be empty, got {:?}",
+            data.checkdepends
+        );
+        assert!(
+            data.optdepends.is_empty(),
+            "optdepends should be empty, got {:?}",
+            data.optdepends
+        );
+        assert!(
+            data.conflicts.is_empty(),
+            "conflicts should be empty, got {:?}",
+            data.conflicts
+        );
+        assert!(
+            data.provides.is_empty(),
+            "provides should be empty, got {:?}",
+            data.provides
+        );
+        assert!(
+            data.replaces.is_empty(),
+            "replaces should be empty, got {:?}",
+            data.replaces
+        );
     }
 
     #[test]

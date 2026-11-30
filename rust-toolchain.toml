@@ -1,0 +1,9 @@
+# Lint toolchain for clippy, rustfmt, rustdoc and tests, used locally and in CI.
+# The crate denies clippy `pedantic` and `nursery`, so every new stable can add
+# failing lints without a code change (CI was red from 2026-11-03 for that reason).
+# Bump this deliberately in its own PR together with the lint fixes it needs.
+# MSRV checks use `cargo +<rust-version>` and are not affected by this file.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

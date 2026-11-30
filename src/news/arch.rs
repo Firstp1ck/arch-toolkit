@@ -385,8 +385,14 @@ mod tests {
     /// Details:
     /// - Parser must degrade gracefully on unexpected content.
     fn handles_garbage() {
-        assert!(parse_arch_news_rss("", 10, None).is_empty());
-        assert!(parse_arch_news_rss("not xml at all", 10, None).is_empty());
+        assert!(
+            parse_arch_news_rss("", 10, None).is_empty(),
+            "garbage feed must yield no news items"
+        );
+        assert!(
+            parse_arch_news_rss("not xml at all", 10, None).is_empty(),
+            "garbage feed must yield no news items"
+        );
         assert!(parse_arch_news_rss("<item>unclosed", 10, None).len() <= 1);
     }
 

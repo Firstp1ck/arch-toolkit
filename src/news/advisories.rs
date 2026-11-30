@@ -478,7 +478,11 @@ mod tests {
         let advisories = parse_advisories_atom(SAMPLE_ATOM, 10, None);
         assert_eq!(advisories[0].packages, ["openssl"]);
         assert_eq!(advisories[1].packages, ["chromium", "electron32"]);
-        assert!(advisories[2].packages.is_empty());
+        assert!(
+            advisories[2].packages.is_empty(),
+            "packages should be empty, got {:?}",
+            advisories[2].packages
+        );
     }
 
     #[test]
@@ -583,7 +587,13 @@ mod tests {
     /// Details:
     /// - Parser must degrade gracefully on unexpected content.
     fn handles_garbage() {
-        assert!(parse_advisories_atom("", 10, None).is_empty());
-        assert!(parse_advisories_atom("no entries here", 10, None).is_empty());
+        assert!(
+            parse_advisories_atom("", 10, None).is_empty(),
+            "garbage feed must yield no advisories"
+        );
+        assert!(
+            parse_advisories_atom("no entries here", 10, None).is_empty(),
+            "garbage feed must yield no advisories"
+        );
     }
 }

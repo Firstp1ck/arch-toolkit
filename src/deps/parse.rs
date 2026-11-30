@@ -321,7 +321,7 @@ mod tests {
     fn parse_dep_spec_no_version() {
         let spec = parse_dep_spec("glibc");
         assert_eq!(spec.name, "glibc");
-        assert!(spec.version_req.is_empty());
+        assert_eq!(spec.version_req, "");
         assert!(!spec.has_version_req());
     }
 
@@ -440,14 +440,20 @@ mod tests {
     fn parse_pacman_si_deps_none() {
         let text = "Depends On      : None\n";
         let deps = parse_pacman_si_deps(text);
-        assert!(deps.is_empty());
+        assert!(
+            deps.is_empty(),
+            "dependencies should be empty, got {deps:?}"
+        );
     }
 
     #[test]
     fn parse_pacman_si_deps_empty() {
         let text = "Depends On      :\n";
         let deps = parse_pacman_si_deps(text);
-        assert!(deps.is_empty());
+        assert!(
+            deps.is_empty(),
+            "dependencies should be empty, got {deps:?}"
+        );
     }
 
     #[test]
@@ -463,7 +469,10 @@ mod tests {
     fn parse_pacman_si_deps_no_depends_line() {
         let text = "Name            : firefox\nVersion         : 121.0\n";
         let deps = parse_pacman_si_deps(text);
-        assert!(deps.is_empty());
+        assert!(
+            deps.is_empty(),
+            "dependencies should be empty, got {deps:?}"
+        );
     }
 
     #[test]
@@ -516,21 +525,30 @@ mod tests {
     fn parse_pacman_si_conflicts_none() {
         let text = "Conflicts With  : None\n";
         let conflicts = parse_pacman_si_conflicts(text);
-        assert!(conflicts.is_empty());
+        assert!(
+            conflicts.is_empty(),
+            "conflicts should be empty, got {conflicts:?}"
+        );
     }
 
     #[test]
     fn parse_pacman_si_conflicts_empty() {
         let text = "Conflicts With  :\n";
         let conflicts = parse_pacman_si_conflicts(text);
-        assert!(conflicts.is_empty());
+        assert!(
+            conflicts.is_empty(),
+            "conflicts should be empty, got {conflicts:?}"
+        );
     }
 
     #[test]
     fn parse_pacman_si_conflicts_no_conflicts_line() {
         let text = "Name            : firefox\nVersion         : 121.0\n";
         let conflicts = parse_pacman_si_conflicts(text);
-        assert!(conflicts.is_empty());
+        assert!(
+            conflicts.is_empty(),
+            "conflicts should be empty, got {conflicts:?}"
+        );
     }
 
     #[test]

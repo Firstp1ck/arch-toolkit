@@ -780,7 +780,6 @@ pub fn fetch_package_conflicts(name: &str, source: &PackageSource) -> Vec<String
                 let text = String::from_utf8_lossy(&output.stdout);
                 return parse_pacman_si_conflicts(&text);
             }
-            Vec::new()
         }
         PackageSource::Aur => {
             // Try paru/yay first
@@ -837,10 +836,9 @@ pub fn fetch_package_conflicts(name: &str, source: &PackageSource) -> Vec<String
                     name
                 );
             }
-
-            Vec::new()
         }
     }
+    Vec::new()
 }
 
 /// What: Get priority value for dependency status (lower = more urgent).

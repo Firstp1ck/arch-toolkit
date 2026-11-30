@@ -879,11 +879,20 @@ mod tests {
     /// Details:
     /// - Covers uppercase "None", blank strings, regular word lists, and the absence of a value.
     fn split_ws_or_none_handles_none_and_empty() {
-        assert!(split_ws_or_none(Some(&"None".to_string())).is_empty());
-        assert!(split_ws_or_none(Some(&"   ".to_string())).is_empty());
+        assert!(
+            split_ws_or_none(Some(&"None".to_string())).is_empty(),
+            "split_ws_or_none must yield no items"
+        );
+        assert!(
+            split_ws_or_none(Some(&"   ".to_string())).is_empty(),
+            "split_ws_or_none must yield no items"
+        );
         let list = split_ws_or_none(Some(&"foo bar".to_string()));
         assert_eq!(list, vec!["foo", "bar"]);
-        assert!(split_ws_or_none(None).is_empty());
+        assert!(
+            split_ws_or_none(None).is_empty(),
+            "split_ws_or_none must yield no items"
+        );
     }
 
     #[test]

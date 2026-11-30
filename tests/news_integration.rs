@@ -214,7 +214,7 @@ mod tests {
         let items = arch_toolkit::news::fetch_arch_news(&client, 5, None)
             .await
             .expect("fetch should succeed");
-        assert!(!items.is_empty());
+        assert!(!items.is_empty(), "news items should not be empty");
         assert!(items[0].date.len() == 10 && items[0].date.contains('-'));
     }
 
@@ -235,7 +235,7 @@ mod tests {
         let advisories = arch_toolkit::news::fetch_security_advisories(&client, 5, None)
             .await
             .expect("fetch should succeed");
-        assert!(!advisories.is_empty());
-        assert!(!advisories[0].id.is_empty());
+        assert!(!advisories.is_empty(), "advisories should not be empty");
+        assert_ne!(advisories[0].id, "");
     }
 }

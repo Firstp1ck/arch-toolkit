@@ -841,7 +841,7 @@ mod tests {
     fn dependency_spec_constructors() {
         let spec1 = DependencySpec::new("glibc");
         assert_eq!(spec1.name, "glibc");
-        assert!(spec1.version_req.is_empty());
+        assert_eq!(spec1.version_req, "");
         assert!(!spec1.has_version_req());
 
         let spec2 = DependencySpec::with_version("python", ">=3.12");

@@ -308,7 +308,10 @@ mod tests {
         assert_eq!(back, info);
 
         let empty = SandboxInfo::default();
-        assert!(empty.missing_packages().is_empty());
+        assert!(
+            empty.missing_packages().is_empty(),
+            "default SandboxInfo must have no missing packages"
+        );
         assert!(empty.is_ready_to_build());
     }
 }

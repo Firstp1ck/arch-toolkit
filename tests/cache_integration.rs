@@ -227,7 +227,10 @@ async fn test_cache_size_limit() -> Result<()> {
     // First search (yay) should be evicted (LRU)
     // Second search (paru) should still be cached
     let packages_paru = client.aur().search("paru").await?;
-    assert!(!packages_paru.is_empty());
+    assert!(
+        !packages_paru.is_empty(),
+        "paru search results should not be empty"
+    );
 
     Ok(())
 }

@@ -512,14 +512,8 @@ fn is_valid_dependency(dep: &str) -> bool {
 
     // Filter out names containing invalid characters (but allow version operators)
     // Allow: alphanumeric, dash, underscore, and version operators (>=, <=, ==, >, <)
-    let has_valid_chars = dep
-        .chars()
-        .any(|c| c.is_alphanumeric() || c == '-' || c == '_');
-    if !has_valid_chars {
-        return false;
-    }
-
-    true
+    dep.chars()
+        .any(|c| c.is_alphanumeric() || c == '-' || c == '_')
 }
 
 #[cfg(test)]
@@ -866,7 +860,10 @@ conflicts=('pkg1' 'pkg2' 'pkg1' 'pkg3')
     #[test]
     fn test_parse_pkgbuild_conflicts_empty() {
         let conflicts = parse_pkgbuild_conflicts("");
-        assert!(conflicts.is_empty());
+        assert!(
+            conflicts.is_empty(),
+            "conflicts should be empty, got {conflicts:?}"
+        );
     }
 
     #[test]
