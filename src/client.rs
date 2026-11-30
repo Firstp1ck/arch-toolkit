@@ -1398,8 +1398,30 @@ pub struct ArchClientBuilder {
     /// Health check timeout (default: 5 seconds).
     health_check_timeout: Option<Duration>,
     /// Caller-built HTTP client (default: None, the builder creates one).
-    http_client: Option<ReqwestClient>,
+    http_client: Option<SuppliedHttpClient>,
 }
+
+/// What: A caller-built `reqwest::Client` held by [`ArchClientBuilder`].
+///
+/// Inputs: None (newtype around the client passed to `ArchClientBuilder::http_client`).
+///
+/// Output:
+/// - Keeps `ArchClientBuilder` `UnwindSafe` and `RefUnwindSafe`.
+///
+/// Details:
+/// - `reqwest::Client` is not `UnwindSafe`, so storing it directly would remove those
+///   auto traits from the builder, a breaking change for a minor release. The builder
+///   only stores the client and moves it into `build()`, so no state it holds can be
+///   observed half-updated after a panic.
+#[cfg(feature = "aur")]
+#[derive(Debug, Clone)]
+struct SuppliedHttpClient(ReqwestClient);
+
+#[cfg(feature = "aur")]
+impl std::panic::UnwindSafe for SuppliedHttpClient {}
+
+#[cfg(feature = "aur")]
+impl std::panic::RefUnwindSafe for SuppliedHttpClient {}
 
 #[cfg(feature = "aur")]
 impl ArchClientBuilder {
@@ -1734,7 +1756,7 @@ impl ArchClientBuilder {
     ///   validation and health-check settings still apply.
     #[must_use]
     pub fn http_client(mut self, client: ReqwestClient) -> Self {
-        self.http_client = Some(client);
+        self.http_client = Some(SuppliedHttpClient(client));
         self
     }
 
@@ -1767,7 +1789,7 @@ impl ArchClientBuilder {
             .unwrap_or_else(|| Duration::from_secs(DEFAULT_HEALTH_CHECK_TIMEOUT_SECS));
 
         let http_client = match self.http_client {
-            Some(client) => client,
+            Some(SuppliedHttpClient(client)) => client,
             None => ReqwestClient::builder()
                 .timeout(timeout)
                 .user_agent(&user_agent)
@@ -1809,6 +1831,30 @@ impl Default for ArchClientBuilder {
 mod tests {
     use super::*;
     use crate::env::test_support::{capture_warnings, lock_env};
+
+    /// What: Compile-time check that a type is `UnwindSafe` and `RefUnwindSafe`.
+    ///
+    /// Inputs: None (type parameter only).
+    ///
+    /// Output: None; the call fails to compile when `T` lacks either auto trait.
+    ///
+    /// Details:
+    /// - Used to keep auto traits that 0.3 already provided.
+    const fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+
+    #[test]
+    /// What: `ArchClientBuilder` stays `UnwindSafe` and `RefUnwindSafe`.
+    ///
+    /// Inputs: None.
+    ///
+    /// Output: Compiles.
+    ///
+    /// Details:
+    /// - 0.3 builders had both auto traits; storing a `reqwest::Client` directly would drop
+    ///   them, which cargo-semver-checks reports as a major change.
+    fn builder_keeps_unwind_safety() {
+        assert_unwind_safe::<ArchClientBuilder>();
+    }
 
     /// What: Accept one connection on a loopback "proxy" and return its first request line.
     ///
