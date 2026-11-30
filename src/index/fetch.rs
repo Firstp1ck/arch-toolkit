@@ -1034,7 +1034,7 @@ mod tests {
         .map(|(r, n, v)| ((*r).to_string(), (*n).to_string(), (*v).to_string()))
         .collect();
         assert_eq!(triples(&index), expected);
-        assert!(index.find_package_by_name("vim").is_some());
+        assert!(index.get("vim").is_some());
     }
 
     #[cfg(unix)]
@@ -1333,12 +1333,12 @@ mod tests {
                 ("extra", "aaa"),
             ])
         );
-        let dracut = report.index.find_package_by_name("dracut");
+        let dracut = report.index.get("dracut");
         assert_eq!(
             dracut.map(|p| (p.repo.as_str(), p.version.as_str())),
             Some(("endeavouros", "113_eos-1"))
         );
-        let aaa = report.index.find_package_by_name("aaa");
+        let aaa = report.index.get("aaa");
         assert_eq!(
             aaa.map(|p| (p.repo.as_str(), p.version.as_str())),
             Some(("zzz-first", "9-9"))
@@ -1354,12 +1354,7 @@ mod tests {
                 ("zzz-first", "aaa"),
             ])
         );
-        assert_eq!(
-            legacy
-                .find_package_by_name("dracut")
-                .map(|p| p.repo.as_str()),
-            Some("extra")
-        );
+        assert_eq!(legacy.get("dracut").map(|p| p.repo.as_str()), Some("extra"));
     }
 
     #[cfg(unix)]

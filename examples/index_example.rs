@@ -119,7 +119,7 @@ async fn main() -> arch_toolkit::error::Result<()> {
     // Example 6: O(1) name lookup
     println!("6. Package Lookup by Name");
     println!("--------------------------");
-    if let Some(pkg) = index.find_package_by_name("ripgrep") {
+    if let Some(pkg) = index.get("ripgrep") {
         println!("Found: {}/{} {}", pkg.repo, pkg.name, pkg.version);
     } else {
         println!("ripgrep not found in index");

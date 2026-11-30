@@ -45,7 +45,7 @@ pub struct OfficialPackage {
 /// Details:
 /// - Serializable via Serde to allow saving and restoring across sessions.
 /// - The `name_to_idx` field is derived from `pkgs` and skipped during serialization.
-/// - Provides O(1) lookup via `find_package_by_name()` when `name_to_idx` is populated.
+/// - Provides O(1) lookup via `get()` when `name_to_idx` is populated.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct OfficialIndex {
     /// All known official packages in the index.
@@ -89,6 +89,10 @@ impl OfficialIndex {
     /// - Uses the `name_to_idx` `HashMap` for O(1) lookup by lowercase name.
     /// - Falls back to linear scan if `HashMap` is empty (e.g., before rebuild).
     /// - Case-insensitive matching is performed.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use `arch_toolkit::OfficialIndex::get` instead; find_package_by_name scans the whole package list on every miss and can return a different package when the name map is stale"
+    )]
     #[must_use]
     pub fn find_package_by_name(&self, name: &str) -> Option<&OfficialPackage> {
         // Try O(1) HashMap lookup first
@@ -98,6 +102,58 @@ impl OfficialIndex {
         }
         // Fallback to linear scan if HashMap is empty or index mismatch
         self.pkgs.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+    }
+
+    /// What: Look up a package by name, trusting the name map only when it agrees.
+    ///
+    /// Inputs:
+    /// - `name`: Package name (matched case-insensitively, as `name_to_idx` keys are lowercase).
+    ///
+    /// Output:
+    /// - `Some(&OfficialPackage)` whose name equals `name` ignoring case, otherwise `None`.
+    ///
+    /// Details:
+    /// - With a non-empty `name_to_idx`, a miss returns `None` without scanning `pkgs`.
+    /// - A hit whose package name does not match (stale map after `pkgs` was edited) is rejected
+    ///   and resolved by a scan, so a different package is never returned.
+    /// - With an empty `name_to_idx`, scans `pkgs` and returns the first match (pacman search
+    ///   order).
+    /// - Duplicate names follow the map: first-wins after `OfficialIndex::from_packages`,
+    ///   last-wins after `rebuild_name_index`/`load_from_disk`. Rebuild with
+    ///   `OfficialIndex::from_packages(index.pkgs)` for first-wins after a reload.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use arch_toolkit::types::index::{OfficialIndex, OfficialPackage};
+    ///
+    /// let index = OfficialIndex::from_packages(vec![OfficialPackage {
+    ///     name: "ripgrep".into(),
+    ///     repo: "extra".into(),
+    ///     arch: "x86_64".into(),
+    ///     version: "14.1.1-1".into(),
+    ///     description: String::new(),
+    /// }]);
+    /// assert_eq!(index.get("RipGrep").map(|p| p.repo.as_str()), Some("extra"));
+    /// assert!(index.get("vim").is_none());
+    /// ```
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&OfficialPackage> {
+        let key = name.to_lowercase();
+        let scan = || self.pkgs.iter().find(|p| p.name.to_lowercase() == key);
+        if self.name_to_idx.is_empty() {
+            return scan();
+        }
+        let &index = self.name_to_idx.get(&key)?;
+        match self.pkgs.get(index) {
+            Some(package) if package.name.to_lowercase() == key => Some(package),
+            _ => {
+                tracing::debug!(
+                    "official index name map is stale for {name} (index {index}); scanning packages"
+                );
+                scan()
+            }
+        }
     }
 
     /// What: Build an index whose name map keeps the FIRST package for each lowercase name.
@@ -541,6 +597,7 @@ mod tests {
     ///
     /// Details:
     /// - Tests that find works with different case variations.
+    #[allow(deprecated)]
     fn find_package_by_name_uses_hashmap() {
         let mut index = OfficialIndex {
             pkgs: vec![
@@ -590,6 +647,7 @@ mod tests {
     ///
     /// Details:
     /// - Tests that the fallback mechanism works when index is not rebuilt.
+    #[allow(deprecated)]
     fn find_package_by_name_fallback_to_linear_scan() {
         let index = OfficialIndex {
             pkgs: vec![OfficialPackage {
@@ -664,7 +722,7 @@ mod tests {
         assert_eq!(deserialized.name_to_idx.get("package2"), Some(&1));
 
         // Verify find works after rebuild
-        let found = deserialized.find_package_by_name("package1");
+        let found = deserialized.get("package1");
         assert!(found.is_some());
         assert_eq!(found.map(|p| p.name.as_str()), Some("package1"));
     }
@@ -711,6 +769,110 @@ mod tests {
         assert_eq!(deserialized.package.name, "test");
     }
 
+    #[test]
+    /// What: `get` matches names case-insensitively.
+    ///
+    /// Inputs: `RipGrep` with a built map.
+    ///
+    /// Output: found for `ripgrep` and `RIPGREP`.
+    ///
+    /// Details: SON-11.
+    fn get_hits_case_insensitively() {
+        let index = OfficialIndex::from_packages(vec![pkg("RipGrep", "extra", "14-1")]);
+        assert_eq!(
+            index.get("ripgrep").map(|p| p.name.as_str()),
+            Some("RipGrep")
+        );
+        assert_eq!(
+            index.get("RIPGREP").map(|p| p.name.as_str()),
+            Some("RipGrep")
+        );
+    }
+
+    #[test]
+    /// What: With a built map, a miss does not scan `pkgs`.
+    ///
+    /// Inputs: map built, then a package pushed without a rebuild.
+    ///
+    /// Output: `get` is `None`; the legacy lookup scans and finds it.
+    ///
+    /// Details: SON-11, pins the accepted difference (D4).
+    #[allow(deprecated)]
+    fn get_miss_does_not_scan() {
+        let mut index = OfficialIndex::from_packages(vec![pkg("a", "core", "1-1")]);
+        index.pkgs.push(pkg("late", "extra", "1-1"));
+        assert!(index.get("late").is_none());
+        assert!(index.find_package_by_name("late").is_some());
+    }
+
+    #[test]
+    /// What: A stale map hit is rejected and resolved by a scan.
+    ///
+    /// Inputs: map built for `[a, b]`, then `pkgs` swapped.
+    ///
+    /// Output: `get("a")` returns `a`; the legacy lookup returns `b`.
+    ///
+    /// Details: SON-11.
+    #[allow(deprecated)]
+    fn get_rejects_stale_hit() {
+        let mut index =
+            OfficialIndex::from_packages(vec![pkg("a", "core", "1-1"), pkg("b", "core", "1-1")]);
+        index.pkgs.swap(0, 1);
+        assert_eq!(index.get("a").map(|p| p.name.as_str()), Some("a"));
+        assert_eq!(
+            index.find_package_by_name("a").map(|p| p.name.as_str()),
+            Some("b")
+        );
+    }
+
+    #[test]
+    /// What: With an empty map, `get` returns the first duplicate.
+    ///
+    /// Inputs: `endeavouros/dracut`, `extra/dracut`, no map.
+    ///
+    /// Output: the `endeavouros` package.
+    ///
+    /// Details: pacman search order.
+    fn get_empty_map_returns_first_duplicate() {
+        let index = OfficialIndex {
+            pkgs: vec![
+                pkg("dracut", "endeavouros", "113_eos-1"),
+                pkg("dracut", "extra", "112-1"),
+            ],
+            name_to_idx: HashMap::new(),
+        };
+        assert_eq!(
+            index.get("dracut").map(|p| p.repo.as_str()),
+            Some("endeavouros")
+        );
+    }
+
+    #[test]
+    /// What: `get` follows the map's duplicate policy.
+    ///
+    /// Inputs: the same duplicate pair via `from_packages` and via `rebuild_name_index`.
+    ///
+    /// Output: first-wins and last-wins respectively.
+    ///
+    /// Details: settles wave 3 OPEN-2 for the new lookup.
+    fn get_follows_map_duplicate_policy() {
+        let pkgs = vec![
+            pkg("dracut", "endeavouros", "113_eos-1"),
+            pkg("dracut", "extra", "112-1"),
+        ];
+        let first = OfficialIndex::from_packages(pkgs.clone());
+        assert_eq!(
+            first.get("dracut").map(|p| p.repo.as_str()),
+            Some("endeavouros")
+        );
+        let mut last = OfficialIndex {
+            pkgs,
+            name_to_idx: HashMap::new(),
+        };
+        last.rebuild_name_index();
+        assert_eq!(last.get("dracut").map(|p| p.repo.as_str()), Some("extra"));
+    }
+
     /// What: Build a package for `from_packages` tests.
     ///
     /// Inputs: `name`, `repo`, `version`.
@@ -743,7 +905,7 @@ mod tests {
             pkg("vim", "extra", "9.1-1"),
         ]);
         assert_eq!(index.pkgs.len(), 3);
-        let found = index.find_package_by_name("dracut");
+        let found = index.get("dracut");
         assert_eq!(found.map(|p| p.repo.as_str()), Some("endeavouros"));
         assert_eq!(index.name_to_idx.get("dracut"), Some(&0));
         assert_eq!(index.name_to_idx.get("vim"), Some(&2));
@@ -766,7 +928,7 @@ mod tests {
             name_to_idx: HashMap::new(),
         };
         index.rebuild_name_index();
-        let found = index.find_package_by_name("dracut");
+        let found = index.get("dracut");
         assert_eq!(found.map(|p| p.repo.as_str()), Some("extra"));
     }
 
@@ -782,7 +944,7 @@ mod tests {
         let index = OfficialIndex::from_packages(Vec::new());
         assert_eq!(index.pkgs, Vec::<OfficialPackage>::new());
         assert!(index.name_to_idx.is_empty());
-        assert!(index.find_package_by_name("x").is_none());
+        assert!(index.get("x").is_none());
     }
 
     #[test]

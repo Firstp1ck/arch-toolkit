@@ -288,7 +288,7 @@ mod tests {
         let loaded = load_from_disk(&path).expect("load should succeed");
 
         // Name lookup works after rebuild on load
-        let found = loaded.find_package_by_name("VIM");
+        let found = loaded.get("VIM");
         assert_eq!(found.map(|p| p.name.as_str()), Some("vim"));
 
         // Substring search works against the loaded index
@@ -333,8 +333,8 @@ mod tests {
 
         let loaded = load_from_disk(&path).expect("load should succeed");
         assert_eq!(loaded.pkgs.len(), 1);
-        assert!(loaded.find_package_by_name("bat").is_some());
-        assert!(loaded.find_package_by_name("ripgrep").is_none());
+        assert!(loaded.get("bat").is_some());
+        assert!(loaded.get("ripgrep").is_none());
 
         let _ = std::fs::remove_file(&path);
     }

@@ -17,7 +17,10 @@ use crate::types::index::OfficialIndex;
 ///
 /// Details:
 /// - Rebuilds the `name_to_idx` `HashMap` after deserialization so O(1) name
-///   lookups via `find_package_by_name()` work immediately.
+///   lookups via `get()` work immediately.
+/// - The name map is rebuilt with `OfficialIndex::rebuild_name_index`, so duplicate names
+///   resolve last-wins; rebuild with `OfficialIndex::from_packages(loaded.pkgs)` for
+///   first-wins (pacman repository order).
 /// - Unlike Pacsea's original implementation, errors are propagated instead of
 ///   silently ignored; callers decide how to handle a missing or corrupt index.
 ///
@@ -281,7 +284,7 @@ mod tests {
 
         assert_eq!(loaded.pkgs, index.pkgs);
         assert_eq!(loaded.name_to_idx.len(), 2);
-        let found = loaded.find_package_by_name("RIPGREP");
+        let found = loaded.get("RIPGREP");
         assert_eq!(found.map(|p| p.name.as_str()), Some("ripgrep"));
 
         let _ = std::fs::remove_file(&path);
