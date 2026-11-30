@@ -539,6 +539,34 @@ where
     }))
 }
 
+/// What: Retry an AUR operation while honoring the server-requested archlinux.org cooldown.
+///
+/// Inputs:
+/// - `policy`: Retry policy configuration.
+/// - `operation_name`: Name of the operation for logging.
+/// - `context`: Operation context (query/package name) for error messages.
+/// - `operation`: Async closure that performs one attempt.
+///
+/// Output:
+/// - `Result<T>` from the operation, or the last error after all retries are exhausted.
+///
+/// Details:
+/// - Same retry count and error behavior as [`retry_with_policy`].
+/// - Used by the four AUR request paths, which hold the archlinux.org permit across retries.
+#[cfg(feature = "aur")]
+pub(crate) async fn retry_archlinux_with_policy<F, Fut, T>(
+    policy: &RetryPolicy,
+    operation_name: &str,
+    context: &str,
+    operation: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    retry_with_policy(policy, operation_name, context, operation).await
+}
+
 // ============================================================================
 // ArchClient and Builder
 // ============================================================================

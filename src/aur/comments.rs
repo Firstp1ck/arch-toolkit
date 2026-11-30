@@ -4,7 +4,7 @@ use crate::aur::validation::validate_package_name;
 use crate::cache::cache_key_comments;
 use crate::client::{
     ArchClient, extract_retry_after, is_archlinux_url, rate_limit_archlinux,
-    reset_archlinux_backoff, retry_with_policy,
+    reset_archlinux_backoff, retry_archlinux_with_policy,
 };
 use crate::error::{ArchToolkitError, Result};
 use crate::types::AurComment;
@@ -92,7 +92,7 @@ pub async fn comments(client: &ArchClient, pkgname: &str) -> Result<Vec<AurComme
 
     // Wrap the request in retry logic if enabled
     let html_text = if retry_policy.enabled && retry_policy.retry_comments {
-        retry_with_policy(retry_policy, "comments", pkgname, || async {
+        retry_archlinux_with_policy(retry_policy, "comments", pkgname, || async {
             perform_comments_request(http_client, &url, pkgname).await
         })
         .await?

@@ -5,7 +5,7 @@ use crate::aur::validation::validate_package_names;
 use crate::cache::cache_key_info;
 use crate::client::{
     ArchClient, extract_retry_after, is_archlinux_url, rate_limit_archlinux,
-    reset_archlinux_backoff, retry_with_policy,
+    reset_archlinux_backoff, retry_archlinux_with_policy,
 };
 use crate::error::{ArchToolkitError, Result};
 use crate::types::AurPackageDetails;
@@ -92,7 +92,7 @@ pub async fn info(client: &ArchClient, names: &[&str]) -> Result<Vec<AurPackageD
 
     // Wrap the request in retry logic if enabled
     let result = if retry_policy.enabled && retry_policy.retry_info {
-        retry_with_policy(retry_policy, "info", &names.join(", "), || async {
+        retry_archlinux_with_policy(retry_policy, "info", &names.join(", "), || async {
             perform_info_request(http_client, &url, names).await
         })
         .await

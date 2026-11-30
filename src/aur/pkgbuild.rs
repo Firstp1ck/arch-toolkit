@@ -5,7 +5,7 @@ use crate::aur::validation::validate_package_name;
 use crate::cache::cache_key_pkgbuild;
 use crate::client::{
     ArchClient, extract_retry_after, is_archlinux_url, rate_limit_archlinux,
-    reset_archlinux_backoff, retry_with_policy,
+    reset_archlinux_backoff, retry_archlinux_with_policy,
 };
 use crate::error::{ArchToolkitError, Result};
 use reqwest::Client;
@@ -116,7 +116,7 @@ pub async fn pkgbuild(client: &ArchClient, package: &str) -> Result<String> {
 
     // Wrap the request in retry logic if enabled
     let text = if retry_policy.enabled && retry_policy.retry_pkgbuild {
-        retry_with_policy(retry_policy, "pkgbuild", package, || async {
+        retry_archlinux_with_policy(retry_policy, "pkgbuild", package, || async {
             perform_pkgbuild_request(http_client, &url, package).await
         })
         .await?

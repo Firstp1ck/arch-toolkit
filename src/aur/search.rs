@@ -5,7 +5,7 @@ use crate::aur::validation::validate_search_query;
 use crate::cache::cache_key_search;
 use crate::client::{
     ArchClient, extract_retry_after, is_archlinux_url, rate_limit_archlinux,
-    reset_archlinux_backoff, retry_with_policy,
+    reset_archlinux_backoff, retry_archlinux_with_policy,
 };
 use crate::error::{ArchToolkitError, Result};
 use crate::types::AurPackage;
@@ -88,7 +88,7 @@ pub async fn search(client: &ArchClient, query: &str) -> Result<Vec<AurPackage>>
 
     // Wrap the request in retry logic if enabled
     let result = if retry_policy.enabled && retry_policy.retry_search {
-        retry_with_policy(retry_policy, "search", trimmed_query, || async {
+        retry_archlinux_with_policy(retry_policy, "search", trimmed_query, || async {
             perform_search_request(http_client, &url, trimmed_query).await
         })
         .await
