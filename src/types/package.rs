@@ -28,6 +28,139 @@ pub struct AurPackage {
     pub maintainer: Option<String>,
 }
 
+impl AurPackage {
+    /// What: Create an AUR package entry with only its name set.
+    ///
+    /// Inputs:
+    /// - `name`: Canonical package name.
+    ///
+    /// Output:
+    /// - `AurPackage` with empty `version`/`description`, `None` popularity,
+    ///   out-of-date timestamp and maintainer, and `orphaned == false`.
+    ///
+    /// Details:
+    /// - Prefer this and the `with_*` methods over a struct literal: a later breaking
+    ///   release will mark the type `#[non_exhaustive]`.
+    ///
+    /// ```
+    /// use arch_toolkit::AurPackage;
+    /// let pkg = AurPackage::new("paru").with_version("2.0").with_popularity(Some(3.5));
+    /// assert_eq!(pkg.version, "2.0");
+    /// assert!(!pkg.orphaned);
+    /// ```
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            version: String::new(),
+            description: String::new(),
+            popularity: None,
+            out_of_date: None,
+            orphaned: false,
+            maintainer: None,
+        }
+    }
+
+    /// What: Set the version string.
+    ///
+    /// Inputs:
+    /// - `version`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `version` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub fn with_version(self, version: impl Into<String>) -> Self {
+        Self {
+            version: version.into(),
+            ..self
+        }
+    }
+
+    /// What: Set the one-line description.
+    ///
+    /// Inputs:
+    /// - `description`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `description` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub fn with_description(self, description: impl Into<String>) -> Self {
+        Self {
+            description: description.into(),
+            ..self
+        }
+    }
+
+    /// What: Set the AUR popularity score.
+    ///
+    /// Inputs:
+    /// - `popularity`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `popularity` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub const fn with_popularity(mut self, popularity: Option<f64>) -> Self {
+        self.popularity = popularity;
+        self
+    }
+
+    /// What: Set the out-of-date flag timestamp (Unix seconds).
+    ///
+    /// Inputs:
+    /// - `out_of_date`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `out_of_date` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub const fn with_out_of_date(mut self, out_of_date: Option<u64>) -> Self {
+        self.out_of_date = out_of_date;
+        self
+    }
+
+    /// What: Set whether the package is orphaned.
+    ///
+    /// Inputs:
+    /// - `orphaned`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `orphaned` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub const fn with_orphaned(mut self, orphaned: bool) -> Self {
+        self.orphaned = orphaned;
+        self
+    }
+
+    /// What: Set the maintainer username.
+    ///
+    /// Inputs:
+    /// - `maintainer`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `maintainer` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub fn with_maintainer(self, maintainer: Option<String>) -> Self {
+        Self { maintainer, ..self }
+    }
+}
+
 /// Full AUR package details from the info endpoint.
 ///
 /// Contains comprehensive information about a package, including all dependencies,

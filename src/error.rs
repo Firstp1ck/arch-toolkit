@@ -9,6 +9,11 @@ use crate::types::index::RepoFetchFailure;
 ///
 /// This error type covers all possible failure modes across different modules,
 /// providing clear, actionable error messages.
+///
+/// Matching: this enum is exhaustive today, but its `aur`-only variants appear when
+/// any crate in the build enables `aur`, and a future breaking release will mark it
+/// `#[non_exhaustive]`. Keep a wildcard arm. The index APIs added in 0.4.0 return the
+/// typed `index::IndexError`, which converts into this type with `?`.
 #[derive(Error, Debug)]
 pub enum ArchToolkitError {
     /// Network or HTTP request error.

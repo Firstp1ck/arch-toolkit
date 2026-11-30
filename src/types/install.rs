@@ -286,13 +286,87 @@ pub struct InstallOptions {
     pub aur_only: bool,
 }
 
-impl Default for InstallOptions {
-    fn default() -> Self {
+impl InstallOptions {
+    /// What: Create install options with the default values.
+    ///
+    /// Inputs: None.
+    ///
+    /// Output:
+    /// - `InstallOptions` with `needed`, `noconfirm` and `aur_only` all `true` (same as `Default`).
+    ///
+    /// Details:
+    /// - `const fn`, so callers can build options inside their own `const fn`.
+    /// - Prefer this and the `with_*` methods over a struct literal: a later breaking
+    ///   release will mark the type `#[non_exhaustive]`.
+    ///
+    /// ```
+    /// # #[cfg(feature = "install")]
+    /// # {
+    /// use arch_toolkit::InstallOptions;
+    /// const fn install_options(reinstall: bool) -> InstallOptions {
+    ///     InstallOptions::new().with_needed(!reinstall).with_noconfirm(true).with_aur_only(true)
+    /// }
+    /// assert!(!install_options(true).needed);
+    /// # }
+    /// ```
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             needed: true,
             noconfirm: true,
             aur_only: true,
         }
+    }
+
+    /// What: Set whether `--needed` is passed (skip reinstalling up-to-date packages).
+    ///
+    /// Inputs:
+    /// - `needed`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `needed` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub const fn with_needed(self, needed: bool) -> Self {
+        Self { needed, ..self }
+    }
+
+    /// What: Set whether `--noconfirm` is passed (non-interactive).
+    ///
+    /// Inputs:
+    /// - `noconfirm`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `noconfirm` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub const fn with_noconfirm(self, noconfirm: bool) -> Self {
+        Self { noconfirm, ..self }
+    }
+
+    /// What: Set whether `--aur` is passed to AUR helpers.
+    ///
+    /// Inputs:
+    /// - `aur_only`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `aur_only` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub const fn with_aur_only(self, aur_only: bool) -> Self {
+        Self { aur_only, ..self }
+    }
+}
+
+impl Default for InstallOptions {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

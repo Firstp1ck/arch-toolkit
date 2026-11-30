@@ -34,6 +34,114 @@ pub struct OfficialPackage {
     pub description: String,
 }
 
+impl OfficialPackage {
+    /// What: Create a package entry with only its name set.
+    ///
+    /// Inputs:
+    /// - `name`: Package name.
+    ///
+    /// Output:
+    /// - `OfficialPackage` whose `repo`, `arch`, `version` and `description` are empty.
+    ///
+    /// Details:
+    /// - Empty non-name fields serialize as absent (`skip_serializing_if`), matching how
+    ///   `pacman -Sl` rows start before enrichment.
+    /// - Prefer this and the `with_*` methods over a struct literal: a later breaking
+    ///   release will mark the type `#[non_exhaustive]`.
+    ///
+    /// ```
+    /// # #[cfg(feature = "index")]
+    /// # {
+    /// use arch_toolkit::OfficialPackage;
+    /// let pkg = OfficialPackage::new("ripgrep").with_repo("extra").with_version("14.1.1-1");
+    /// assert_eq!(pkg.repo, "extra");
+    /// assert_eq!(pkg.arch, "");
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            repo: String::new(),
+            arch: String::new(),
+            version: String::new(),
+            description: String::new(),
+        }
+    }
+
+    /// What: Set the repository name (e.g. `extra`).
+    ///
+    /// Inputs:
+    /// - `repo`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `repo` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub fn with_repo(self, repo: impl Into<String>) -> Self {
+        Self {
+            repo: repo.into(),
+            ..self
+        }
+    }
+
+    /// What: Set the target architecture (e.g. `x86_64`).
+    ///
+    /// Inputs:
+    /// - `arch`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `arch` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub fn with_arch(self, arch: impl Into<String>) -> Self {
+        Self {
+            arch: arch.into(),
+            ..self
+        }
+    }
+
+    /// What: Set the package version.
+    ///
+    /// Inputs:
+    /// - `version`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `version` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub fn with_version(self, version: impl Into<String>) -> Self {
+        Self {
+            version: version.into(),
+            ..self
+        }
+    }
+
+    /// What: Set the package description.
+    ///
+    /// Inputs:
+    /// - `description`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `description` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub fn with_description(self, description: impl Into<String>) -> Self {
+        Self {
+            description: description.into(),
+            ..self
+        }
+    }
+}
+
 /// What: Represent the full collection of official packages maintained in memory.
 ///
 /// Inputs:

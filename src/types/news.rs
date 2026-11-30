@@ -136,6 +136,146 @@ pub struct SecurityAdvisory {
     pub packages: Vec<String>,
 }
 
+impl SecurityAdvisory {
+    /// What: Create an advisory with only its identifier set.
+    ///
+    /// Inputs:
+    /// - `id`: Stable identifier (advisory URL or name such as `ASA-202601-1`).
+    ///
+    /// Output:
+    /// - `SecurityAdvisory` with empty `date`/`title`, `None` summary and URL,
+    ///   `AdvisorySeverity::Unknown` and no packages.
+    ///
+    /// Details:
+    /// - Prefer this and the `with_*` methods over a struct literal: a later breaking
+    ///   release will mark the type `#[non_exhaustive]`.
+    ///
+    /// ```
+    /// # #[cfg(feature = "news")]
+    /// # {
+    /// use arch_toolkit::{AdvisorySeverity, SecurityAdvisory};
+    /// let advisory = SecurityAdvisory::new("ASA-1")
+    ///     .with_severity(AdvisorySeverity::High)
+    ///     .with_packages(["openssl"]);
+    /// assert_eq!(advisory.packages, vec!["openssl".to_string()]);
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            date: String::new(),
+            title: String::new(),
+            summary: None,
+            url: None,
+            severity: AdvisorySeverity::Unknown,
+            packages: Vec::new(),
+        }
+    }
+
+    /// What: Set the publication date.
+    ///
+    /// Inputs:
+    /// - `date`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `date` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    /// - Stored as given. The feed parser normalizes dates to `YYYY-MM-DD`; a
+    ///   caller-built advisory is not normalized.
+    #[must_use]
+    pub fn with_date(self, date: impl Into<String>) -> Self {
+        Self {
+            date: date.into(),
+            ..self
+        }
+    }
+
+    /// What: Set the advisory headline.
+    ///
+    /// Inputs:
+    /// - `title`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `title` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub fn with_title(self, title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            ..self
+        }
+    }
+
+    /// What: Set the optional summary text.
+    ///
+    /// Inputs:
+    /// - `summary`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `summary` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub fn with_summary(self, summary: Option<String>) -> Self {
+        Self { summary, ..self }
+    }
+
+    /// What: Set the optional advisory page link.
+    ///
+    /// Inputs:
+    /// - `url`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `url` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub fn with_url(self, url: Option<String>) -> Self {
+        Self { url, ..self }
+    }
+
+    /// What: Set the severity.
+    ///
+    /// Inputs:
+    /// - `severity`: New value.
+    ///
+    /// Output:
+    /// - `Self` with `severity` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`.
+    #[must_use]
+    pub const fn with_severity(mut self, severity: AdvisorySeverity) -> Self {
+        self.severity = severity;
+        self
+    }
+
+    /// What: Replace the list of affected package names.
+    ///
+    /// Inputs:
+    /// - `packages`: Package names, in order.
+    ///
+    /// Output:
+    /// - `Self` with `packages` replaced and every other field unchanged.
+    ///
+    /// Details:
+    /// - Builder step; chain after `new`. Replaces rather than appends.
+    #[must_use]
+    pub fn with_packages(self, packages: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            packages: packages.into_iter().map(Into::into).collect(),
+            ..self
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
