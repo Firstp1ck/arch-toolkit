@@ -13,7 +13,7 @@ use tracing::{debug, warn};
 #[cfg(feature = "aur")]
 use crate::aur::validation::ValidationConfig;
 #[cfg(feature = "aur")]
-use crate::cache::{CacheConfig, CacheWrapper};
+use crate::cache::{CacheConfig, CacheError, CacheWrapper};
 #[cfg(feature = "aur")]
 use crate::env;
 #[cfg(feature = "aur")]
@@ -1138,13 +1138,33 @@ impl<'a> CacheInvalidator<'a> {
     /// Details:
     /// - Removes the search cache entry for the given query
     /// - No-op if caching is not enabled
+    /// - Errors are ignored; use `try_search` to observe them
     #[must_use]
     pub fn search(&self, query: &str) -> &Self {
-        if let Some(cache) = self.client.cache() {
-            let key = crate::cache::cache_key_search(query);
-            let _ = cache.invalidate(&key);
-        }
+        let _ = self.try_search(query);
         self
+    }
+
+    /// What: Invalidate search cache for a specific query and report disk errors.
+    ///
+    /// Inputs:
+    /// - `query`: Search query to invalidate
+    ///
+    /// Output:
+    /// - `Ok(&Self)` for chaining with `?`
+    ///
+    /// Details:
+    /// - Added in 0.4.0.
+    /// - Removes the search cache entry from memory and disk; `Ok(self)` if caching is not
+    ///   enabled or the entry does not exist.
+    ///
+    /// # Errors
+    /// - Returns `Err(CacheError::Io)` if removing the disk entry fails for a reason other than "not found".
+    pub fn try_search(&self, query: &str) -> std::result::Result<&Self, CacheError> {
+        if let Some(cache) = self.client.cache() {
+            cache.invalidate(&crate::cache::cache_key_search(query))?;
+        }
+        Ok(self)
     }
 
     /// What: Invalidate info cache for specific packages.
@@ -1158,13 +1178,34 @@ impl<'a> CacheInvalidator<'a> {
     /// Details:
     /// - Removes the info cache entry for the given packages
     /// - No-op if caching is not enabled
+    /// - Errors are ignored; use `try_info` to observe them
     #[must_use]
     pub fn info(&self, names: &[&str]) -> &Self {
-        if let Some(cache) = self.client.cache() {
-            let key = crate::cache::cache_key_info(names);
-            let _ = cache.invalidate(&key);
-        }
+        let _ = self.try_info(names);
         self
+    }
+
+    /// What: Invalidate info cache for specific packages and report disk errors.
+    ///
+    /// Inputs:
+    /// - `names`: Package names whose combined info entry is removed
+    ///
+    /// Output:
+    /// - `Ok(&Self)` for chaining with `?`
+    ///
+    /// Details:
+    /// - Added in 0.4.0.
+    /// - Removes the one entry cached for exactly this set of names; use `try_package` to
+    ///   remove every entry that lists a package.
+    /// - `Ok(self)` if caching is not enabled or the entry does not exist.
+    ///
+    /// # Errors
+    /// - Returns `Err(CacheError::Io)` if removing the disk entry fails for a reason other than "not found".
+    pub fn try_info(&self, names: &[&str]) -> std::result::Result<&Self, CacheError> {
+        if let Some(cache) = self.client.cache() {
+            cache.invalidate(&crate::cache::cache_key_info(names))?;
+        }
+        Ok(self)
     }
 
     /// What: Invalidate comments cache for a specific package.
@@ -1178,13 +1219,32 @@ impl<'a> CacheInvalidator<'a> {
     /// Details:
     /// - Removes the comments cache entry for the given package
     /// - No-op if caching is not enabled
+    /// - Errors are ignored; use `try_comments` to observe them
     #[must_use]
     pub fn comments(&self, pkgname: &str) -> &Self {
-        if let Some(cache) = self.client.cache() {
-            let key = crate::cache::cache_key_comments(pkgname);
-            let _ = cache.invalidate(&key);
-        }
+        let _ = self.try_comments(pkgname);
         self
+    }
+
+    /// What: Invalidate comments cache for a specific package and report disk errors.
+    ///
+    /// Inputs:
+    /// - `pkgname`: Package name to invalidate
+    ///
+    /// Output:
+    /// - `Ok(&Self)` for chaining with `?`
+    ///
+    /// Details:
+    /// - Added in 0.4.0.
+    /// - `Ok(self)` if caching is not enabled or the entry does not exist.
+    ///
+    /// # Errors
+    /// - Returns `Err(CacheError::Io)` if removing the disk entry fails for a reason other than "not found".
+    pub fn try_comments(&self, pkgname: &str) -> std::result::Result<&Self, CacheError> {
+        if let Some(cache) = self.client.cache() {
+            cache.invalidate(&crate::cache::cache_key_comments(pkgname))?;
+        }
+        Ok(self)
     }
 
     /// What: Invalidate pkgbuild cache for a specific package.
@@ -1198,13 +1258,32 @@ impl<'a> CacheInvalidator<'a> {
     /// Details:
     /// - Removes the pkgbuild cache entry for the given package
     /// - No-op if caching is not enabled
+    /// - Errors are ignored; use `try_pkgbuild` to observe them
     #[must_use]
     pub fn pkgbuild(&self, package: &str) -> &Self {
-        if let Some(cache) = self.client.cache() {
-            let key = crate::cache::cache_key_pkgbuild(package);
-            let _ = cache.invalidate(&key);
-        }
+        let _ = self.try_pkgbuild(package);
         self
+    }
+
+    /// What: Invalidate pkgbuild cache for a specific package and report disk errors.
+    ///
+    /// Inputs:
+    /// - `package`: Package name to invalidate
+    ///
+    /// Output:
+    /// - `Ok(&Self)` for chaining with `?`
+    ///
+    /// Details:
+    /// - Added in 0.4.0.
+    /// - `Ok(self)` if caching is not enabled or the entry does not exist.
+    ///
+    /// # Errors
+    /// - Returns `Err(CacheError::Io)` if removing the disk entry fails for a reason other than "not found".
+    pub fn try_pkgbuild(&self, package: &str) -> std::result::Result<&Self, CacheError> {
+        if let Some(cache) = self.client.cache() {
+            cache.invalidate(&crate::cache::cache_key_pkgbuild(package))?;
+        }
+        Ok(self)
     }
 
     /// What: Invalidate all caches for a specific package.
@@ -1216,13 +1295,42 @@ impl<'a> CacheInvalidator<'a> {
     /// - `&Self` for method chaining
     ///
     /// Details:
-    /// - Removes all cache entries (info, comments, pkgbuild) for the given package
+    /// - Removes all cache entries (info, comments, pkgbuild) for the given package,
+    ///   including batched info entries that list the package
     /// - No-op if caching is not enabled
+    /// - Errors are ignored; use `try_package` to observe them
     #[must_use]
     pub fn package(&self, package: &str) -> &Self {
-        let _ = self.comments(package).pkgbuild(package);
-        // Note: info cache uses multiple packages, so we can't easily invalidate by single package
+        let _ = self.try_package(package);
         self
+    }
+
+    /// What: Invalidate all caches for a specific package and report disk errors.
+    ///
+    /// Inputs:
+    /// - `package`: Package name to invalidate
+    ///
+    /// Output:
+    /// - `Ok(&Self)` for chaining with `?`
+    ///
+    /// Details:
+    /// - Added in 0.4.0.
+    /// - Removes comments, PKGBUILD and every info entry whose key lists `package`
+    ///   (single or batched), in that order.
+    /// - Attempts all three steps even when one fails, then returns the first error.
+    /// - `Ok(self)` if caching is not enabled.
+    ///
+    /// # Errors
+    /// - Returns `Err(CacheError::Io)` if removing a disk entry fails for a reason other than "not found".
+    pub fn try_package(&self, package: &str) -> std::result::Result<&Self, CacheError> {
+        let Some(cache) = self.client.cache() else {
+            return Ok(self);
+        };
+        let comments = self.try_comments(package).map(|_| ());
+        let pkgbuild = self.try_pkgbuild(package).map(|_| ());
+        let info = cache.invalidate_info_for_package(package);
+        comments.and(pkgbuild).and(info)?;
+        Ok(self)
     }
 
     /// What: Clear all cache entries.
@@ -1235,12 +1343,32 @@ impl<'a> CacheInvalidator<'a> {
     /// Details:
     /// - Removes all entries from cache
     /// - No-op if caching is not enabled
+    /// - Errors are ignored; use `try_all` to observe them
     #[must_use]
     pub fn all(&self) -> &Self {
-        if let Some(cache) = self.client.cache() {
-            let _ = cache.clear();
-        }
+        let _ = self.try_all();
         self
+    }
+
+    /// What: Clear all cache entries and report disk errors.
+    ///
+    /// Inputs: None
+    ///
+    /// Output:
+    /// - `Ok(&Self)` for chaining with `?`
+    ///
+    /// Details:
+    /// - Added in 0.4.0.
+    /// - Clears memory, then every disk subdirectory, continuing past failed removals.
+    /// - `Ok(self)` if caching is not enabled.
+    ///
+    /// # Errors
+    /// - Returns `Err(CacheError::Io)` with the first disk removal error.
+    pub fn try_all(&self) -> std::result::Result<&Self, CacheError> {
+        if let Some(cache) = self.client.cache() {
+            cache.clear()?;
+        }
+        Ok(self)
     }
 }
 
@@ -2588,5 +2716,145 @@ mod cache_invalidation_tests {
             .map(|key| cache.get::<String>(key).is_some())
             .collect();
         assert_eq!(present, [false, false, true, true, false]);
+    }
+
+    #[test]
+    /// What: `try_package` is `Ok` when the client has no cache.
+    ///
+    /// Inputs:
+    /// - Client built without a cache configuration.
+    ///
+    /// Output:
+    /// - `Ok`.
+    ///
+    /// Details:
+    /// - All `try_*` methods are no-ops without a cache.
+    fn try_package_reports_ok_without_cache() {
+        let client = ArchClient::builder().build().expect("client");
+        assert!(client.invalidate_cache().try_package("yay").is_ok());
+        assert!(client.invalidate_cache().try_all().is_ok());
+    }
+
+    /// What: Client whose cache uses a temp directory for disk storage.
+    ///
+    /// Inputs:
+    /// - `dir`: Disk cache directory
+    ///
+    /// Output:
+    /// - `ArchClient` with `wrapper_at(dir)` as its cache
+    ///
+    /// Details:
+    /// - Never touches the user's `~/.cache`.
+    #[cfg(feature = "cache-disk")]
+    fn disk_cache_client(dir: &std::path::Path) -> ArchClient {
+        let mut client = ArchClient::builder().build().expect("client");
+        client.cache = Some(crate::cache::wrapper_at(dir));
+        client
+    }
+
+    /// What: Make a directory read-only and report whether that is enforced.
+    ///
+    /// Inputs:
+    /// - `dir`: Directory to set to mode 0555
+    ///
+    /// Output:
+    /// - `true` when a file can no longer be created there; otherwise the mode is restored,
+    ///   a skip message is printed and `false` is returned (for example as root).
+    ///
+    /// Details:
+    /// - Callers restore mode 0755 before asserting so the temp dir can be removed.
+    #[cfg(all(feature = "cache-disk", unix))]
+    fn make_read_only(dir: &std::path::Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+        let probe = dir.join("probe");
+        if std::fs::File::create(&probe).is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            restore_mode(dir);
+            eprintln!("skipping: directory permissions are not enforced for this user");
+            return false;
+        }
+        true
+    }
+
+    /// What: Restore a directory to mode 0755.
+    ///
+    /// Inputs:
+    /// - `dir`: Directory
+    ///
+    /// Output: None
+    ///
+    /// Details:
+    /// - Panics on failure (test-only).
+    #[cfg(all(feature = "cache-disk", unix))]
+    fn restore_mode(dir: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    #[cfg(all(feature = "cache-disk", unix))]
+    #[test]
+    /// What: `try_pkgbuild` returns the disk removal error.
+    ///
+    /// Inputs:
+    /// - Stored `pkgbuild:yay`; `pkgbuild/` read-only.
+    ///
+    /// Output:
+    /// - `Err(CacheError::Io(_))`.
+    ///
+    /// Details:
+    /// - Exercises the public key construction and error propagation.
+    fn try_pkgbuild_propagates_disk_error() {
+        let temp = tempfile::TempDir::new().expect("tmp");
+        let client = disk_cache_client(temp.path());
+        let cache = client.cache().expect("cache");
+        cache
+            .set("pkgbuild:yay", &"v".to_string(), Duration::from_mins(5))
+            .expect("set");
+        let dir = temp.path().join("pkgbuild");
+        if !make_read_only(&dir) {
+            return;
+        }
+        let result = client.invalidate_cache().try_pkgbuild("yay").map(|_| ());
+        restore_mode(&dir);
+        assert!(matches!(result, Err(CacheError::Io(_))), "{result:?}");
+    }
+
+    #[cfg(all(feature = "cache-disk", unix))]
+    #[test]
+    /// What: `try_package` returns the first error and still runs the later steps.
+    ///
+    /// Inputs:
+    /// - Stored `comments:yay`, `pkgbuild:yay`, `info:yay`; `comments/` read-only.
+    ///
+    /// Output:
+    /// - The comments error is returned; `pkgbuild:yay` and `info:yay` are gone.
+    ///
+    /// Details:
+    /// - A fresh client on the same directory checks the disk state.
+    fn try_package_returns_first_error_and_continues() {
+        let temp = tempfile::TempDir::new().expect("tmp");
+        let client = disk_cache_client(temp.path());
+        let cache = client.cache().expect("cache");
+        for key in ["comments:yay", "pkgbuild:yay", "info:yay"] {
+            cache
+                .set(key, &"v".to_string(), Duration::from_mins(5))
+                .expect("set");
+        }
+        let dir = temp.path().join("comments");
+        if !make_read_only(&dir) {
+            return;
+        }
+        let result = client.invalidate_cache().try_package("yay").map(|_| ());
+        restore_mode(&dir);
+        assert!(matches!(result, Err(CacheError::Io(_))), "{result:?}");
+        let fresh = disk_cache_client(temp.path());
+        let fresh_cache = fresh.cache().expect("cache");
+        assert_eq!(fresh_cache.get::<String>("pkgbuild:yay"), None);
+        assert_eq!(fresh_cache.get::<String>("info:yay"), None);
+        assert_eq!(
+            fresh_cache.get::<String>("comments:yay").as_deref(),
+            Some("v")
+        );
     }
 }
