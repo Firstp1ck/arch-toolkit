@@ -6,8 +6,8 @@ arch-toolkit provides security updates for the current minor release line.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.2.x   | :white_check_mark: |
-| < 0.2.0   | :x:                |
+| 0.4.x   | :white_check_mark: |
+| < 0.4.0 | :x:                |
 
 ## Reporting a Vulnerability
 
@@ -17,7 +17,7 @@ If you believe you’ve found a security issue in arch-toolkit, please report it
 - Alternative: If email isn’t possible, open a GitHub issue with minimal details and include the word "Security" in the title. We’ll triage and, if appropriate, coordinate privately.
 
 Please include, when possible:
-- arch-toolkit version (e.g., 0.1.x) and install method (crates.io, git, source)
+- arch-toolkit version (e.g., 0.4.x) and install method (crates.io, git, source)
 - Rust version and environment details (OS, architecture, tokio version if applicable)
 - Reproduction steps and expected vs. actual behavior
 - Impact assessment and a proof-of-concept if available

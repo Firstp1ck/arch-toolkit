@@ -17,9 +17,8 @@
 //!
 //! This module requires the `news` feature flag:
 //!
-//! ```toml
-//! [dependencies]
-//! arch-toolkit = { version = "0.2", features = ["news"] }
+//! ```sh
+//! cargo add arch-toolkit --features news
 //! ```
 //!
 //! # Examples

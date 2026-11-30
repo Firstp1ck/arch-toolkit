@@ -19,9 +19,8 @@
 //! This module requires the `sandbox` feature flag (which enables `deps` for
 //! parsing and querying):
 //!
-//! ```toml
-//! [dependencies]
-//! arch-toolkit = { version = "0.2", features = ["sandbox"] }
+//! ```sh
+//! cargo add arch-toolkit --features sandbox
 //! ```
 //!
 //! # Examples

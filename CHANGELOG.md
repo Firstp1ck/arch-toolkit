@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+### Changed
+
+- Development: lint toolchain pinned in `rust-toolchain.toml`. CI runs tests independently of clippy and adds semver-checks (against the published release), RustSec audit and rustdoc `-D warnings` gates. `release.fish` runs the same gates plus MSRV checks.
+
+### Deprecated
+
+### Removed
+
+### Fixed
+
+- Module documentation snippets now use `cargo add arch-toolkit --features <feature>` instead of outdated `0.1.2`/`0.2` version pins.
+- `SECURITY.md` lists the supported release line correctly.
+- The `pacman -Sl` index tests now exercise a fake pacman instead of asserting tautologies, and no longer use a fixed temp path or reach the network.
+
+### Security
+
+- Raised the `lru` requirement to `0.18.2` so dependents no longer resolve the unsound `0.16.x` (RUSTSEC-2026-0253). No API change.
+- Refreshed `Cargo.lock`. This clears the rustls, rustls-webpki, h2, url, tokio and quinn advisories for builds from this repository; library consumers resolve their own lockfile.
+
+## [0.3.0] - 2026-08-08
+
+### Added
+
 - Official repository index discovery, persistence, repo-aware fetching, and ranked optional fuzzy search.
 - Shell-safe install/update/remove command planning, mixed official/AUR install plans, doas-first privilege detection, and AUR-helper fallback bodies.
 - Arch news and security-advisory feed parsing/fetching.
@@ -670,6 +693,7 @@ Found a bug or have a feature request? Open an issue on [GitHub](https://github.
 - **Complexity thresholds**: Cyclomatic and data flow complexity < 25
 - **Cache design**: Generic `Cache<K, V>` trait for extensibility
 
-[Unreleased]: https://github.com/Firstp1ck/arch-toolkit/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Firstp1ck/arch-toolkit/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Firstp1ck/arch-toolkit/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Firstp1ck/arch-toolkit/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Firstp1ck/arch-toolkit/releases/tag/v0.1.0

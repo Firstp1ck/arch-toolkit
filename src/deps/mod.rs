@@ -8,16 +8,14 @@
 //!
 //! This module is enabled with the `deps` feature flag:
 //!
-//! ```toml
-//! [dependencies]
-//! arch-toolkit = { version = "0.1.2", features = ["deps"] }
+//! ```sh
+//! cargo add arch-toolkit --features deps
 //! ```
 //!
 //! Some functions require the `aur` feature for AUR integration:
 //!
-//! ```toml
-//! [dependencies]
-//! arch-toolkit = { version = "0.1.2", features = ["deps", "aur"] }
+//! ```sh
+//! cargo add arch-toolkit --features deps,aur
 //! ```
 //!
 //! # Overview

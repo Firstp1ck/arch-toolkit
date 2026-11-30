@@ -20,9 +20,8 @@
 //! This module requires the `install` feature flag (which enables `deps` for
 //! the shared `PackageRef`/`PackageSource` types):
 //!
-//! ```toml
-//! [dependencies]
-//! arch-toolkit = { version = "0.3", features = ["install"] }
+//! ```sh
+//! cargo add arch-toolkit --features install
 //! ```
 //!
 //! # Examples

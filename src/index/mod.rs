@@ -11,23 +11,20 @@
 //!
 //! This module requires the `index` feature flag to be enabled:
 //!
-//! ```toml
-//! [dependencies]
-//! arch-toolkit = { version = "0.2", features = ["index"] }
+//! ```sh
+//! cargo add arch-toolkit --features index
 //! ```
 //!
 //! For fuzzy search functionality, enable the `fuzzy-search` feature:
 //!
-//! ```toml
-//! [dependencies]
-//! arch-toolkit = { version = "0.2", features = ["index", "fuzzy-search"] }
+//! ```sh
+//! cargo add arch-toolkit --features index,fuzzy-search
 //! ```
 //!
 //! For API fallback when pacman is unavailable, enable the `aur` feature:
 //!
-//! ```toml
-//! [dependencies]
-//! arch-toolkit = { version = "0.2", features = ["index", "aur"] }
+//! ```sh
+//! cargo add arch-toolkit --features index,aur
 //! ```
 //!
 //! # Examples
