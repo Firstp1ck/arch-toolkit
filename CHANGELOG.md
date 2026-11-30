@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `deps::parse_srcinfo_deps_for(srcinfo, pkgname, arch)` returns the dependencies of one split-package output for one architecture, using makepkg's override rules. `deps::parse_pkgbuild_deps_for(pkgbuild, arch)` also reads `<field>_<arch>` arrays. `deps::host_architecture()` gives the pacman architecture name of the build host. `PackageDependencies` holds the four lists; `into_parts()` returns the old tuple shape. Migration (optional): `parse_srcinfo_deps(text)` → `parse_srcinfo_deps_for(text, pkgname, deps::host_architecture()).map(PackageDependencies::into_parts)`.
 - `OfficialIndex::get`: name lookup that never scans on a miss and never returns a package with a different name when the name map is stale.
 - `index::save_to_disk_if_nonempty`: saves like `save_to_disk` but keeps the previous file when the index is empty (`Ok(false)`).
+- `CacheInvalidator::try_search`, `try_info`, `try_comments`, `try_pkgbuild`, `try_package` and `try_all` return disk-cache removal errors instead of ignoring them. The existing chainable methods are unchanged and remain best-effort. Migration (optional): `client.invalidate_cache().package("x")` → `client.invalidate_cache().try_package("x")?`.
 
 ### Changed
 
@@ -31,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New optional Unix dependency `rustix` (enabled by the `deps` and `index` features) to kill a timed-out tool's whole process group. `Cargo.lock` reuses the existing 1.1.x entry.
 - Random jitter (0-500 ms) is now added only while the archlinux.org backoff is raised, not to every rate-limited request. Bursts of AUR requests are spaced exactly 500 ms apart.
 - AUR operations wait between retries for the larger of the policy delay and the remaining server-requested cooldown; the public `retry_with_policy` is unchanged. Timeouts, connection errors and 5xx other than 503 with `Retry-After` no longer change the shared backoff.
+- Disk cache: each entry now records its full key and filenames use an injective `_XX` escape. Cache files written by 0.3.x are treated as misses once and replaced on the next write.
+- `CacheWrapper::invalidate` and `CacheWrapper::clear` now return `Err(CacheError::Io)` when a disk file cannot be removed, as their documentation already stated. Removing an entry that does not exist is still `Ok`.
+- AUR operations release the archlinux.org request permit as soon as the HTTP response is read, before parsing comment HTML and before cache writes.
 
 ### Deprecated
 
@@ -82,6 +86,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The shared archlinux.org rate limiter now keeps at least 500 ms between request starts. Previously the timestamp was taken before the wait, so every second queued request was sent immediately. The PKGBUILD limiter keeps its 200 ms spacing the same way, also under concurrent calls.
 - `pkgbuild()` now uses the client's configured timeout instead of a hard-coded 10 seconds. Clients with the default 30 s timeout wait up to 30 s; call `ArchClientBuilder::timeout(Duration::from_secs(10))` to keep the old limit.
 - Health checks read at most 64 KiB of the response body, include the body in the reported latency, and report a body that stalls past the timeout as `Timeout` instead of `Degraded`.
+- Disk cache no longer returns one key's data for a different key (for example `search:foo_bar` returning the results of `foo bar`, or `pkgbuild:pkg+name` returning `pkg_name`'s PKGBUILD).
+- `invalidate_cache().package(name)` now also removes info entries for the package, including batched entries.
+- Concurrent writers of the same disk-cache key no longer share one temporary file, which could publish a corrupt entry.
+- A disk-cache hit promoted to memory keeps its remaining lifetime instead of a fresh five minutes.
+- Expired disk-cache files and stale temporary files are now deleted every 64 disk writes; previously they accumulated forever.
 
 ### Security
 
