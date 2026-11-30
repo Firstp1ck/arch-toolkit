@@ -1,0 +1,39 @@
+# corrected (AST-08): parse_pkgbuild_deps optdepends = the 12 optdepends of the makepkg-generated .SRCINFO, in order (0.3.0 kept 5, the last truncated)
+parse_pkgbuild_deps	depends	python
+parse_pkgbuild_deps	depends	ntsync-autoload
+parse_pkgbuild_deps	optdepends	vulkan-icd-loader: dxvk dependency
+parse_pkgbuild_deps	optdepends	lib32-vulkan-icd-loader: dxvk dependency for 32bit prefixes
+parse_pkgbuild_deps	optdepends	kdialog: KDE splash dialog support
+parse_pkgbuild_deps	optdepends	zenity: GNOME splash dialog support
+parse_pkgbuild_deps	optdepends	python-kivy: splash dialog support (big picture mode)
+parse_pkgbuild_deps	optdepends	steam: use proton with steam like intended
+parse_pkgbuild_deps	optdepends	vulkan-driver: driver to be used by dxvk
+parse_pkgbuild_deps	optdepends	winetricks: protonfixes backend - highly recommended
+parse_pkgbuild_deps	optdepends	wine: support for 32bit prefixes
+parse_pkgbuild_deps	optdepends	xboxdrv: gamepad driver service
+parse_pkgbuild_deps	optdepends	lapack: Vosk speech recognition support
+parse_pkgbuild_deps	optdepends	lib32-lapack: Vosk speech recognition support for 32bit applications
+parse_pkgbuild_conflicts	conflicts	proton-ge-custom
+parse_pkgbuild_conflicts	conflicts	proton-ge-bin
+parse_srcinfo_deps	depends	python
+parse_srcinfo_deps	depends	ntsync-autoload
+parse_srcinfo_deps	optdepends	vulkan-icd-loader: dxvk dependency
+parse_srcinfo_deps	optdepends	lib32-vulkan-icd-loader: dxvk dependency for 32bit prefixes
+parse_srcinfo_deps	optdepends	kdialog: KDE splash dialog support
+parse_srcinfo_deps	optdepends	zenity: GNOME splash dialog support
+parse_srcinfo_deps	optdepends	python-kivy: splash dialog support (big picture mode)
+parse_srcinfo_deps	optdepends	steam: use proton with steam like intended
+parse_srcinfo_deps	optdepends	vulkan-driver: driver to be used by dxvk
+parse_srcinfo_deps	optdepends	winetricks: protonfixes backend - highly recommended
+parse_srcinfo_deps	optdepends	wine: support for 32bit prefixes
+parse_srcinfo_deps	optdepends	xboxdrv: gamepad driver service
+parse_srcinfo_deps	optdepends	lapack: Vosk speech recognition support
+parse_srcinfo_deps	optdepends	lib32-lapack: Vosk speech recognition support for 32bit applications
+parse_srcinfo_conflicts	conflicts	proton-ge-custom
+parse_srcinfo_conflicts	conflicts	proton-ge-bin
+parse_srcinfo	pkgbase	proton-ge-custom-bin
+parse_srcinfo	pkgname	proton-ge-custom-bin
+parse_srcinfo	pkgver	GE_Proton11_14
+parse_srcinfo	pkgrel	1
+parse_srcinfo	provides	proton
+parse_srcinfo	provides	proton-ge-custom=GE.Proton11_14

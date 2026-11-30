@@ -1,0 +1,20 @@
+pkgname=google-chrome-dev
+pkgver=160.0.8171.0
+pkgrel=1
+depends=(
+	'alsa-lib'
+	'gtk3'
+	'libcups'
+	'libxss'
+	'libxtst'
+	'nss'
+	'ttf-liberation'
+	'xdg-utils'
+)
+optdepends=(
+	'pipewire: WebRTC desktop sharing under Wayland'
+	'kdialog: for file dialogs in KDE'
+	'gnome-keyring: for storing passwords in GNOME keyring'
+	'kwallet5: for storing passwords in KWallet'
+)
+provides=('google-chrome')

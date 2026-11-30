@@ -1,0 +1,26 @@
+pkgname=proton-ge-custom-bin
+pkgver=GE_Proton11_14
+pkgrel=1
+epoch=1
+provides=('proton' "proton-ge-custom=${pkgver/_/.}")
+conflicts=('proton-ge-custom' 'proton-ge-bin')
+## dependencies
+depends=(
+  'python'
+  'ntsync-autoload'
+)
+
+optdepends=(
+  'vulkan-icd-loader: dxvk dependency'
+  'lib32-vulkan-icd-loader: dxvk dependency for 32bit prefixes'
+  'kdialog: KDE splash dialog support'
+  'zenity: GNOME splash dialog support'
+  'python-kivy: splash dialog support (big picture mode)'
+  'steam: use proton with steam like intended'
+  'vulkan-driver: driver to be used by dxvk'
+  'winetricks: protonfixes backend - highly recommended'
+  'wine: support for 32bit prefixes'
+  'xboxdrv: gamepad driver service'
+  'lapack: Vosk speech recognition support'
+  'lib32-lapack: Vosk speech recognition support for 32bit applications'
+)

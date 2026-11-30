@@ -1,0 +1,9 @@
+parse_pkgbuild_deps	depends	nodejs
+parse_pkgbuild_deps	optdepends	fish: fish shell
+parse_srcinfo_deps	depends	nodejs
+parse_srcinfo_deps	optdepends	fish: fish shell
+parse_srcinfo_conflicts	conflicts	fish-lsp-git
+parse_srcinfo	pkgbase	fish-lsp
+parse_srcinfo	pkgname	fish-lsp
+parse_srcinfo	pkgver	1.1.5
+parse_srcinfo	pkgrel	1

@@ -1,0 +1,23 @@
+# corrected (AST-20): appended `r`, the last token of the `Depends On` line in si/rkward.txt
+parse_pacman_si_deps	depends	breeze-icons
+parse_pacman_si_deps	depends	glibc
+parse_pacman_si_deps	depends	karchive
+parse_pacman_si_deps	depends	kcolorscheme
+parse_pacman_si_deps	depends	kcompletion
+parse_pacman_si_deps	depends	kconfig
+parse_pacman_si_deps	depends	kconfigwidgets
+parse_pacman_si_deps	depends	kcoreaddons
+parse_pacman_si_deps	depends	kcrash
+parse_pacman_si_deps	depends	kdsingleapplication
+parse_pacman_si_deps	depends	ki18n
+parse_pacman_si_deps	depends	kio
+parse_pacman_si_deps	depends	kparts
+parse_pacman_si_deps	depends	ktexteditor
+parse_pacman_si_deps	depends	kwidgetsaddons
+parse_pacman_si_deps	depends	kwindowsystem
+parse_pacman_si_deps	depends	kxmlgui
+parse_pacman_si_deps	depends	libstdc++
+parse_pacman_si_deps	depends	qt6-base
+parse_pacman_si_deps	depends	qt6-declarative
+parse_pacman_si_deps	depends	qt6-webengine
+parse_pacman_si_deps	depends	r

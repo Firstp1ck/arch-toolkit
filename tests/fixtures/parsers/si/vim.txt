@@ -1,0 +1,23 @@
+Repository      : extra
+Name            : vim
+Version         : 9.2.1178-1
+Description     : Vi Improved, a highly configurable, improved version of the vi text editor
+Architecture    : x86_64
+URL             : https://www.vim.org
+Licenses        : custom:vim
+Groups          : None
+Provides        : xxd  vim-minimal  vim-plugin-runtime
+Depends On      : vim-runtime=9.2.1178-1  gpm  acl  glibc  libgcrypt  zlib
+Optional Deps   : python: Python language support
+                  ruby: Ruby language support
+                  lua: Lua language support
+                  perl: Perl language support
+                  tcl: Tcl language support
+Conflicts With  : gvim  vim-minimal
+Replaces        : vim-minimal
+Download Size   : 2.54 MiB
+Installed Size  : 5.40 MiB
+Packager        : Unknown Packager
+Build Date      : Tue Oct 13 00:01:04 2026
+Validated By    : SHA-256 Sum  Signature
+

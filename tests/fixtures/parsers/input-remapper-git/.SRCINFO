@@ -1,0 +1,21 @@
+pkgbase = input-remapper-git
+	pkgver = 2.2.1.r16.g54b7784b
+	pkgrel = 1
+	makedepends = git
+	makedepends = python-pip
+	depends = gtk3
+	depends = gtksourceview4
+	depends = python-cairo
+	depends = python-evdev
+	depends = python-gobject
+	depends = python-packaging
+	depends = python-psutil
+	depends = python-pydantic
+	depends = python-dasbus
+	depends = libayatana-appindicator
+	optdepends = xorg-xmodmap: symbol names matching the keyboard layout
+	provides = input-remapper
+	conflicts = input-remapper
+	conflicts = key-mapper
+
+pkgname = input-remapper-git

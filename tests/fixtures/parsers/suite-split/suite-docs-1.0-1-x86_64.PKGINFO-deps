@@ -1,0 +1,5 @@
+conflict = suite-legacy
+provides = suite
+makedepend = cmake
+makedepend = nasm
+checkdepend = python

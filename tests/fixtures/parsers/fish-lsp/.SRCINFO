@@ -1,0 +1,8 @@
+pkgbase = fish-lsp
+	pkgver = 1.1.5
+	pkgrel = 1
+	depends = nodejs
+	optdepends = fish: fish shell
+	conflicts = fish-lsp-git
+
+pkgname = fish-lsp

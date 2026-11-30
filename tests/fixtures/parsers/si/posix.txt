@@ -1,0 +1,19 @@
+Repository      : extra
+Name            : posix
+Version         : 2017-6
+Description     : metapackage providing the POSIX shell and utilities (XCU)
+Architecture    : any
+URL             : https://pubs.opengroup.org/onlinepubs/9699919799/
+Licenses        : None
+Groups          : None
+Provides        : None
+Depends On      : at  awk  coreutils  bc  diffutils  ed  file  findutils  glibc  grep  util-linux  cups  m4  s-nail  man  patch  pax  procps-ng  sed  sh  binutils  ncurses  time  sharutils
+Optional Deps   : None
+Conflicts With  : None
+Replaces        : None
+Download Size   : 2.64 KiB
+Installed Size  : 0.00 KiB
+Packager        : Unknown Packager
+Build Date      : Mon Mar  9 08:49:51 2026
+Validated By    : SHA-256 Sum  Signature
+

@@ -1,0 +1,19 @@
+Repository      : extra
+Name            : rkward
+Version         : 0.8.3-1
+Description     : An easy to use and easily extensible IDE/GUI for R
+Architecture    : x86_64
+URL             : https://rkward.kde.org/
+Licenses        : GPL-2.0-or-later
+Groups          : None
+Provides        : None
+Depends On      : breeze-icons  glibc  karchive  kcolorscheme  kcompletion  kconfig  kconfigwidgets  kcoreaddons  kcrash  kdsingleapplication  ki18n  kio  kparts  ktexteditor  kwidgetsaddons  kwindowsystem  kxmlgui  libstdc++  qt6-base  qt6-declarative  qt6-webengine  r
+Optional Deps   : None
+Conflicts With  : None
+Replaces        : None
+Download Size   : 4.28 MiB
+Installed Size  : 22.20 MiB
+Packager        : Unknown Packager
+Build Date      : Sun Apr 26 15:49:53 2026
+Validated By    : SHA-256 Sum  Signature
+

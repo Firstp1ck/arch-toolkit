@@ -1,0 +1,18 @@
+pkgbase = google-chrome-dev
+	pkgver = 160.0.8171.0
+	pkgrel = 1
+	depends = alsa-lib
+	depends = gtk3
+	depends = libcups
+	depends = libxss
+	depends = libxtst
+	depends = nss
+	depends = ttf-liberation
+	depends = xdg-utils
+	optdepends = pipewire: WebRTC desktop sharing under Wayland
+	optdepends = kdialog: for file dialogs in KDE
+	optdepends = gnome-keyring: for storing passwords in GNOME keyring
+	optdepends = kwallet5: for storing passwords in KWallet
+	provides = google-chrome
+
+pkgname = google-chrome-dev

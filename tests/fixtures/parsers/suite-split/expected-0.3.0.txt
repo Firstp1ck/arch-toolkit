@@ -1,0 +1,28 @@
+# corrected (AST-08): added `kde: integration (optional)`, the optdepend of the suite-gui makepkg builds (suite-gui-1.0-1-*.PKGINFO-deps)
+parse_pkgbuild_deps	depends	glibc
+parse_pkgbuild_deps	depends	qt6-base
+parse_pkgbuild_deps	makedepends	cmake
+parse_pkgbuild_deps	checkdepends	python
+parse_pkgbuild_deps	optdepends	bash-completion: completions
+parse_pkgbuild_deps	optdepends	kde: integration (optional)
+parse_pkgbuild_conflicts	conflicts	suite-legacy
+parse_srcinfo_deps	depends	glibc
+parse_srcinfo_deps	depends	libx86
+parse_srcinfo_deps	depends	armonly
+parse_srcinfo_deps	depends	qt6-base
+parse_srcinfo_deps	depends	libgui-x86
+parse_srcinfo_deps	depends	
+parse_srcinfo_deps	depends	extra-x86
+parse_srcinfo_deps	depends	extra-arm
+parse_srcinfo_deps	makedepends	cmake
+parse_srcinfo_deps	makedepends	nasm
+parse_srcinfo_deps	checkdepends	python
+parse_srcinfo_deps	optdepends	bash-completion: completions
+parse_srcinfo_deps	optdepends	kde: integration (optional)
+parse_srcinfo_deps	optdepends	
+parse_srcinfo_conflicts	conflicts	suite-legacy
+parse_srcinfo	pkgbase	suite
+parse_srcinfo	pkgname	suite-cli
+parse_srcinfo	pkgver	1.0
+parse_srcinfo	pkgrel	1
+parse_srcinfo	provides	suite

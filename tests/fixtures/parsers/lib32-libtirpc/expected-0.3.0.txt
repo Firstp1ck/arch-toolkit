@@ -1,0 +1,13 @@
+parse_pkgbuild_deps	depends	krb5
+parse_pkgbuild_deps	depends	glibc
+parse_pkgbuild_deps	depends	e2fsprogs
+parse_pkgbuild_deps	depends	libtirpc>=${pkgver%%.r*}
+parse_pkgbuild_deps	makedepends	git
+parse_srcinfo_deps	depends	lib32-krb5
+parse_srcinfo_deps	depends	lib32-glibc
+parse_srcinfo_deps	depends	lib32-e2fsprogs
+parse_srcinfo_deps	depends	libtirpc>=1.3.8
+parse_srcinfo	pkgbase	lib32-libtirpc
+parse_srcinfo	pkgname	lib32-libtirpc
+parse_srcinfo	pkgver	1.3.8
+parse_srcinfo	pkgrel	2

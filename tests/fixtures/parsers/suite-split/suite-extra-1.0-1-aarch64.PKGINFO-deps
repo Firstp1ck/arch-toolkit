@@ -1,0 +1,8 @@
+conflict = suite-legacy
+provides = suite
+depend = glibc
+depend = armonly
+depend = extra-arm
+optdepend = bash-completion: completions
+makedepend = cmake
+checkdepend = python

@@ -1,0 +1,38 @@
+parse_pkgbuild_deps	depends	gcc-libs
+parse_pkgbuild_deps	depends	glibc
+parse_pkgbuild_deps	depends	qt6-webengine
+parse_pkgbuild_deps	depends	hicolor-icon-theme
+parse_pkgbuild_deps	depends	coolercontrold=$pkgver-$pkgrel
+parse_pkgbuild_deps	depends	libdrm
+parse_pkgbuild_deps	makedepends	cmake
+parse_pkgbuild_deps	makedepends	bubblewrap
+parse_pkgbuild_deps	makedepends	rust
+parse_pkgbuild_deps	makedepends	cargo
+parse_pkgbuild_deps	makedepends	libdrm
+parse_pkgbuild_deps	makedepends	qt6-webengine
+parse_pkgbuild_deps	makedepends	hicolor-icon-theme
+parse_pkgbuild_deps	checkdepends	appstream-glib
+parse_pkgbuild_deps	checkdepends	desktop-file-utils
+parse_pkgbuild_deps	optdepends	liquidctl: liquidctl driver support
+parse_pkgbuild_deps	optdepends	lm_sensors: kernel hwmon driver support
+parse_srcinfo_deps	depends	gcc-libs
+parse_srcinfo_deps	depends	glibc
+parse_srcinfo_deps	depends	qt6-webengine
+parse_srcinfo_deps	depends	hicolor-icon-theme
+parse_srcinfo_deps	depends	coolercontrold=5.1.1-1
+parse_srcinfo_deps	depends	libdrm
+parse_srcinfo_deps	makedepends	cmake
+parse_srcinfo_deps	makedepends	bubblewrap
+parse_srcinfo_deps	makedepends	rust
+parse_srcinfo_deps	makedepends	cargo
+parse_srcinfo_deps	makedepends	libdrm
+parse_srcinfo_deps	makedepends	qt6-webengine
+parse_srcinfo_deps	makedepends	hicolor-icon-theme
+parse_srcinfo_deps	checkdepends	appstream-glib
+parse_srcinfo_deps	checkdepends	desktop-file-utils
+parse_srcinfo_deps	optdepends	liquidctl: liquidctl driver support
+parse_srcinfo_deps	optdepends	lm_sensors: kernel hwmon driver support
+parse_srcinfo	pkgbase	coolercontrol
+parse_srcinfo	pkgname	coolercontrol
+parse_srcinfo	pkgver	5.1.1
+parse_srcinfo	pkgrel	1

@@ -1,0 +1,34 @@
+parse_pkgbuild_deps	depends	gtk3
+parse_pkgbuild_deps	depends	gtksourceview4
+parse_pkgbuild_deps	depends	python-cairo
+parse_pkgbuild_deps	depends	python-evdev
+parse_pkgbuild_deps	depends	python-gobject
+parse_pkgbuild_deps	depends	python-packaging
+parse_pkgbuild_deps	depends	python-psutil
+parse_pkgbuild_deps	depends	python-pydantic
+parse_pkgbuild_deps	depends	python-dasbus
+parse_pkgbuild_deps	depends	libayatana-appindicator
+parse_pkgbuild_deps	makedepends	git
+parse_pkgbuild_deps	makedepends	python-pip
+parse_pkgbuild_deps	optdepends	xorg-xmodmap: symbol names matching the keyboard layout
+parse_pkgbuild_conflicts	conflicts	key-mapper
+parse_srcinfo_deps	depends	gtk3
+parse_srcinfo_deps	depends	gtksourceview4
+parse_srcinfo_deps	depends	python-cairo
+parse_srcinfo_deps	depends	python-evdev
+parse_srcinfo_deps	depends	python-gobject
+parse_srcinfo_deps	depends	python-packaging
+parse_srcinfo_deps	depends	python-psutil
+parse_srcinfo_deps	depends	python-pydantic
+parse_srcinfo_deps	depends	python-dasbus
+parse_srcinfo_deps	depends	libayatana-appindicator
+parse_srcinfo_deps	makedepends	git
+parse_srcinfo_deps	makedepends	python-pip
+parse_srcinfo_deps	optdepends	xorg-xmodmap: symbol names matching the keyboard layout
+parse_srcinfo_conflicts	conflicts	input-remapper
+parse_srcinfo_conflicts	conflicts	key-mapper
+parse_srcinfo	pkgbase	input-remapper-git
+parse_srcinfo	pkgname	input-remapper-git
+parse_srcinfo	pkgver	2.2.1.r16.g54b7784b
+parse_srcinfo	pkgrel	1
+parse_srcinfo	provides	input-remapper

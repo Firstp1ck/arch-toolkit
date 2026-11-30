@@ -1,0 +1,25 @@
+# corrected (AST-20): inserted `at`, the first token of the `Depends On` line in si/posix.txt
+parse_pacman_si_deps	depends	at
+parse_pacman_si_deps	depends	awk
+parse_pacman_si_deps	depends	coreutils
+parse_pacman_si_deps	depends	bc
+parse_pacman_si_deps	depends	diffutils
+parse_pacman_si_deps	depends	ed
+parse_pacman_si_deps	depends	file
+parse_pacman_si_deps	depends	findutils
+parse_pacman_si_deps	depends	glibc
+parse_pacman_si_deps	depends	grep
+parse_pacman_si_deps	depends	util-linux
+parse_pacman_si_deps	depends	cups
+parse_pacman_si_deps	depends	m4
+parse_pacman_si_deps	depends	s-nail
+parse_pacman_si_deps	depends	man
+parse_pacman_si_deps	depends	patch
+parse_pacman_si_deps	depends	pax
+parse_pacman_si_deps	depends	procps-ng
+parse_pacman_si_deps	depends	sed
+parse_pacman_si_deps	depends	sh
+parse_pacman_si_deps	depends	binutils
+parse_pacman_si_deps	depends	ncurses
+parse_pacman_si_deps	depends	time
+parse_pacman_si_deps	depends	sharutils

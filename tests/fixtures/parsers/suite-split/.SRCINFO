@@ -1,0 +1,33 @@
+pkgbase = suite
+	pkgdesc = wave 4 fixture
+	pkgver = 1.0
+	pkgrel = 1
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	checkdepends = python
+	makedepends = cmake
+	depends = glibc
+	optdepends = bash-completion: completions
+	provides = suite
+	conflicts = suite-legacy
+	depends_x86_64 = libx86
+	makedepends_x86_64 = nasm
+	depends_aarch64 = armonly
+
+pkgname = suite-cli
+
+pkgname = suite-gui
+	depends = glibc
+	depends = qt6-base
+	optdepends = kde: integration (optional)
+	conflicts = 
+	depends_x86_64 = libgui-x86
+
+pkgname = suite-docs
+	depends = 
+	optdepends = 
+
+pkgname = suite-extra
+	depends_x86_64 = extra-x86
+	depends_aarch64 = extra-arm

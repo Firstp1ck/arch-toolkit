@@ -1,0 +1,60 @@
+Parser golden corpus: provenance
+================================
+
+Used by tests/parser_golden.rs. Collected 2026-11-30. These files are
+normalized copies, not verbatim upstream files. The parsers never execute
+them; do not `source` them in a shell either.
+
+Official Arch Linux packaging (gitlab.archlinux.org, 0BSD):
+  webkit2gtk, kgamma, coolercontrol, lib32-pam
+  - PKGBUILD and the .SRCINFO that makepkg generated next to it.
+  - "# Maintainer:" and "# Contributor:" lines removed.
+  - Signing-key comments that named a person and an email address
+    (kgamma, lib32-pam, webkit2gtk `validpgpkeys` entries) removed; only the
+    comment after the key was deleted, the key strings are unchanged.
+
+AUR packages (redistribution terms unclear, so cut down):
+  google-chrome-dev, input-remapper-git, lib32-libtirpc, fish-lsp,
+  proton-ge-custom-bin
+  - PKGBUILD reduced to the pkgname/pkgver/pkgrel/epoch lines and the
+    depends/makedepends/checkdepends/optdepends/conflicts/provides/replaces
+    declarations (verbatim lines, original order). lib32-libtirpc keeps its
+    `if [ ! -z "${_tag:-}" ]; then` / `makedepends=('git')` / `fi` lines,
+    `set -u`, its comment line and the final pkgname reassignment.
+  - .SRCINFO reduced to the pkgbase/pkgname/pkgver/pkgrel/epoch lines, the
+    same relation fields and the blank section separators.
+  - The python-kivy optdepends line of proton-ge-custom-bin is verbatim.
+
+pacman -Si output (si/*.txt):
+  `LC_ALL=C pacman -Si <pkg>` for base-devel, posix, rkward, vim.
+  - The Packager value is replaced by `Unknown Packager` (pacman's own
+    placeholder). No parsed field is affected.
+
+suite-split/:
+  A fixture written for the wave 4 plan, with real makepkg results
+  (pacman 7.1.0):
+  - .SRCINFO from `makepkg --printsrcinfo`.
+  - *.PKGINFO-deps: the depend/optdepend/conflict/provides/makedepend/
+    checkdepend lines of the .PKGINFO of `makepkg -d` builds for x86_64 and,
+    with CARCH="aarch64", for aarch64.
+
+Expected files (expected-0.3.0.txt, si/*.expected-0.3.0.txt):
+  Captured with the legacy parsers of arch-toolkit 0.3.0 behavior (the
+  release/0.4.0 tree before wave 4, whose parsers equal v0.3.0) before any
+  wave 4 source change. Format: `<function>\t<field>\t<value>` per value, in
+  output order; `#` lines are comments. The capture was identical before and
+  after the normalization above, and identical to an earlier capture on
+  v0.3.0 (1880a32) for every file except suite-split (new here).
+
+  Corrections, each marked with a `# corrected (<ID>): <reference>` line:
+  - proton-ge-custom-bin: parse_pkgbuild_deps optdepends are the 12
+    optdepends of the makepkg-generated .SRCINFO (0.3.0 returned 5, the last
+    one truncated). AST-08.
+  - suite-split: parse_pkgbuild_deps optdepends gain
+    `kde: integration (optional)`, the optdepend of both suite-gui builds.
+    AST-08.
+  - si/base-devel: `which` appended (last token of its Depends On line).
+    AST-20.
+  - si/posix: `at` inserted first (first token of its Depends On line).
+    AST-20.
+  - si/rkward: `r` appended (last token of its Depends On line). AST-20.

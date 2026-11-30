@@ -1,0 +1,8 @@
+conflict = suite-legacy
+provides = suite
+depend = glibc
+depend = libx86
+optdepend = bash-completion: completions
+makedepend = cmake
+makedepend = nasm
+checkdepend = python

@@ -1,0 +1,19 @@
+Repository      : core
+Name            : base-devel
+Version         : 1-2
+Description     : Basic tools to build Arch Linux packages
+Architecture    : any
+URL             : https://www.archlinux.org
+Licenses        : GPL
+Groups          : None
+Provides        : None
+Depends On      : archlinux-keyring  autoconf  automake  binutils  bison  debugedit  fakeroot  file  findutils  flex  gawk  gcc  gettext  grep  groff  gzip  libtool  m4  make  pacman  patch  pkgconf  sed  sudo  texinfo  which
+Optional Deps   : None
+Conflicts With  : None
+Replaces        : None
+Download Size   : 2.05 KiB
+Installed Size  : 0.00 KiB
+Packager        : Unknown Packager
+Build Date      : Fri Sep  6 21:08:35 2024
+Validated By    : SHA-256 Sum  Signature
+

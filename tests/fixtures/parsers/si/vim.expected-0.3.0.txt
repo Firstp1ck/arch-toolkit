@@ -1,0 +1,8 @@
+parse_pacman_si_deps	depends	vim-runtime=9.2.1178-1
+parse_pacman_si_deps	depends	gpm
+parse_pacman_si_deps	depends	acl
+parse_pacman_si_deps	depends	glibc
+parse_pacman_si_deps	depends	libgcrypt
+parse_pacman_si_deps	depends	zlib
+parse_pacman_si_conflicts	conflicts	gvim
+parse_pacman_si_conflicts	conflicts	vim-minimal

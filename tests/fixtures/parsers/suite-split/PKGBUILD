@@ -1,0 +1,31 @@
+pkgbase=suite
+pkgname=(suite-cli suite-gui suite-docs suite-extra)
+pkgver=1.0
+pkgrel=1
+pkgdesc='wave 4 fixture'
+arch=(x86_64 aarch64)
+license=(MIT)
+depends=(glibc)
+depends_x86_64=(libx86)
+depends_aarch64=(armonly)
+makedepends=(cmake)
+makedepends_x86_64=(nasm)
+checkdepends=(python)
+optdepends=('bash-completion: completions')
+conflicts=(suite-legacy)
+provides=(suite)
+package_suite-cli() { :; }
+package_suite-gui() {
+  depends=(glibc qt6-base)
+  depends_x86_64=(libgui-x86)
+  optdepends=('kde: integration (optional)')
+  conflicts=()
+}
+package_suite-docs() {
+  depends=()
+  optdepends=()
+}
+package_suite-extra() {
+  depends_x86_64=(extra-x86)
+  depends_aarch64=(extra-arm)
+}

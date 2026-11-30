@@ -1,0 +1,27 @@
+# corrected (AST-20): appended `which`, the last token of the `Depends On` line in si/base-devel.txt
+parse_pacman_si_deps	depends	archlinux-keyring
+parse_pacman_si_deps	depends	autoconf
+parse_pacman_si_deps	depends	automake
+parse_pacman_si_deps	depends	binutils
+parse_pacman_si_deps	depends	bison
+parse_pacman_si_deps	depends	debugedit
+parse_pacman_si_deps	depends	fakeroot
+parse_pacman_si_deps	depends	file
+parse_pacman_si_deps	depends	findutils
+parse_pacman_si_deps	depends	flex
+parse_pacman_si_deps	depends	gawk
+parse_pacman_si_deps	depends	gcc
+parse_pacman_si_deps	depends	gettext
+parse_pacman_si_deps	depends	grep
+parse_pacman_si_deps	depends	groff
+parse_pacman_si_deps	depends	gzip
+parse_pacman_si_deps	depends	libtool
+parse_pacman_si_deps	depends	m4
+parse_pacman_si_deps	depends	make
+parse_pacman_si_deps	depends	pacman
+parse_pacman_si_deps	depends	patch
+parse_pacman_si_deps	depends	pkgconf
+parse_pacman_si_deps	depends	sed
+parse_pacman_si_deps	depends	sudo
+parse_pacman_si_deps	depends	texinfo
+parse_pacman_si_deps	depends	which

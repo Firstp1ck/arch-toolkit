@@ -1,0 +1,8 @@
+provides = suite
+depend = glibc
+depend = qt6-base
+depend = libgui-x86
+optdepend = kde: integration (optional)
+makedepend = cmake
+makedepend = nasm
+checkdepend = python

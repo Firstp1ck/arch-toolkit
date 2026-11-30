@@ -1,0 +1,29 @@
+parse_pkgbuild_deps	depends	alsa-lib
+parse_pkgbuild_deps	depends	gtk3
+parse_pkgbuild_deps	depends	libcups
+parse_pkgbuild_deps	depends	libxss
+parse_pkgbuild_deps	depends	libxtst
+parse_pkgbuild_deps	depends	nss
+parse_pkgbuild_deps	depends	ttf-liberation
+parse_pkgbuild_deps	depends	xdg-utils
+parse_pkgbuild_deps	optdepends	pipewire: WebRTC desktop sharing under Wayland
+parse_pkgbuild_deps	optdepends	kdialog: for file dialogs in KDE
+parse_pkgbuild_deps	optdepends	gnome-keyring: for storing passwords in GNOME keyring
+parse_pkgbuild_deps	optdepends	kwallet5: for storing passwords in KWallet
+parse_srcinfo_deps	depends	alsa-lib
+parse_srcinfo_deps	depends	gtk3
+parse_srcinfo_deps	depends	libcups
+parse_srcinfo_deps	depends	libxss
+parse_srcinfo_deps	depends	libxtst
+parse_srcinfo_deps	depends	nss
+parse_srcinfo_deps	depends	ttf-liberation
+parse_srcinfo_deps	depends	xdg-utils
+parse_srcinfo_deps	optdepends	pipewire: WebRTC desktop sharing under Wayland
+parse_srcinfo_deps	optdepends	kdialog: for file dialogs in KDE
+parse_srcinfo_deps	optdepends	gnome-keyring: for storing passwords in GNOME keyring
+parse_srcinfo_deps	optdepends	kwallet5: for storing passwords in KWallet
+parse_srcinfo	pkgbase	google-chrome-dev
+parse_srcinfo	pkgname	google-chrome-dev
+parse_srcinfo	pkgver	160.0.8171.0
+parse_srcinfo	pkgrel	1
+parse_srcinfo	provides	google-chrome
