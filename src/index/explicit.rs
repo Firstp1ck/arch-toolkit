@@ -3,9 +3,143 @@
 use std::collections::HashSet;
 use std::process::{Command, Stdio};
 
+use super::installed::query_package_names;
 use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
-use crate::error::{ArchToolkitError, Result};
+use crate::error::{ArchToolkitError, IndexError, Result};
 use crate::types::index::InstalledPackagesMode;
+
+/// What: pacman arguments listing explicitly installed packages for a mode.
+///
+/// Inputs:
+/// - `mode`: `LeafOnly` or `AllExplicit`.
+///
+/// Output:
+/// - `["-Qetq"]` for `LeafOnly`, `["-Qeq"]` for `AllExplicit`.
+///
+/// Details:
+/// - `-Qetq`: explicitly installed and not required by another package.
+const fn explicit_query_args(mode: InstalledPackagesMode) -> &'static [&'static str] {
+    match mode {
+        InstalledPackagesMode::LeafOnly => &["-Qetq"],
+        InstalledPackagesMode::AllExplicit => &["-Qeq"],
+    }
+}
+
+/// What: Query explicitly installed packages and optionally replace a cache, reporting failures.
+///
+/// Inputs:
+/// - `mode`: `LeafOnly` (`pacman -Qetq`) or `AllExplicit` (`pacman -Qeq`).
+/// - `cache`: Optional cache to replace with the result on success.
+///
+/// Output:
+/// - `Ok(HashSet<String>)` with the explicitly installed package names.
+///
+/// Details:
+/// - On success the cache is replaced with the result. On failure `Err` is returned and
+///   the cache is left untouched.
+/// - Sets `LC_ALL=C` and `LANG=C` for consistent locale-independent output.
+///
+/// # Errors
+///
+/// - `IndexError::ToolMissing` when pacman is not installed.
+/// - `IndexError::Spawn` when pacman cannot be started for another reason.
+/// - `IndexError::ToolFailed { command: "pacman -Qetq" | "pacman -Qeq", .. }` when pacman fails.
+///
+/// # Example
+///
+/// ```no_run
+/// use arch_toolkit::index::{InstalledPackagesMode, try_refresh_explicit_cache};
+/// use std::collections::HashSet;
+///
+/// let mut cache = HashSet::new();
+/// let packages = try_refresh_explicit_cache(InstalledPackagesMode::AllExplicit, Some(&mut cache))?;
+/// println!("Found {} explicitly installed packages", packages.len());
+/// # Ok::<(), arch_toolkit::index::IndexError>(())
+/// ```
+#[allow(clippy::implicit_hasher)]
+pub fn try_refresh_explicit_cache(
+    mode: InstalledPackagesMode,
+    cache: Option<&mut HashSet<String>>,
+) -> std::result::Result<HashSet<String>, IndexError> {
+    let packages = query_package_names(explicit_query_args(mode))?;
+    if let Some(cache_ref) = cache {
+        cache_ref.clone_from(&packages);
+    }
+    Ok(packages)
+}
+
+/// What: Async twin of [`try_refresh_explicit_cache`].
+///
+/// Inputs:
+/// - `mode`: `LeafOnly` or `AllExplicit`.
+/// - `cache`: Optional cache to replace with the result on success.
+///
+/// Output:
+/// - Same as [`try_refresh_explicit_cache`].
+///
+/// Details:
+/// - Runs pacman in `tokio::task::spawn_blocking`; the cache is updated after the task
+///   completes, and only on success.
+///
+/// # Errors
+///
+/// - Every error of [`try_refresh_explicit_cache`], plus `IndexError::TaskFailed` when the
+///   blocking task fails to join.
+///
+/// # Example
+///
+/// ```no_run
+/// use arch_toolkit::index::{InstalledPackagesMode, try_refresh_explicit_cache_async};
+/// use std::collections::HashSet;
+///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut cache = HashSet::new();
+/// let packages =
+///     try_refresh_explicit_cache_async(InstalledPackagesMode::LeafOnly, Some(&mut cache)).await?;
+/// println!("Found {} leaf packages", packages.len());
+/// # Ok(())
+/// # }
+/// ```
+#[allow(clippy::implicit_hasher)]
+pub async fn try_refresh_explicit_cache_async(
+    mode: InstalledPackagesMode,
+    cache: Option<&mut HashSet<String>>,
+) -> std::result::Result<HashSet<String>, IndexError> {
+    let packages = tokio::task::spawn_blocking(move || try_refresh_explicit_cache(mode, None))
+        .await
+        .map_err(|e| IndexError::TaskFailed {
+            message: e.to_string(),
+        })??;
+    if let Some(cache_ref) = cache {
+        cache_ref.clone_from(&packages);
+    }
+    Ok(packages)
+}
+
+/// What: Legacy lenient explicit-package query shared by the deprecated functions.
+///
+/// Inputs:
+/// - `mode`: `LeafOnly` or `AllExplicit`.
+/// - `cache`: Optional cache to replace with the result.
+///
+/// Output:
+/// - The installed names; an empty set when pacman fails.
+///
+/// Details:
+/// - Logs the failure at error level and, as in 0.3.0, clears the cache on failure.
+fn refresh_explicit_lenient(
+    mode: InstalledPackagesMode,
+    cache: Option<&mut HashSet<String>>,
+) -> HashSet<String> {
+    let packages = query_package_names(explicit_query_args(mode)).unwrap_or_else(|error| {
+        tracing::error!("{error}");
+        HashSet::new()
+    });
+    if let Some(cache_ref) = cache {
+        cache_ref.clone_from(&packages);
+    }
+    packages
+}
 
 /// What: Query pacman for explicitly installed packages and optionally update a cache.
 ///
@@ -20,9 +154,11 @@ use crate::types::index::InstalledPackagesMode;
 /// Details:
 /// - Uses `pacman -Qetq` for `LeafOnly` mode (explicitly installed AND not required).
 /// - Uses `pacman -Qeq` for `AllExplicit` mode (all explicitly installed).
-/// - If `cache` is provided, updates it with the results.
+/// - If `cache` is provided, updates it with the results (cleared on failure).
 /// - Sets `LC_ALL=C` and `LANG=C` for consistent locale-independent output.
 /// - Logs errors for diagnostics but returns empty set to avoid blocking operations.
+/// - Deprecated: use [`try_refresh_explicit_cache`], which returns `Err` and leaves the
+///   cache untouched when pacman fails.
 ///
 /// # Errors
 ///
@@ -31,72 +167,28 @@ use crate::types::index::InstalledPackagesMode;
 ///
 /// # Example
 ///
+/// Migration to the replacement:
+///
 /// ```no_run
-/// use arch_toolkit::index::{refresh_explicit_cache, InstalledPackagesMode};
+/// use arch_toolkit::index::{InstalledPackagesMode, try_refresh_explicit_cache};
 /// use std::collections::HashSet;
 ///
 /// let mut cache = HashSet::new();
-/// let packages = refresh_explicit_cache(InstalledPackagesMode::AllExplicit, Some(&mut cache)).unwrap();
+/// // Was: refresh_explicit_cache(InstalledPackagesMode::AllExplicit, Some(&mut cache))
+/// let packages = try_refresh_explicit_cache(InstalledPackagesMode::AllExplicit, Some(&mut cache))?;
 /// println!("Found {} explicitly installed packages", packages.len());
+/// # Ok::<(), arch_toolkit::index::IndexError>(())
 /// ```
+#[deprecated(
+    since = "0.4.0",
+    note = "use `arch_toolkit::index::try_refresh_explicit_cache` instead; this function clears the cache and returns an empty set when pacman fails"
+)]
 #[allow(clippy::implicit_hasher)]
 pub fn refresh_explicit_cache(
     mode: InstalledPackagesMode,
     cache: Option<&mut HashSet<String>>,
 ) -> Result<HashSet<String>> {
-    let args: &[&str] = match mode {
-        InstalledPackagesMode::LeafOnly => &["-Qetq"], // explicitly installed AND not required
-        InstalledPackagesMode::AllExplicit => &["-Qeq"], // all explicitly installed
-    };
-
-    tracing::debug!("Running: pacman {:?}", args);
-    let output = Command::new("pacman")
-        .args(args)
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
-
-    let packages = match output {
-        Ok(output) => {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                let packages: HashSet<String> = text
-                    .lines()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                tracing::debug!(
-                    "Successfully retrieved {} explicit packages (mode: {:?})",
-                    packages.len(),
-                    mode
-                );
-                packages
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                tracing::error!(
-                    "pacman {:?} failed with status {:?}: {}",
-                    args,
-                    output.status.code(),
-                    stderr
-                );
-                HashSet::new()
-            }
-        }
-        Err(e) => {
-            tracing::error!("Failed to execute pacman {:?}: {}", args, e);
-            HashSet::new()
-        }
-    };
-
-    // Update cache if provided
-    if let Some(cache_ref) = cache {
-        cache_ref.clone_from(&packages);
-    }
-
-    Ok(packages)
+    Ok(refresh_explicit_lenient(mode, cache))
 }
 
 /// What: Query pacman for explicitly installed packages asynchronously and optionally update a cache.
@@ -112,6 +204,8 @@ pub fn refresh_explicit_cache(
 /// - Uses `tokio::task::spawn_blocking` to run the sync version in a blocking task.
 /// - If `cache` is provided, updates it with the results after the task completes.
 /// - The cache parameter must be `Send` and `Sync` to be used across async boundaries.
+/// - Deprecated: use [`try_refresh_explicit_cache_async`], which returns `Err` and leaves
+///   the cache untouched when pacman fails.
 ///
 /// # Errors
 ///
@@ -119,34 +213,38 @@ pub fn refresh_explicit_cache(
 ///
 /// # Example
 ///
+/// Migration to the replacement:
+///
 /// ```no_run
-/// use arch_toolkit::index::{refresh_explicit_cache_async, InstalledPackagesMode};
+/// use arch_toolkit::index::{InstalledPackagesMode, try_refresh_explicit_cache_async};
 /// use std::collections::HashSet;
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// let mut cache = HashSet::new();
-/// let packages = refresh_explicit_cache_async(InstalledPackagesMode::LeafOnly, Some(&mut cache)).await?;
+/// // Was: refresh_explicit_cache_async(InstalledPackagesMode::LeafOnly, Some(&mut cache)).await?
+/// let packages =
+///     try_refresh_explicit_cache_async(InstalledPackagesMode::LeafOnly, Some(&mut cache)).await?;
 /// println!("Found {} leaf packages", packages.len());
 /// # Ok(())
 /// # }
 /// ```
 #[cfg(feature = "index")]
+#[deprecated(
+    since = "0.4.0",
+    note = "use `arch_toolkit::index::try_refresh_explicit_cache_async` instead; this function clears the cache and returns an empty set when pacman fails"
+)]
 #[allow(clippy::implicit_hasher)]
 pub async fn refresh_explicit_cache_async(
     mode: InstalledPackagesMode,
     cache: Option<&mut HashSet<String>>,
 ) -> Result<HashSet<String>> {
-    // Run the blocking operation without the cache parameter
-    let result = tokio::task::spawn_blocking(move || refresh_explicit_cache(mode, None))
+    let packages = tokio::task::spawn_blocking(move || refresh_explicit_lenient(mode, None))
         .await
         .map_err(|e| ArchToolkitError::Parse(format!("Blocking task failed: {e}")))?;
-
-    // Update cache if provided and result is successful
-    if let (Ok(packages), Some(cache_ref)) = (result.as_ref(), cache) {
-        cache_ref.clone_from(packages);
+    if let Some(cache_ref) = cache {
+        cache_ref.clone_from(&packages);
     }
-
-    result
+    Ok(packages)
 }
 
 /// What: Check if a package is explicitly installed, using cache if provided or querying pacman directly.
@@ -230,6 +328,7 @@ mod tests {
     ///
     /// Details:
     /// - Tests that cache parameter is updated correctly for both modes.
+    #[allow(deprecated)]
     fn refresh_explicit_cache_updates_cache() {
         #[cfg(unix)]
         let _tools = crate::test_support::ToolPathGuard::host();
@@ -249,6 +348,7 @@ mod tests {
     ///
     /// Details:
     /// - Tests that function works correctly when no cache is provided.
+    #[allow(deprecated)]
     fn refresh_explicit_cache_without_cache() {
         #[cfg(unix)]
         let _tools = crate::test_support::ToolPathGuard::host();
@@ -321,6 +421,7 @@ mod tests {
     ///
     /// Details:
     /// - Tests that async version works correctly for both modes.
+    #[allow(deprecated)]
     async fn refresh_explicit_cache_async_works() {
         #[cfg(unix)]
         let _tools = crate::test_support::ToolPathGuard::host();

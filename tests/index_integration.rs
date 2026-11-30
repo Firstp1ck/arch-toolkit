@@ -6,11 +6,21 @@ mod common;
 mod tests {
     #[cfg(unix)]
     use super::common::fake_tools::{FakeReply, FakeTools};
+    #[allow(deprecated)]
+    use arch_toolkit::index::get_installed_packages;
+    #[allow(deprecated)]
+    use arch_toolkit::index::refresh_explicit_cache;
+    #[allow(deprecated)]
+    use arch_toolkit::index::refresh_explicit_cache_async;
+    #[allow(deprecated)]
+    use arch_toolkit::index::refresh_installed_cache;
+    #[allow(deprecated)]
+    use arch_toolkit::index::refresh_installed_cache_async;
     use arch_toolkit::index::{
-        InstalledPackagesMode, MirrorDiscoveryLimits, detect_enabled_repos_from,
-        fetch_mirrors_from, generate_mirrorlist, get_installed_packages, is_explicit, is_installed,
-        refresh_explicit_cache, refresh_explicit_cache_async, refresh_installed_cache,
-        refresh_installed_cache_async,
+        IndexError, InstalledPackagesMode, MirrorDiscoveryLimits, detect_enabled_repos_from,
+        fetch_mirrors_from, generate_mirrorlist, is_explicit, is_installed,
+        try_refresh_explicit_cache, try_refresh_explicit_cache_async, try_refresh_installed_cache,
+        try_refresh_installed_cache_async,
     };
     use std::collections::HashSet;
     use wiremock::matchers::{method, path};
@@ -50,6 +60,7 @@ mod tests {
     ///
     /// Details:
     /// - Exercises the sync refresh path and verifies cache contents.
+    #[allow(deprecated)]
     async fn refresh_installed_cache_populates_cache_from_pacman_output() {
         let tools = fake_pacman("-Qq", "alpha\nbeta\ngamma\n");
         let _path_guard = tools.isolate_path();
@@ -78,6 +89,7 @@ mod tests {
     ///
     /// Details:
     /// - Tests async version with mock pacman script.
+    #[allow(deprecated)]
     async fn refresh_installed_cache_async_works_with_mock() {
         let tools = fake_pacman("-Qq", "package1\npackage2\n");
         let _path_guard = tools.isolate_path();
@@ -104,6 +116,7 @@ mod tests {
     ///
     /// Details:
     /// - Tests both `LeafOnly` and `AllExplicit` modes.
+    #[allow(deprecated)]
     async fn refresh_explicit_cache_populates_cache_from_pacman_output() {
         let tools = fake_pacman("-Qeq", "vim\ngit\npython\n");
         let _path_guard = tools.isolate_path();
@@ -131,6 +144,7 @@ mod tests {
     ///
     /// Details:
     /// - Tests async version with `LeafOnly` mode.
+    #[allow(deprecated)]
     async fn refresh_explicit_cache_async_works_with_mock() {
         let tools = fake_pacman("-Qetq", "leaf1\nleaf2\n");
         let _path_guard = tools.isolate_path();
@@ -205,6 +219,7 @@ mod tests {
     ///
     /// Details:
     /// - Tests that function returns correct type and handles errors gracefully.
+    #[allow(deprecated)]
     fn get_installed_packages_returns_hashset() {
         #[cfg(unix)]
         let _tools = super::common::fake_tools::ToolPathGuard::host();
@@ -972,5 +987,221 @@ mod tests {
         assert_eq!(report.failures, [failure]);
         assert!(!report.is_complete());
         assert_eq!(report.into_index().pkgs.len(), 1);
+    }
+
+    /// What: Fake `pacman` failing every call like a broken local database.
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - Fake tool directory; every call exits 1 with `error: failed to init database`.
+    ///
+    /// Details:
+    /// - Used by the `try_refresh_*` failure tests.
+    #[cfg(unix)]
+    fn failing_pacman() -> FakeTools {
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[],
+            &FakeReply::fail(1, "error: failed to init database\n"),
+        );
+        tools
+    }
+
+    /// What: A cache holding only `vim`.
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - `{"vim"}`.
+    ///
+    /// Details:
+    /// - Test helper.
+    #[cfg(unix)]
+    fn vim_cache() -> HashSet<String> {
+        HashSet::from(["vim".to_string()])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(deprecated)]
+    /// What: SON-09: `try_refresh_installed_cache` returns `Err` and keeps the cache on failure.
+    ///
+    /// Inputs:
+    /// - Fake pacman failing `-Qq` with exit 1; cache `{"vim"}`.
+    ///
+    /// Output:
+    /// - `Err(ToolFailed { status: Some(1), stderr })` with `failed to init`; cache unchanged.
+    ///
+    /// Details:
+    /// - Legacy pin: `refresh_installed_cache` returns `Ok(empty)` and clears the cache.
+    fn try_refresh_installed_cache_keeps_cache_on_failure() {
+        let tools = failing_pacman();
+        let _path_guard = tools.isolate_path();
+
+        let mut cache = vim_cache();
+        let result = try_refresh_installed_cache(Some(&mut cache));
+
+        let Err(IndexError::ToolFailed {
+            command,
+            status,
+            stderr,
+            ..
+        }) = result
+        else {
+            panic!("expected ToolFailed, got {result:?}");
+        };
+        assert_eq!(command, "pacman -Qq");
+        assert_eq!(status, Some(1));
+        assert!(stderr.contains("failed to init"), "{stderr}");
+        assert_eq!(cache, vim_cache());
+
+        let legacy = refresh_installed_cache(Some(&mut cache)).expect("legacy never errs");
+        assert_eq!(legacy, HashSet::new());
+        assert_eq!(cache, HashSet::new());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    /// What: SON-09: the async twin keeps the cache on failure.
+    ///
+    /// Inputs:
+    /// - Fake pacman failing `-Qq`; cache `{"vim"}`.
+    ///
+    /// Output:
+    /// - `Err(ToolFailed)`; cache unchanged.
+    ///
+    /// Details:
+    /// - The guard is held across `.await`.
+    async fn try_refresh_installed_cache_async_keeps_cache_on_failure() {
+        let tools = failing_pacman();
+        let _path_guard = tools.isolate_path();
+
+        let mut cache = vim_cache();
+        let result = try_refresh_installed_cache_async(Some(&mut cache)).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(IndexError::ToolFailed {
+                    status: Some(1),
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(cache, vim_cache());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: Without pacman, `try_refresh_installed_cache` reports `ToolMissing`.
+    ///
+    /// Inputs:
+    /// - Isolated empty `PATH`; cache `{"vim"}`.
+    ///
+    /// Output:
+    /// - `Err(ToolMissing { tool: "pacman" })`; cache unchanged.
+    ///
+    /// Details:
+    /// - Graceful degradation with an actionable error.
+    fn try_refresh_installed_cache_without_pacman() {
+        let tools = FakeTools::new();
+        let _path_guard = tools.isolate_path();
+
+        let mut cache = vim_cache();
+        let result = try_refresh_installed_cache(Some(&mut cache));
+
+        assert!(
+            matches!(&result, Err(IndexError::ToolMissing { tool, .. }) if tool == "pacman"),
+            "{result:?}"
+        );
+        assert_eq!(cache, vim_cache());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: On success `try_refresh_installed_cache` replaces the cache with the result.
+    ///
+    /// Inputs:
+    /// - Fake `-Qq` printing `alpha` and `beta`; cache `{"vim"}`.
+    ///
+    /// Output:
+    /// - Result and cache both equal `{"alpha", "beta"}`.
+    ///
+    /// Details:
+    /// - Replacement, not merge.
+    fn try_refresh_installed_cache_replaces_cache_on_success() {
+        let tools = fake_pacman("-Qq", "alpha\nbeta\n");
+        let _path_guard = tools.isolate_path();
+
+        let mut cache = vim_cache();
+        let packages = try_refresh_installed_cache(Some(&mut cache)).expect("fake pacman");
+
+        let expected = HashSet::from(["alpha".to_string(), "beta".to_string()]);
+        assert_eq!(packages, expected);
+        assert_eq!(cache, expected);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    /// What: `try_refresh_explicit_cache` uses the right query per mode and keeps the cache on failure.
+    ///
+    /// Inputs:
+    /// - Fake `-Qetq` → `leaf`, `-Qeq` → `leaf other`; then a failing pacman.
+    ///
+    /// Output:
+    /// - Each mode returns its set; failures (sync and async) leave the cache untouched.
+    ///
+    /// Details:
+    /// - Failure command text names the mode's arguments.
+    async fn try_refresh_explicit_cache_modes() {
+        {
+            let tools = FakeTools::new();
+            tools.canned(
+                "pacman",
+                &[
+                    ("-Qetq", FakeReply::ok("leaf\n")),
+                    ("-Qeq", FakeReply::ok("leaf\nother\n")),
+                ],
+                &FakeReply::fail(1, "error: unexpected call\n"),
+            );
+            let _path_guard = tools.isolate_path();
+
+            let leaf = try_refresh_explicit_cache(InstalledPackagesMode::LeafOnly, None)
+                .expect("leaf mode");
+            assert_eq!(leaf, HashSet::from(["leaf".to_string()]));
+            let mut cache = HashSet::new();
+            let all = try_refresh_explicit_cache_async(
+                InstalledPackagesMode::AllExplicit,
+                Some(&mut cache),
+            )
+            .await
+            .expect("all mode");
+            let expected = HashSet::from(["leaf".to_string(), "other".to_string()]);
+            assert_eq!(all, expected);
+            assert_eq!(cache, expected);
+        }
+
+        let tools = failing_pacman();
+        let _path_guard = tools.isolate_path();
+        let mut cache = vim_cache();
+        let result = try_refresh_explicit_cache(InstalledPackagesMode::LeafOnly, Some(&mut cache));
+        assert!(
+            matches!(&result, Err(IndexError::ToolFailed { command, .. }) if command == "pacman -Qetq"),
+            "{result:?}"
+        );
+        assert_eq!(cache, vim_cache());
+        let result =
+            try_refresh_explicit_cache_async(InstalledPackagesMode::AllExplicit, Some(&mut cache))
+                .await;
+        assert!(
+            matches!(&result, Err(IndexError::ToolFailed { command, .. }) if command == "pacman -Qeq"),
+            "{result:?}"
+        );
+        assert_eq!(cache, vim_cache());
     }
 }

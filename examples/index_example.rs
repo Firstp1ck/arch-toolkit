@@ -24,9 +24,9 @@ fn main() {
 async fn main() -> arch_toolkit::error::Result<()> {
     use arch_toolkit::index::{
         IndexFetchOptions, InstalledPackagesMode, MirrorInfo, all_official, detect_enabled_repos,
-        fetch_official_index_with, generate_mirrorlist, get_installed_packages, is_explicit,
-        is_installed, load_from_disk, refresh_explicit_cache, refresh_installed_cache,
-        save_to_disk, search_official, spawn_index_refresh,
+        fetch_official_index_with, generate_mirrorlist, is_explicit, is_installed, load_from_disk,
+        save_to_disk, search_official, spawn_index_refresh, try_refresh_explicit_cache,
+        try_refresh_installed_cache,
     };
     use std::collections::HashSet;
 
@@ -35,7 +35,7 @@ async fn main() -> arch_toolkit::error::Result<()> {
     // Example 1: Query installed packages
     println!("1. Installed Package Queries");
     println!("-----------------------------");
-    let installed = get_installed_packages()?;
+    let installed = try_refresh_installed_cache(None)?;
     println!("Found {} installed packages", installed.len());
     for name in ["vim", "git", "pacman"] {
         if is_installed(name, Some(&installed)) {
@@ -50,16 +50,16 @@ async fn main() -> arch_toolkit::error::Result<()> {
     println!("2. Cached Installed Lookups");
     println!("----------------------------");
     let mut cache = HashSet::new();
-    refresh_installed_cache(Some(&mut cache))?;
+    try_refresh_installed_cache(Some(&mut cache))?;
     println!("Cache holds {} packages", cache.len());
     println!();
 
     // Example 3: Explicit package tracking
     println!("3. Explicit Package Tracking");
     println!("-----------------------------");
-    let explicit = refresh_explicit_cache(InstalledPackagesMode::AllExplicit, None)?;
+    let explicit = try_refresh_explicit_cache(InstalledPackagesMode::AllExplicit, None)?;
     println!("{} explicitly installed packages", explicit.len());
-    let leaf = refresh_explicit_cache(InstalledPackagesMode::LeafOnly, None)?;
+    let leaf = try_refresh_explicit_cache(InstalledPackagesMode::LeafOnly, None)?;
     println!(
         "{} leaf packages (explicit, not required by others)",
         leaf.len()

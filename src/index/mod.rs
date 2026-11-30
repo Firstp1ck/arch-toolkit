@@ -32,27 +32,28 @@
 //! ## Query Installed Packages
 //!
 //! ```no_run
-//! use arch_toolkit::index::{get_installed_packages, is_installed};
-//! use std::collections::HashSet;
+//! use arch_toolkit::index::{is_installed, try_refresh_installed_cache};
 //!
-//! // Direct query without caching
-//! let packages = get_installed_packages().unwrap();
+//! // Direct query without caching; `Err` when pacman fails
+//! let packages = try_refresh_installed_cache(None)?;
 //! println!("Found {} installed packages", packages.len());
 //!
 //! // Check if a package is installed
 //! if is_installed("vim", Some(&packages)) {
 //!     println!("vim is installed");
 //! }
+//! # Ok::<(), arch_toolkit::index::IndexError>(())
 //! ```
 //!
 //! ## Use Cache for Multiple Queries
 //!
 //! ```no_run
-//! use arch_toolkit::index::{refresh_installed_cache, is_installed};
+//! use arch_toolkit::index::{is_installed, try_refresh_installed_cache};
 //! use std::collections::HashSet;
 //!
 //! let mut cache = HashSet::new();
-//! refresh_installed_cache(Some(&mut cache)).unwrap();
+//! // On failure the cache keeps its previous contents
+//! try_refresh_installed_cache(Some(&mut cache))?;
 //!
 //! // Now use cache for fast lookups
 //! for package in ["vim", "git", "python"] {
@@ -60,17 +61,18 @@
 //!         println!("{} is installed", package);
 //!     }
 //! }
+//! # Ok::<(), arch_toolkit::index::IndexError>(())
 //! ```
 //!
 //! ## Async Cache Refresh
 //!
 //! ```no_run
-//! use arch_toolkit::index::refresh_installed_cache_async;
+//! use arch_toolkit::index::try_refresh_installed_cache_async;
 //! use std::collections::HashSet;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let mut cache = HashSet::new();
-//! let packages = refresh_installed_cache_async(Some(&mut cache)).await?;
+//! let packages = try_refresh_installed_cache_async(Some(&mut cache)).await?;
 //! println!("Refreshed cache with {} packages", packages.len());
 //! # Ok(())
 //! # }
@@ -79,12 +81,12 @@
 //! ## Query Explicit Packages
 //!
 //! ```no_run
-//! use arch_toolkit::index::{refresh_explicit_cache, is_explicit, InstalledPackagesMode};
+//! use arch_toolkit::index::{InstalledPackagesMode, is_explicit, try_refresh_explicit_cache};
 //! use std::collections::HashSet;
 //!
 //! let mut cache = HashSet::new();
 //! // Get all explicitly installed packages
-//! refresh_explicit_cache(InstalledPackagesMode::AllExplicit, Some(&mut cache)).unwrap();
+//! try_refresh_explicit_cache(InstalledPackagesMode::AllExplicit, Some(&mut cache))?;
 //!
 //! // Check if a package is explicitly installed
 //! if is_explicit("vim", InstalledPackagesMode::AllExplicit, Some(&cache)) {
@@ -92,8 +94,9 @@
 //! }
 //!
 //! // Get only leaf packages (not required by others)
-//! let leaf_packages = refresh_explicit_cache(InstalledPackagesMode::LeafOnly, None).unwrap();
+//! let leaf_packages = try_refresh_explicit_cache(InstalledPackagesMode::LeafOnly, None)?;
 //! println!("Found {} leaf packages", leaf_packages.len());
+//! # Ok::<(), arch_toolkit::index::IndexError>(())
 //! ```
 //!
 //! ## Search Official Packages
@@ -181,12 +184,16 @@ pub use crate::types::index::{
 };
 
 // Re-export installed functions
+#[allow(deprecated)]
 pub use installed::{
-    get_installed_packages, is_installed, refresh_installed_cache, refresh_installed_cache_async,
+    get_installed_packages, refresh_installed_cache, refresh_installed_cache_async,
 };
+pub use installed::{is_installed, try_refresh_installed_cache, try_refresh_installed_cache_async};
 
 // Re-export explicit functions
-pub use explicit::{is_explicit, refresh_explicit_cache, refresh_explicit_cache_async};
+pub use explicit::{is_explicit, try_refresh_explicit_cache, try_refresh_explicit_cache_async};
+#[allow(deprecated)]
+pub use explicit::{refresh_explicit_cache, refresh_explicit_cache_async};
 
 // Re-export query functions
 pub use query::{all_official, search_official};
