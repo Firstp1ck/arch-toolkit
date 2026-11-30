@@ -571,6 +571,7 @@ mod tests {
     ///
     /// Details:
     /// - Public path Pacsea calls; host pacman is invisible under the isolated `PATH`.
+    #[allow(deprecated)]
     fn fetch_official_index_for_repos_reads_sl_with_fake_pacman() {
         let tools = fake_sl_pacman("error: unexpected call\n");
         let _path_guard = tools.isolate_path();
@@ -593,6 +594,7 @@ mod tests {
     ///
     /// Details:
     /// - Pins the current documented all-or-nothing behavior only.
+    #[allow(deprecated)]
     fn fetch_official_index_for_repos_fails_on_unknown_repo() {
         let tools = fake_sl_pacman("error: repository \"notyetapplied\" was not found.\n");
         let _path_guard = tools.isolate_path();
@@ -632,6 +634,7 @@ mod tests {
     ///
     /// Details:
     /// - The guard is held across `.await` so no other test changes `PATH` meanwhile.
+    #[allow(deprecated)]
     async fn fetch_official_index_for_repos_async_reads_sl_with_fake_pacman() {
         let tools = fake_sl_pacman("error: unexpected call\n");
         let _path_guard = tools.isolate_path();
@@ -769,6 +772,7 @@ mod tests {
     ///
     /// Details:
     /// - 0.3.0 ran `pacman -Sl --help` (usage, exit 0) and returned an empty index.
+    #[allow(deprecated)]
     fn son08_fetch_repos_option_like_repo_is_err() {
         let tools = getopt_pacman(&[]);
         let _path_guard = tools.isolate_path();
@@ -791,6 +795,7 @@ mod tests {
     ///
     /// Details:
     /// - Output parsing is unchanged by the added `--`.
+    #[allow(deprecated)]
     fn son08_fetch_repos_passes_end_of_options() {
         let tools = getopt_pacman(&[("-Sl core", FakeReply::ok("core acl 2.4.0-1 [installed]\n"))]);
         let _path_guard = tools.isolate_path();
@@ -854,5 +859,118 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Server = https://valid.example/arch/$repo/os/$arch"]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    /// What: `fetch_official_index_with_async` reports an unknown repository and keeps the rest.
+    ///
+    /// Inputs:
+    /// - Fake pacman knowing `core` and `extra`; request adds `notyetapplied`.
+    ///
+    /// Output:
+    /// - `Ok` with both packages, `fetched_repos == ["core", "extra"]` and one
+    ///   `UnknownRepository` failure.
+    ///
+    /// Details:
+    /// - Public async path; the guard is held across `.await`.
+    async fn fetch_official_index_with_async_reports_unknown_repo() {
+        use arch_toolkit::index::{
+            IndexFetchOptions, RepoFailureKind, fetch_official_index_with_async,
+        };
+        let tools = fake_sl_pacman("error: repository \"notyetapplied\" was not found.\n");
+        let _path_guard = tools.isolate_path();
+
+        let report = fetch_official_index_with_async(
+            vec!["core".into(), "extra".into(), "notyetapplied".into()],
+            IndexFetchOptions::new(),
+        )
+        .await
+        .expect("lenient fetch");
+
+        assert_eq!(name_versions(&report.index), expected_sl_pairs());
+        assert_eq!(report.fetched_repos, ["core", "extra"]);
+        assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+        assert_eq!(report.failures[0].repo, "notyetapplied");
+        assert_eq!(report.failures[0].kind, RepoFailureKind::UnknownRepository);
+        assert_eq!(report.failures[0].status, Some(1));
+        assert!(!report.is_complete());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: The new fetch API is reachable through the prelude.
+    ///
+    /// Inputs:
+    /// - `use arch_toolkit::prelude::*`; fake pacman answering `-Sl core`.
+    ///
+    /// Output:
+    /// - `Ok` report with one package; `IndexError` converts with `?`.
+    ///
+    /// Details:
+    /// - Re-export check for `IndexFetchOptions`, `IndexFetchReport`, `IndexError` and
+    ///   `fetch_official_index_with`.
+    fn fetch_official_index_with_via_prelude_compiles() {
+        use arch_toolkit::prelude::*;
+
+        /// What: Fetch through the prelude names and convert the error with `?`.
+        ///
+        /// Inputs: none.
+        ///
+        /// Output: the report.
+        ///
+        /// Details: exercises `From<IndexError> for ArchToolkitError`.
+        fn fetch() -> Result<IndexFetchReport> {
+            let report = fetch_official_index_with(&["core"], &IndexFetchOptions::new())?;
+            Ok(report)
+        }
+
+        let tools = fake_sl_pacman("error: unexpected call\n");
+        let _path_guard = tools.isolate_path();
+        let report = fetch().expect("prelude fetch");
+        assert_eq!(report.index.pkgs.len(), 1);
+        let error: IndexError =
+            fetch_official_index_with(&[] as &[&str], &IndexFetchOptions::new())
+                .expect_err("empty list");
+        assert!(matches!(error, IndexError::NoRepositories), "{error:?}");
+    }
+
+    #[test]
+    /// What: Downstream code can build the report types through their constructors.
+    ///
+    /// Inputs:
+    /// - `RepoFetchFailure::new` with untrimmed stderr and `IndexFetchReport::new`.
+    ///
+    /// Output:
+    /// - Trimmed stderr, the given lists unchanged, `is_complete() == false`.
+    ///
+    /// Details:
+    /// - The types are `#[non_exhaustive]`, so `new` is the only external construction path.
+    fn index_report_types_constructible_downstream() {
+        use arch_toolkit::{
+            IndexFetchReport, OfficialIndex, OfficialPackage, RepoFailureKind, RepoFetchFailure,
+        };
+        let failure = RepoFetchFailure::new(
+            "multilib".to_string(),
+            RepoFailureKind::UnknownRepository,
+            Some(1),
+            "  error: repository \"multilib\" was not found.\n".to_string(),
+        );
+        assert_eq!(
+            failure.stderr,
+            "error: repository \"multilib\" was not found."
+        );
+        let index = OfficialIndex::from_packages(vec![OfficialPackage {
+            name: "glibc".to_string(),
+            repo: "core".to_string(),
+            arch: String::new(),
+            version: "2.40-1".to_string(),
+            description: String::new(),
+        }]);
+        let report = IndexFetchReport::new(index, vec!["core".to_string()], vec![failure.clone()]);
+        assert_eq!(report.fetched_repos, ["core"]);
+        assert_eq!(report.failures, [failure]);
+        assert!(!report.is_complete());
+        assert_eq!(report.into_index().pkgs.len(), 1);
     }
 }

@@ -1,10 +1,14 @@
 //! Official repository index fetching functions for the index module.
 
+use std::collections::HashSet;
 use std::process::{Command, Stdio};
 
 use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
-use crate::error::{ArchToolkitError, Result};
-use crate::types::index::{OfficialIndex, OfficialPackage};
+use crate::error::{ArchToolkitError, IndexError, Result};
+use crate::types::index::{
+    IndexFetchOptions, IndexFetchReport, OfficialIndex, OfficialPackage, RepoFailureKind,
+    RepoFetchFailure,
+};
 
 #[cfg(feature = "aur")]
 use crate::client::{ArchClient, rate_limit_archlinux};
@@ -28,6 +32,8 @@ const DEFAULT_REPOS: [&str; 3] = ["core", "extra", "multilib"];
 ///   [`detect_enabled_repos`] with [`fetch_official_index_for_repos`] instead.
 /// - For API fallback, use `fetch_official_index_async()` instead.
 /// - Rebuilds name index after fetching for O(1) lookups.
+/// - Deprecated: use [`fetch_official_index_with`] with [`detect_enabled_repos`], which
+///   follows pacman.conf order and reports repositories it cannot list.
 ///
 /// # Errors
 ///
@@ -35,13 +41,20 @@ const DEFAULT_REPOS: [&str; 3] = ["core", "extra", "multilib"];
 ///
 /// # Example
 ///
-/// ```no_run
-/// use arch_toolkit::index::fetch_official_index;
+/// Migration to the replacement:
 ///
-/// let index = fetch_official_index()?;
+/// ```no_run
+/// use arch_toolkit::index::{IndexFetchOptions, detect_enabled_repos, fetch_official_index_with};
+///
+/// // Was: let index = fetch_official_index()?;
+/// let index = fetch_official_index_with(&detect_enabled_repos(), &IndexFetchOptions::new())?.index;
 /// println!("Found {} official packages", index.pkgs.len());
 /// # Ok::<(), arch_toolkit::error::ArchToolkitError>(())
 /// ```
+#[deprecated(
+    since = "0.4.0",
+    note = "use `arch_toolkit::index::fetch_official_index_with` with `arch_toolkit::index::detect_enabled_repos()` instead; this function queries a fixed core/extra/multilib list and fails entirely when one of them is not configured"
+)]
 pub fn fetch_official_index() -> Result<OfficialIndex> {
     fetch_via_pacman(&DEFAULT_REPOS)
 }
@@ -61,6 +74,8 @@ pub fn fetch_official_index() -> Result<OfficialIndex> {
 ///   with [`detect_enabled_repos`].
 /// - Deduplicates by `(repo, name)` and rebuilds the name index, exactly like
 ///   [`fetch_official_index`].
+/// - Deprecated: use [`fetch_official_index_with`], which keeps the caller's repository
+///   order and reports an unknown repository instead of failing the whole fetch.
 ///
 /// # Errors
 ///
@@ -69,15 +84,21 @@ pub fn fetch_official_index() -> Result<OfficialIndex> {
 ///
 /// # Example
 ///
+/// Migration to the replacement:
+///
 /// ```no_run
-/// use arch_toolkit::index::{detect_enabled_repos, fetch_official_index_for_repos};
+/// use arch_toolkit::index::{IndexFetchOptions, detect_enabled_repos, fetch_official_index_with};
 ///
 /// let repos = detect_enabled_repos();
-/// let repo_refs: Vec<&str> = repos.iter().map(String::as_str).collect();
-/// let index = fetch_official_index_for_repos(&repo_refs)?;
-/// println!("Found {} packages across {} repos", index.pkgs.len(), repos.len());
+/// // Was: let index = fetch_official_index_for_repos(&repo_refs)?;
+/// let report = fetch_official_index_with(&repos, &IndexFetchOptions::new())?;
+/// println!("Found {} packages across {} repos", report.index.pkgs.len(), report.fetched_repos.len());
 /// # Ok::<(), arch_toolkit::error::ArchToolkitError>(())
 /// ```
+#[deprecated(
+    since = "0.4.0",
+    note = "use `arch_toolkit::index::fetch_official_index_with` instead; this function fails entirely when one repository is unknown and orders packages by repository name instead of pacman.conf order"
+)]
 pub fn fetch_official_index_for_repos(repos: &[&str]) -> Result<OfficialIndex> {
     fetch_via_pacman(repos)
 }
@@ -219,6 +240,8 @@ fn expand_include_glob(pattern: &str) -> Vec<std::path::PathBuf> {
 /// - Falls back to Arch Packages API if pacman is unavailable or fails.
 /// - API method requires `aur` feature and network access.
 /// - Rebuilds name index after fetching for O(1) lookups.
+/// - Deprecated: use [`fetch_official_index_with_async`] with [`detect_enabled_repos`]. The
+///   replacement is pacman-only (no archweb API fallback) and reports per-repository failures.
 ///
 /// # Errors
 ///
@@ -226,16 +249,27 @@ fn expand_include_glob(pattern: &str) -> Vec<std::path::PathBuf> {
 ///
 /// # Example
 ///
+/// Migration to the replacement:
+///
 /// ```no_run
-/// use arch_toolkit::index::fetch_official_index_async;
+/// use arch_toolkit::index::{
+///     IndexFetchOptions, detect_enabled_repos, fetch_official_index_with_async,
+/// };
 ///
 /// # async fn example() -> Result<(), arch_toolkit::error::ArchToolkitError> {
-/// let index = fetch_official_index_async().await?;
+/// // Was: let index = fetch_official_index_async().await?;
+/// let index = fetch_official_index_with_async(detect_enabled_repos(), IndexFetchOptions::new())
+///     .await?
+///     .index;
 /// println!("Found {} official packages", index.pkgs.len());
 /// # Ok(())
 /// # }
 /// ```
 #[cfg(feature = "index")]
+#[deprecated(
+    since = "0.4.0",
+    note = "use `arch_toolkit::index::fetch_official_index_with_async` with `arch_toolkit::index::detect_enabled_repos()` instead; this function queries a fixed core/extra/multilib list, so the pacman attempt fails when one of them is not configured, and it then falls back to the archweb API (with the `aur` feature); the replacement is pacman-only and reports per-repository failures"
+)]
 pub async fn fetch_official_index_async() -> Result<OfficialIndex> {
     // Try pacman first (fast, local)
     match tokio::task::spawn_blocking(|| fetch_via_pacman(&DEFAULT_REPOS))
@@ -279,6 +313,8 @@ pub async fn fetch_official_index_async() -> Result<OfficialIndex> {
 /// - Pacman-only: unlike [`fetch_official_index_async`], this never falls back
 ///   to the network API, so behavior is predictable for offline-first callers.
 /// - Runs the blocking pacman queries via `tokio::task::spawn_blocking`.
+/// - Deprecated: use [`fetch_official_index_with_async`], which keeps the caller's
+///   repository order and reports an unknown repository instead of failing the whole fetch.
 ///
 /// # Errors
 ///
@@ -287,17 +323,27 @@ pub async fn fetch_official_index_async() -> Result<OfficialIndex> {
 ///
 /// # Example
 ///
+/// Migration to the replacement:
+///
 /// ```no_run
-/// use arch_toolkit::index::fetch_official_index_for_repos_async;
+/// use arch_toolkit::index::{IndexFetchOptions, fetch_official_index_with_async};
 ///
 /// # async fn example() -> Result<(), arch_toolkit::error::ArchToolkitError> {
 /// let repos = vec!["core".to_string(), "extra".to_string(), "chaotic-aur".to_string()];
-/// let index = fetch_official_index_for_repos_async(repos).await?;
-/// println!("Found {} packages", index.pkgs.len());
+/// // Was: let index = fetch_official_index_for_repos_async(repos).await?;
+/// let report = fetch_official_index_with_async(repos, IndexFetchOptions::new()).await?;
+/// for failure in &report.failures {
+///     eprintln!("skipped {failure}");
+/// }
+/// println!("Found {} packages", report.index.pkgs.len());
 /// # Ok(())
 /// # }
 /// ```
 #[cfg(feature = "index")]
+#[deprecated(
+    since = "0.4.0",
+    note = "use `arch_toolkit::index::fetch_official_index_with_async` instead; this function fails entirely when one repository is unknown and orders packages by repository name instead of pacman.conf order"
+)]
 pub async fn fetch_official_index_for_repos_async(repos: Vec<String>) -> Result<OfficialIndex> {
     tokio::task::spawn_blocking(move || {
         let repo_refs: Vec<&str> = repos.iter().map(String::as_str).collect();
@@ -307,7 +353,114 @@ pub async fn fetch_official_index_for_repos_async(repos: Vec<String>) -> Result<
     .map_err(|e| ArchToolkitError::Parse(format!("Blocking task failed: {e}")))?
 }
 
-/// What: Fetch official packages using `pacman -Sl` command.
+/// What: Outcome of one `pacman -Sl -- <repo>` call.
+///
+/// Inputs:
+/// - Produced by [`list_repo`].
+///
+/// Output:
+/// - The listed packages, pacman's rejection, or a refused name.
+///
+/// Details:
+/// - A spawn failure is not a variant; [`list_repo`] returns it as `Err(io::Error)`.
+enum RepoListing {
+    /// pacman succeeded; packages in pacman's output order.
+    Listed(Vec<OfficialPackage>),
+    /// pacman exited unsuccessfully.
+    Rejected {
+        /// Exit code; `None` when killed by a signal.
+        status: Option<i32>,
+        /// Lossy, untrimmed stderr.
+        stderr: String,
+    },
+    /// The name starts with `-`; pacman was not run.
+    InvalidName,
+}
+
+/// What: List one repository with `pacman -Sl -- <repo>`.
+///
+/// Inputs:
+/// - `repo`: Repository name.
+///
+/// Output:
+/// - `Ok(RepoListing)` describing the outcome; `Err(io::Error)` when pacman could not be spawned.
+///
+/// Details:
+/// - Option-like names return `InvalidName` without a subprocess (no valid repository name
+///   starts with `-`); otherwise `--` ends option parsing before the name.
+/// - Sets `LC_ALL=C`/`LANG=C` and a null stdin.
+/// - Parses `repo name version [installed]` lines, skipping lines whose repository column
+///   differs from `repo`; keeps pacman's output order.
+fn list_repo(repo: &str) -> std::io::Result<RepoListing> {
+    if is_option_like(repo) {
+        tracing::debug!(
+            "Skipping pacman -Sl {}: repository name starts with '-'",
+            repo
+        );
+        return Ok(RepoListing::InvalidName);
+    }
+    tracing::debug!("Running: pacman -Sl {}", repo);
+    let output = Command::new("pacman")
+        .args(["-Sl", END_OF_OPTIONS, repo])
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+
+    if !output.status.success() {
+        return Ok(RepoListing::Rejected {
+            status: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(RepoListing::Listed(parse_sl_lines(&text, repo)))
+}
+
+/// What: Parse `pacman -Sl` output for one repository.
+///
+/// Inputs:
+/// - `text`: pacman stdout.
+/// - `repo`: The repository that was queried.
+///
+/// Output:
+/// - Packages in output order; `arch` and `description` are empty (not in `-Sl` output).
+///
+/// Details:
+/// - Format: `repo pkgname version [installed]`; lines without a name or with a different
+///   repository column are skipped; a missing version becomes empty.
+fn parse_sl_lines(text: &str, repo: &str) -> Vec<OfficialPackage> {
+    let mut pkgs = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(repo_part) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let version = parts.next().unwrap_or("");
+
+        // Verify repo matches expected (sanity check)
+        if repo_part != repo {
+            continue;
+        }
+
+        pkgs.push(OfficialPackage {
+            name: name.to_string(),
+            repo: repo_part.to_string(),
+            arch: String::new(),
+            version: version.to_string(),
+            description: String::new(),
+        });
+    }
+    pkgs
+}
+
+/// What: Fetch official packages using `pacman -Sl` command (legacy semantics).
 ///
 /// Inputs:
 /// - `repos`: Repository names to query, in order.
@@ -317,72 +470,34 @@ pub async fn fetch_official_index_for_repos_async(repos: Vec<String>) -> Result<
 /// - `Err` if pacman command fails or output cannot be parsed.
 ///
 /// Details:
-/// - Executes `pacman -Sl <repo>` for each given repository.
-/// - Parses output format: `"repo pkgname version [installed]"`.
-/// - Deduplicates packages by `(repo, name)` tuple.
-/// - Rebuilds name index after fetching.
-/// - Sets `LC_ALL=C` and `LANG=C` for consistent locale-independent output.
+/// - Executes `pacman -Sl -- <repo>` for each given repository; the first failure ends
+///   the fetch.
+/// - Sorts by `(repo, name)`, deduplicates by `(repo, name)` and rebuilds the name index
+///   last-wins. Used by the deprecated fetch functions, whose output wave 0 tests pin.
 ///
 /// # Errors
 ///
-/// - Returns `Err(ArchToolkitError::Parse)` if pacman is unavailable or output cannot be parsed.
+/// - Returns `Err(ArchToolkitError::Parse)` if pacman is unavailable, a repository is
+///   rejected or the name starts with `-`.
 fn fetch_via_pacman(repos: &[&str]) -> Result<OfficialIndex> {
     let mut pkgs = Vec::new();
 
     for repo in repos {
-        if is_option_like(repo) {
-            tracing::debug!(
-                "Skipping pacman -Sl {}: repository name starts with '-'",
-                repo
-            );
-            return Err(ArchToolkitError::Parse(format!(
-                "pacman -Sl {repo} skipped: repository name starts with '-'"
-            )));
-        }
-        tracing::debug!("Running: pacman -Sl {}", repo);
-        let output = Command::new("pacman")
-            .args(["-Sl", END_OF_OPTIONS, repo])
-            .env("LC_ALL", "C")
-            .env("LANG", "C")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| {
-                ArchToolkitError::Parse(format!("Failed to execute pacman -Sl {repo}: {e}"))
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(ArchToolkitError::Parse(format!(
-                "pacman -Sl {repo} failed: {stderr}"
-            )));
-        }
-
-        let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            // Format: "repo pkgname version [installed]"
-            let mut parts = line.split_whitespace();
-            let Some(repo_part) = parts.next() else {
-                continue;
-            };
-            let Some(name) = parts.next() else {
-                continue;
-            };
-            let version = parts.next().unwrap_or("");
-
-            // Verify repo matches expected (sanity check)
-            if repo_part != *repo {
-                continue;
+        let listing = list_repo(repo).map_err(|e| {
+            ArchToolkitError::Parse(format!("Failed to execute pacman -Sl {repo}: {e}"))
+        })?;
+        match listing {
+            RepoListing::Listed(listed) => pkgs.extend(listed),
+            RepoListing::Rejected { stderr, .. } => {
+                return Err(ArchToolkitError::Parse(format!(
+                    "pacman -Sl {repo} failed: {stderr}"
+                )));
             }
-
-            pkgs.push(OfficialPackage {
-                name: name.to_string(),
-                repo: repo_part.to_string(),
-                arch: String::new(), // Not available from -Sl
-                version: version.to_string(),
-                description: String::new(), // Not available from -Sl
-            });
+            RepoListing::InvalidName => {
+                return Err(ArchToolkitError::Parse(format!(
+                    "pacman -Sl {repo} skipped: repository name starts with '-'"
+                )));
+            }
         }
     }
 
@@ -398,6 +513,222 @@ fn fetch_via_pacman(repos: &[&str]) -> Result<OfficialIndex> {
 
     tracing::debug!("Fetched {} packages via pacman", index.pkgs.len());
     Ok(index)
+}
+
+/// What: Classify a `pacman -Sl` rejection from its stderr.
+///
+/// Inputs:
+/// - `repo`: The repository that was queried.
+/// - `stderr`: pacman's stderr.
+///
+/// Output:
+/// - `UnknownRepository` when a trimmed line equals `error: repository "<repo>" was not found.`,
+///   otherwise `CommandFailed`.
+///
+/// Details:
+/// - pacman exits 1 for every error, so the exit code cannot distinguish the cases; the
+///   message is locale-stable because `LC_ALL=C` is set.
+fn classify_sl_failure(repo: &str, stderr: &str) -> RepoFailureKind {
+    let expected = format!("error: repository \"{repo}\" was not found.");
+    if stderr.lines().any(|line| line.trim() == expected) {
+        RepoFailureKind::UnknownRepository
+    } else {
+        RepoFailureKind::CommandFailed
+    }
+}
+
+/// What: Accumulated state of one [`fetch_official_index_with`] run.
+///
+/// Inputs:
+/// - Filled repository by repository.
+///
+/// Output:
+/// - Packages, seen `(repo, name)` keys, listed repositories and failures.
+///
+/// Details:
+/// - Private helper that keeps the per-repository logic out of the main loop.
+#[derive(Default)]
+struct FetchAccumulator {
+    /// Packages in caller repository order, first-seen per `(repo, name)`.
+    pkgs: Vec<OfficialPackage>,
+    /// `(repo, name)` keys already in `pkgs`.
+    seen: HashSet<(String, String)>,
+    /// Repositories listed successfully.
+    fetched_repos: Vec<String>,
+    /// Repositories that failed.
+    failures: Vec<RepoFetchFailure>,
+}
+
+/// What: Record the outcome of listing one repository.
+///
+/// Inputs:
+/// - `acc`: Accumulator for this fetch.
+/// - `repo`: The repository that was queried.
+/// - `listing`: Its outcome.
+/// - `options`: Fetch options (strict mode).
+///
+/// Output:
+/// - `Ok(())` to continue; `Err(RepositoryFailed)` in strict mode when the repository failed.
+///
+/// Details:
+/// - Listed packages are added first-seen by `(repo, name)`; failures are logged at warn level.
+fn record_repo_outcome(
+    acc: &mut FetchAccumulator,
+    repo: &str,
+    listing: RepoListing,
+    options: &IndexFetchOptions,
+) -> std::result::Result<(), IndexError> {
+    let failure = match listing {
+        RepoListing::Listed(listed) => {
+            for pkg in listed {
+                if acc.seen.insert((pkg.repo.clone(), pkg.name.clone())) {
+                    acc.pkgs.push(pkg);
+                }
+            }
+            acc.fetched_repos.push(repo.to_string());
+            return Ok(());
+        }
+        RepoListing::Rejected { status, stderr } => {
+            let kind = classify_sl_failure(repo, &stderr);
+            RepoFetchFailure::new(repo.to_string(), kind, status, stderr)
+        }
+        RepoListing::InvalidName => RepoFetchFailure::new(
+            repo.to_string(),
+            RepoFailureKind::InvalidName,
+            None,
+            String::new(),
+        ),
+    };
+    tracing::warn!(repo, kind = %failure.kind, "skipping repository in official index fetch");
+    if options.is_strict() {
+        return Err(IndexError::RepositoryFailed { failure });
+    }
+    acc.failures.push(failure);
+    Ok(())
+}
+
+/// What: Fetch the official index for `repos` in the given order with per-repository
+/// failure reporting.
+///
+/// Inputs:
+/// - `repos`: Repository names in priority order, for example [`detect_enabled_repos`]
+///   (pacman.conf order). Repeated names are queried once.
+/// - `options`: [`IndexFetchOptions`]; lenient by default.
+///
+/// Output:
+/// - `Ok(IndexFetchReport)` with the index, the listed repositories and the failures.
+///
+/// Details:
+/// - Runs `pacman -Sl -- <repo>` per repository with `LC_ALL=C`; pacman-only, no network.
+/// - Packages keep caller repository order and pacman's output order within a repository,
+///   deduplicated first-seen by `(repo, name)`. Packages sharing a name across repositories
+///   all stay searchable; the name lookup resolves to the first one, as pacman does
+///   (built with [`OfficialIndex::from_packages`]).
+/// - A repository pacman cannot list (for example one not in pacman.conf) is reported in
+///   `failures` and logged; a name starting with `-` is reported as `InvalidName` without
+///   running pacman.
+///
+/// # Errors
+///
+/// - `IndexError::NoRepositories` when `repos` is empty (pacman is not run).
+/// - `IndexError::ToolMissing` when pacman is not installed (partial results are discarded).
+/// - `IndexError::Spawn` when pacman cannot be started for another reason.
+/// - `IndexError::RepositoryFailed` in strict mode, for the first failing repository.
+/// - `IndexError::AllRepositoriesFailed` when no repository could be listed; an empty
+///   fetch never comes back as `Ok`.
+///
+/// # Example
+///
+/// ```no_run
+/// use arch_toolkit::index::{IndexFetchOptions, detect_enabled_repos, fetch_official_index_with};
+///
+/// let report = fetch_official_index_with(&detect_enabled_repos(), &IndexFetchOptions::new())?;
+/// for failure in &report.failures {
+///     eprintln!("skipped {failure}");
+/// }
+/// println!("Found {} packages", report.index.pkgs.len());
+/// # Ok::<(), arch_toolkit::error::ArchToolkitError>(())
+/// ```
+pub fn fetch_official_index_with<S: AsRef<str>>(
+    repos: &[S],
+    options: &IndexFetchOptions,
+) -> std::result::Result<IndexFetchReport, IndexError> {
+    if repos.is_empty() {
+        return Err(IndexError::NoRepositories);
+    }
+    let mut queried: HashSet<&str> = HashSet::with_capacity(repos.len());
+    let mut acc = FetchAccumulator::default();
+    for repo in repos.iter().map(AsRef::as_ref) {
+        if !queried.insert(repo) {
+            continue;
+        }
+        let listing = list_repo(repo).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                IndexError::ToolMissing {
+                    tool: "pacman".to_string(),
+                }
+            } else {
+                IndexError::Spawn {
+                    command: format!("pacman -Sl -- {repo}"),
+                    source,
+                }
+            }
+        })?;
+        record_repo_outcome(&mut acc, repo, listing, options)?;
+    }
+    if acc.fetched_repos.is_empty() {
+        return Err(IndexError::AllRepositoriesFailed {
+            failures: acc.failures,
+        });
+    }
+    tracing::debug!("Fetched {} packages via pacman", acc.pkgs.len());
+    Ok(IndexFetchReport::new(
+        OfficialIndex::from_packages(acc.pkgs),
+        acc.fetched_repos,
+        acc.failures,
+    ))
+}
+
+/// What: Async twin of [`fetch_official_index_with`].
+///
+/// Inputs:
+/// - `repos`: Repository names in priority order.
+/// - `options`: [`IndexFetchOptions`].
+///
+/// Output:
+/// - Same as [`fetch_official_index_with`].
+///
+/// Details:
+/// - Runs the blocking pacman queries in `tokio::task::spawn_blocking`; pacman-only.
+///
+/// # Errors
+///
+/// - Every error of [`fetch_official_index_with`], plus `IndexError::TaskFailed` when the
+///   blocking task fails to join.
+///
+/// # Example
+///
+/// ```no_run
+/// use arch_toolkit::index::{
+///     IndexFetchOptions, detect_enabled_repos, fetch_official_index_with_async,
+/// };
+///
+/// # async fn example() -> Result<(), arch_toolkit::error::ArchToolkitError> {
+/// let report =
+///     fetch_official_index_with_async(detect_enabled_repos(), IndexFetchOptions::new()).await?;
+/// println!("Found {} packages", report.index.pkgs.len());
+/// # Ok(())
+/// # }
+/// ```
+pub async fn fetch_official_index_with_async(
+    repos: Vec<String>,
+    options: IndexFetchOptions,
+) -> std::result::Result<IndexFetchReport, IndexError> {
+    tokio::task::spawn_blocking(move || fetch_official_index_with(&repos, &options))
+        .await
+        .map_err(|e| IndexError::TaskFailed {
+            message: e.to_string(),
+        })?
 }
 
 /// What: Fetch official packages from Arch Packages API.
@@ -788,6 +1119,7 @@ mod tests {
     ///
     /// Details:
     /// - Independent of the host: host pacman is invisible under the isolated `PATH`.
+    #[allow(deprecated)]
     fn fetch_official_index_without_pacman_returns_parse_error() {
         let tools = crate::test_support::FakeTools::new();
         let _path = tools.isolate_path();
@@ -812,6 +1144,7 @@ mod tests {
     ///
     /// Details:
     /// - `--` is filtered from the recorded calls, so the test survives a later `--` fix.
+    #[allow(deprecated)]
     fn fetch_official_index_queries_default_repos_in_order() {
         let tools = crate::test_support::FakeTools::new();
         default_repos_fake(&tools);
@@ -838,6 +1171,7 @@ mod tests {
     ///
     /// Details:
     /// - Because pacman succeeds, the network fallback is not reached.
+    #[allow(deprecated)]
     async fn fetch_official_index_async_prefers_pacman_without_network() {
         let tools = crate::test_support::FakeTools::new();
         default_repos_fake(&tools);
@@ -849,5 +1183,400 @@ mod tests {
 
         assert_eq!(index.pkgs.len(), 3, "got {:?}", index.pkgs);
         assert_eq!(tools.invocation_count("pacman"), 3);
+    }
+
+    /// What: `(repo, name)` pairs of an index in index order.
+    ///
+    /// Inputs:
+    /// - `index`: Index to inspect.
+    ///
+    /// Output:
+    /// - Owned pairs.
+    ///
+    /// Details:
+    /// - Test helper for order assertions.
+    #[cfg(unix)]
+    fn repo_names(index: &OfficialIndex) -> Vec<(String, String)> {
+        index
+            .pkgs
+            .iter()
+            .map(|p| (p.repo.clone(), p.name.clone()))
+            .collect()
+    }
+
+    /// What: Owned `(repo, name)` pairs for comparisons with [`repo_names`].
+    ///
+    /// Inputs:
+    /// - `pairs`: Borrowed pairs.
+    ///
+    /// Output:
+    /// - Owned pairs.
+    ///
+    /// Details:
+    /// - Test helper.
+    #[cfg(unix)]
+    fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(r, n)| ((*r).to_string(), (*n).to_string()))
+            .collect()
+    }
+
+    /// What: Fake pacman knowing `core` and `extra`; every other `-Sl` is an unknown repo.
+    ///
+    /// Inputs:
+    /// - `tools`: Fake tool directory.
+    /// - `unknown`: Repository name used in the fallback "not found" message.
+    ///
+    /// Output:
+    /// - None (writes the fake executable).
+    ///
+    /// Details:
+    /// - The fallback text matches pacman 7.1.0 with `LC_ALL=C`.
+    #[cfg(unix)]
+    fn core_extra_fake(tools: &crate::test_support::FakeTools, unknown: &str) {
+        use crate::test_support::FakeReply;
+        tools.canned(
+            "pacman",
+            &[
+                ("-Sl core", FakeReply::ok("core glibc 2.40-1\n")),
+                ("-Sl extra", FakeReply::ok("extra vim 9.1-1 [installed]\n")),
+            ],
+            &FakeReply::fail(
+                1,
+                &format!("error: repository \"{unknown}\" was not found.\n"),
+            ),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(deprecated)]
+    /// What: An unknown repository is reported while the others are fetched (SON-02).
+    ///
+    /// Inputs:
+    /// - Repos `["core", "extra", "notyetapplied"]`; pacman rejects the third.
+    ///
+    /// Output:
+    /// - `Ok` with core and extra packages and one `UnknownRepository` failure.
+    ///
+    /// Details:
+    /// - Legacy pin: the deprecated `fetch_official_index_for_repos` still fails entirely.
+    fn fetch_with_reports_unknown_repo_and_keeps_others() {
+        let tools = crate::test_support::FakeTools::new();
+        core_extra_fake(&tools, "notyetapplied");
+        let _path = tools.isolate_path();
+
+        let report = fetch_official_index_with(
+            &["core", "extra", "notyetapplied"],
+            &IndexFetchOptions::new(),
+        )
+        .expect("lenient fetch");
+
+        assert_eq!(
+            repo_names(&report.index),
+            pairs(&[("core", "glibc"), ("extra", "vim")])
+        );
+        assert_eq!(report.fetched_repos, ["core", "extra"]);
+        assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+        let failure = &report.failures[0];
+        assert_eq!(failure.repo, "notyetapplied");
+        assert_eq!(failure.kind, RepoFailureKind::UnknownRepository);
+        assert_eq!(failure.status, Some(1));
+        assert!(failure.stderr.contains("was not found"), "{failure:?}");
+        assert!(!report.is_complete());
+
+        let legacy = fetch_official_index_for_repos(&["core", "extra", "notyetapplied"]);
+        assert!(
+            matches!(legacy, Err(ArchToolkitError::Parse(_))),
+            "{legacy:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(deprecated)]
+    /// What: Caller repository order is kept and duplicate names resolve first-wins (SON-03).
+    ///
+    /// Inputs:
+    /// - Repos `["zzz-first", "endeavouros", "extra"]` where `dracut` and `aaa` exist twice.
+    ///
+    /// Output:
+    /// - Packages in caller order; `dracut` resolves to `endeavouros`, `aaa` to `zzz-first`.
+    ///
+    /// Details:
+    /// - Reference: pacman.conf(5) "repositories are searched in the order listed"; on the
+    ///   host `pacman -Si dracut` lists endeavouros first. Legacy pin: alphabetical, last-wins.
+    fn fetch_with_keeps_caller_order_and_first_wins() {
+        use crate::test_support::{FakeReply, FakeTools};
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[
+                (
+                    "-Sl endeavouros",
+                    FakeReply::ok("endeavouros dracut 113_eos-1 [installed]\n"),
+                ),
+                (
+                    "-Sl extra",
+                    FakeReply::ok("extra dracut 112-1 [installed: 113_eos-1]\nextra aaa 1-1\n"),
+                ),
+                ("-Sl zzz-first", FakeReply::ok("zzz-first aaa 9-9\n")),
+            ],
+            &FakeReply::fail(1, "error: unexpected call\n"),
+        );
+        let _path = tools.isolate_path();
+        let repos = ["zzz-first", "endeavouros", "extra"];
+
+        let report =
+            fetch_official_index_with(&repos, &IndexFetchOptions::new()).expect("fetch with");
+
+        assert_eq!(
+            repo_names(&report.index),
+            pairs(&[
+                ("zzz-first", "aaa"),
+                ("endeavouros", "dracut"),
+                ("extra", "dracut"),
+                ("extra", "aaa"),
+            ])
+        );
+        let dracut = report.index.find_package_by_name("dracut");
+        assert_eq!(
+            dracut.map(|p| (p.repo.as_str(), p.version.as_str())),
+            Some(("endeavouros", "113_eos-1"))
+        );
+        let aaa = report.index.find_package_by_name("aaa");
+        assert_eq!(
+            aaa.map(|p| (p.repo.as_str(), p.version.as_str())),
+            Some(("zzz-first", "9-9"))
+        );
+
+        let legacy = fetch_official_index_for_repos(&repos).expect("legacy fetch");
+        assert_eq!(
+            repo_names(&legacy),
+            pairs(&[
+                ("endeavouros", "dracut"),
+                ("extra", "aaa"),
+                ("extra", "dracut"),
+                ("zzz-first", "aaa"),
+            ])
+        );
+        assert_eq!(
+            legacy
+                .find_package_by_name("dracut")
+                .map(|p| p.repo.as_str()),
+            Some("extra")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: Repeated repositories are queried once and repeated lines keep the first.
+    ///
+    /// Inputs:
+    /// - Repos `["core", "core"]`; `-Sl core` lists `a` twice with different versions.
+    ///
+    /// Output:
+    /// - One package with version `1-1`; one pacman call.
+    ///
+    /// Details:
+    /// - First-seen dedup by `(repo, name)`.
+    fn fetch_with_dedups_first_seen() {
+        use crate::test_support::{FakeReply, FakeTools};
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[("-Sl core", FakeReply::ok("core a 1-1\ncore a 2-1\n"))],
+            &FakeReply::fail(1, "error: unexpected call\n"),
+        );
+        let _path = tools.isolate_path();
+
+        let report =
+            fetch_official_index_with(&["core", "core"], &IndexFetchOptions::new()).expect("fetch");
+
+        assert_eq!(report.index.pkgs.len(), 1, "{:?}", report.index.pkgs);
+        assert_eq!(report.index.pkgs[0].version, "1-1");
+        assert_eq!(report.fetched_repos, ["core"]);
+        assert_eq!(tools.invocation_count("pacman"), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: Strict mode stops at the first failing repository.
+    ///
+    /// Inputs:
+    /// - Repos `["core", "notyetapplied", "extra"]` with `strict(true)`.
+    ///
+    /// Output:
+    /// - `Err(RepositoryFailed)` for `notyetapplied`; `extra` is never queried.
+    ///
+    /// Details:
+    /// - The raw invocations also show `--` before each repository.
+    fn fetch_with_strict_stops_at_first_failure() {
+        let tools = crate::test_support::FakeTools::new();
+        core_extra_fake(&tools, "notyetapplied");
+        let _path = tools.isolate_path();
+
+        let result = fetch_official_index_with(
+            &["core", "notyetapplied", "extra"],
+            &IndexFetchOptions::new().strict(true),
+        );
+
+        let Err(IndexError::RepositoryFailed { failure, .. }) = result else {
+            panic!("expected RepositoryFailed, got {result:?}");
+        };
+        assert_eq!(failure.repo, "notyetapplied");
+        assert_eq!(failure.kind, RepoFailureKind::UnknownRepository);
+        assert_eq!(
+            tools.invocations("pacman"),
+            owned_calls(&[&["-Sl", "--", "core"], &["-Sl", "--", "notyetapplied"]])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: When every repository fails, the fetch is an error, never an empty success.
+    ///
+    /// Inputs:
+    /// - Repos `["nope1", "nope2"]`, both unknown.
+    ///
+    /// Output:
+    /// - `Err(AllRepositoriesFailed)` with two failures.
+    ///
+    /// Details:
+    /// - Lenient mode.
+    fn fetch_with_all_failed_is_err() {
+        let tools = crate::test_support::FakeTools::new();
+        core_extra_fake(&tools, "nope");
+        let _path = tools.isolate_path();
+
+        let result = fetch_official_index_with(&["nope1", "nope2"], &IndexFetchOptions::new());
+
+        let Err(IndexError::AllRepositoriesFailed { failures, .. }) = result else {
+            panic!("expected AllRepositoriesFailed, got {result:?}");
+        };
+        assert_eq!(failures.len(), 2, "{failures:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: An empty repository list is rejected without running pacman.
+    ///
+    /// Inputs:
+    /// - `&[]`.
+    ///
+    /// Output:
+    /// - `Err(NoRepositories)` and zero pacman calls.
+    ///
+    /// Details:
+    /// - None.
+    fn fetch_with_empty_list_is_err() {
+        let tools = crate::test_support::FakeTools::new();
+        core_extra_fake(&tools, "x");
+        let _path = tools.isolate_path();
+
+        let result = fetch_official_index_with(&[] as &[&str], &IndexFetchOptions::new());
+
+        assert!(
+            matches!(result, Err(IndexError::NoRepositories)),
+            "{result:?}"
+        );
+        assert_eq!(tools.invocation_count("pacman"), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: A missing pacman gives `ToolMissing`, which converts to `Parse` mentioning pacman.
+    ///
+    /// Inputs:
+    /// - Isolated empty `PATH`.
+    ///
+    /// Output:
+    /// - `Err(ToolMissing { tool: "pacman" })`.
+    ///
+    /// Details:
+    /// - Graceful degradation without pacman.
+    fn fetch_with_without_pacman_is_tool_missing() {
+        let tools = crate::test_support::FakeTools::new();
+        let _path = tools.isolate_path();
+
+        let result = fetch_official_index_with(&["core"], &IndexFetchOptions::new());
+
+        let Err(error) = result else {
+            panic!("expected an error, got {result:?}");
+        };
+        assert!(
+            matches!(&error, IndexError::ToolMissing { tool, .. } if tool == "pacman"),
+            "{error:?}"
+        );
+        let converted = ArchToolkitError::from(error);
+        assert!(
+            matches!(&converted, ArchToolkitError::Parse(m) if m.contains("pacman")),
+            "{converted:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: An option-like repository name is reported and pacman is not run for it (SON-08).
+    ///
+    /// Inputs:
+    /// - Repos `["--help", "core"]`.
+    ///
+    /// Output:
+    /// - One `InvalidName` failure with no status; the only call is `-Sl -- core`.
+    ///
+    /// Details:
+    /// - Keeps wave 1's `--` and early-return guard.
+    fn fetch_with_option_like_repo_is_reported_not_run() {
+        let tools = crate::test_support::FakeTools::new();
+        core_extra_fake(&tools, "x");
+        let _path = tools.isolate_path();
+
+        let report = fetch_official_index_with(&["--help", "core"], &IndexFetchOptions::new())
+            .expect("core still fetched");
+
+        assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+        assert_eq!(report.failures[0].repo, "--help");
+        assert_eq!(report.failures[0].kind, RepoFailureKind::InvalidName);
+        assert_eq!(report.failures[0].status, None);
+        assert_eq!(report.failures[0].stderr, "");
+        assert_eq!(
+            tools.invocations("pacman"),
+            owned_calls(&[&["-Sl", "--", "core"]])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: A rejection with a different message is classified `CommandFailed`.
+    ///
+    /// Inputs:
+    /// - pacman fails `-Sl` for `broken` with `error: failed to prepare transaction`.
+    ///
+    /// Output:
+    /// - One `CommandFailed` failure.
+    ///
+    /// Details:
+    /// - Also checks a "not found" line for a different repository is not `UnknownRepository`.
+    fn fetch_with_command_failure_kind() {
+        use crate::test_support::{FakeReply, FakeTools};
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[("-Sl core", FakeReply::ok("core glibc 2.40-1\n"))],
+            &FakeReply::fail(1, "error: failed to prepare transaction\n"),
+        );
+        let _path = tools.isolate_path();
+
+        let report =
+            fetch_official_index_with(&["core", "broken"], &IndexFetchOptions::new()).expect("ok");
+
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].kind, RepoFailureKind::CommandFailed);
+        assert_eq!(
+            classify_sl_failure("a", "error: repository \"b\" was not found.\n"),
+            RepoFailureKind::CommandFailed
+        );
     }
 }

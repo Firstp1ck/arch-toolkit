@@ -66,12 +66,15 @@ pub fn load_from_disk(path: &Path) -> Result<OfficialIndex> {
 /// # Example
 ///
 /// ```no_run
-/// use arch_toolkit::index::{fetch_official_index, load_from_disk_or_default};
+/// use arch_toolkit::index::{
+///     IndexFetchOptions, detect_enabled_repos, fetch_official_index_with,
+///     load_from_disk_or_default,
+/// };
 /// use std::path::Path;
 ///
 /// let mut index = load_from_disk_or_default(Path::new("official_index.json"));
 /// if index.pkgs.is_empty() {
-///     index = fetch_official_index()?;
+///     index = fetch_official_index_with(&detect_enabled_repos(), &IndexFetchOptions::new())?.index;
 /// }
 /// # Ok::<(), arch_toolkit::error::ArchToolkitError>(())
 /// ```

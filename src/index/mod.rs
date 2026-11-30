@@ -99,11 +99,18 @@
 //! ## Search Official Packages
 //!
 //! ```no_run
-//! use arch_toolkit::index::{fetch_official_index_async, search_official};
+//! use arch_toolkit::index::{
+//!     IndexFetchOptions, detect_enabled_repos, fetch_official_index_with_async, search_official,
+//! };
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! // Fetch the official index
-//! let index = fetch_official_index_async().await?;
+//! // Fetch the official index for the repositories in pacman.conf, in pacman.conf order
+//! let report =
+//!     fetch_official_index_with_async(detect_enabled_repos(), IndexFetchOptions::new()).await?;
+//! for failure in &report.failures {
+//!     eprintln!("skipped {failure}");
+//! }
+//! let index = report.index;
 //!
 //! // Search for packages (substring matching)
 //! let results = search_official(&index, "vim", false);
@@ -123,9 +130,11 @@
 //! ## Get All Official Packages
 //!
 //! ```no_run
-//! use arch_toolkit::index::{all_official, fetch_official_index};
+//! use arch_toolkit::index::{
+//!     IndexFetchOptions, all_official, detect_enabled_repos, fetch_official_index_with,
+//! };
 //!
-//! let index = fetch_official_index()?;
+//! let index = fetch_official_index_with(&detect_enabled_repos(), &IndexFetchOptions::new())?.index;
 //! let all_packages = all_official(&index);
 //! println!("Found {} official packages", all_packages.len());
 //! # Ok::<(), arch_toolkit::error::ArchToolkitError>(())
@@ -134,13 +143,21 @@
 //! ## Persist the Index to Disk
 //!
 //! ```no_run
-//! use arch_toolkit::index::{fetch_official_index, load_from_disk, save_to_disk};
+//! use arch_toolkit::index::{
+//!     IndexFetchOptions, detect_enabled_repos, fetch_official_index_with, load_from_disk,
+//!     save_to_disk,
+//! };
 //! use std::path::Path;
 //!
 //! let path = Path::new("official_index.json");
 //!
 //! // Load a cached index, falling back to a fresh fetch
-//! let index = load_from_disk(path).or_else(|_| fetch_official_index())?;
+//! let index = match load_from_disk(path) {
+//!     Ok(index) => index,
+//!     Err(_) => {
+//!         fetch_official_index_with(&detect_enabled_repos(), &IndexFetchOptions::new())?.index
+//!     }
+//! };
 //!
 //! // Save the index for the next session
 //! save_to_disk(&index, path)?;
@@ -186,8 +203,13 @@ pub use refresh::{IndexRefreshHandle, spawn_index_refresh};
 // Re-export fetch functions
 #[cfg(feature = "index")]
 pub use fetch::{
-    detect_enabled_repos, detect_enabled_repos_from, fetch_official_index,
-    fetch_official_index_async, fetch_official_index_for_repos,
+    detect_enabled_repos, detect_enabled_repos_from, fetch_official_index_with,
+    fetch_official_index_with_async,
+};
+#[cfg(feature = "index")]
+#[allow(deprecated)]
+pub use fetch::{
+    fetch_official_index, fetch_official_index_async, fetch_official_index_for_repos,
     fetch_official_index_for_repos_async,
 };
 

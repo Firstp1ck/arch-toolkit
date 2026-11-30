@@ -23,9 +23,10 @@ fn main() {
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn main() -> arch_toolkit::error::Result<()> {
     use arch_toolkit::index::{
-        InstalledPackagesMode, MirrorInfo, all_official, fetch_official_index, generate_mirrorlist,
-        get_installed_packages, is_explicit, is_installed, load_from_disk, refresh_explicit_cache,
-        refresh_installed_cache, save_to_disk, search_official, spawn_index_refresh,
+        IndexFetchOptions, InstalledPackagesMode, MirrorInfo, all_official, detect_enabled_repos,
+        fetch_official_index_with, generate_mirrorlist, get_installed_packages, is_explicit,
+        is_installed, load_from_disk, refresh_explicit_cache, refresh_installed_cache,
+        save_to_disk, search_official, spawn_index_refresh,
     };
     use std::collections::HashSet;
 
@@ -71,10 +72,18 @@ async fn main() -> arch_toolkit::error::Result<()> {
     // Example 4: Fetch the official index
     println!("4. Official Index Fetching");
     println!("---------------------------");
-    let index = match fetch_official_index() {
-        Ok(index) => {
-            println!("Fetched {} official packages", index.pkgs.len());
-            index
+    let repos = detect_enabled_repos();
+    let index = match fetch_official_index_with(&repos, &IndexFetchOptions::new()) {
+        Ok(report) => {
+            for failure in &report.failures {
+                println!("  skipped {failure}");
+            }
+            println!(
+                "Fetched {} official packages from {} repositories",
+                report.index.pkgs.len(),
+                report.fetched_repos.len()
+            );
+            report.index
         }
         Err(e) => {
             println!("Fetch failed ({e}); using a small demo index instead");
@@ -128,7 +137,10 @@ async fn main() -> arch_toolkit::error::Result<()> {
     println!("Saved index to {}", path.display());
 
     // The load-or-fetch pattern: prefer the cached file, fall back to fetching
-    let reloaded = load_from_disk(&path).or_else(|_| fetch_official_index())?;
+    let reloaded = match load_from_disk(&path) {
+        Ok(index) => index,
+        Err(_) => fetch_official_index_with(&repos, &IndexFetchOptions::new())?.index,
+    };
     println!("Reloaded {} packages from disk", reloaded.pkgs.len());
     let _ = std::fs::remove_file(&path);
     println!();
