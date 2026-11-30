@@ -113,8 +113,11 @@ pub async fn fetch_official_package_detail_from(
 ///
 /// # Errors
 ///
-/// Returns an error only for an invalid global probe bound or probe path. Per
-/// mirror failures are returned as structured health evidence.
+/// Returns an error only for an invalid global probe bound or probe path. A
+/// probe path is invalid unless it starts with `/` and contains no query,
+/// fragment, backslash, or `.`/`..` segment (including `%2e` spellings). Per
+/// mirror failures, including a probe URL that would leave the mirror's scheme,
+/// host, port, or base path, are returned as structured `Invalid` evidence.
 pub async fn check_mirror_health(
     client: &reqwest::Client,
     mirrors: &[MirrorInfo],
@@ -351,26 +354,44 @@ fn exact_official_match(candidate: &OfficialPackage, selector: &OfficialPackage)
 /// - `Ok(())` when the request cannot change mirror authorities or traverse up.
 ///
 /// Details:
-/// - Requiring a leading slash and rejecting `..`, query, and fragment syntax
-///   keeps caller-selected probes scoped beneath each source mirror base URL.
+/// - Requiring a leading slash and rejecting query, fragment, backslash and dot
+///   segments (`.`/`..`, also percent-encoded as `%2e`) keeps caller-selected
+///   probes scoped beneath each source mirror base URL. URL parsers treat `\` as
+///   `/` and decode `%2e` segments, so both could otherwise leave the base path.
 fn validate_probe_request(probe_path: &str, limits: MirrorHealthLimits) -> Result<()> {
     if limits.max_mirrors == 0 {
         return Err(ArchToolkitError::InvalidInput(
             "mirror health maximum probes must be greater than zero".to_string(),
         ));
     }
-    let has_parent = probe_path.split('/').any(|segment| segment == "..");
+    let has_dot_segment = probe_path.split('/').any(is_dot_segment);
     if !probe_path.starts_with('/')
         || probe_path.contains('?')
         || probe_path.contains('#')
-        || has_parent
+        || probe_path.contains('\\')
+        || has_dot_segment
     {
         return Err(ArchToolkitError::InvalidInput(
-            "mirror health probe path must be an absolute path without query, fragment, or '..'"
+            "mirror health probe path must be an absolute path without query, fragment, backslash, or dot segments"
                 .to_string(),
         ));
     }
     Ok(())
+}
+
+/// What: Tell whether a path segment is a single- or double-dot segment.
+///
+/// Inputs:
+/// - `segment`: One `/`-separated probe path segment.
+///
+/// Output:
+/// - `true` for `.` or `..`, including ASCII-case-insensitive `%2e` spellings.
+///
+/// Details:
+/// - Matches the WHATWG URL definition of single-/double-dot path segments.
+fn is_dot_segment(segment: &str) -> bool {
+    let decoded = segment.replace("%2e", ".").replace("%2E", ".");
+    decoded == "." || decoded == ".."
 }
 
 /// What: Probe one source mirror and return structured per-mirror evidence.
@@ -431,6 +452,13 @@ async fn probe_one_mirror(
 /// Details:
 /// - Clears source query/fragment metadata and ensures the base is directory
 ///   shaped before URL joining, so caller probe paths cannot replace authority.
+/// - Joins `./<path>` so a first segment containing `:` is never read as a scheme.
+/// - Verifies the joined URL keeps the base scheme, host, port and path prefix.
+///
+/// # Errors
+///
+/// Returns `InputTooLong` for an oversized mirror URL and `InvalidInput` for a
+/// non-HTTP(S) base, a failed join, or a joined URL outside the mirror base.
 fn mirror_probe_url(mirror_url: &str, probe_path: &str) -> Result<reqwest::Url> {
     if mirror_url.len() > MAX_MIRROR_URL_BYTES {
         return Err(ArchToolkitError::InputTooLong {
@@ -446,10 +474,42 @@ fn mirror_probe_url(mirror_url: &str, probe_path: &str) -> Result<reqwest::Url> 
         let directory_path = format!("{}/", base.path());
         base.set_path(&directory_path);
     }
-    base.join(probe_path.trim_start_matches('/'))
+    let joined = base
+        .join(&format!("./{}", probe_path.trim_start_matches('/')))
         .map_err(|error| {
             ArchToolkitError::InvalidInput(format!("invalid mirror health probe URL: {error}"))
-        })
+        })?;
+    ensure_probe_scoped(&base, &joined)?;
+    Ok(joined)
+}
+
+/// What: Check that a joined probe URL stays under its mirror base URL.
+///
+/// Inputs:
+/// - `base`: Directory-shaped mirror base URL.
+/// - `joined`: Probe URL produced by joining the probe path onto `base`.
+///
+/// Output:
+/// - `Ok(())` when scheme, host, effective port and base-path prefix match.
+///
+/// Details:
+/// - Backstop for path validation: the directory-shaped base ends with `/`, so a
+///   sibling path such as `/arch-other/` does not match `/arch/`.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` naming the joined URL when it leaves the base.
+fn ensure_probe_scoped(base: &reqwest::Url, joined: &reqwest::Url) -> Result<()> {
+    let scoped = base.scheme() == joined.scheme()
+        && base.host_str() == joined.host_str()
+        && base.port_or_known_default() == joined.port_or_known_default()
+        && joined.path().starts_with(base.path());
+    if scoped {
+        return Ok(());
+    }
+    Err(ArchToolkitError::InvalidInput(format!(
+        "mirror health probe URL left the mirror base: {joined}"
+    )))
 }
 
 /// What: Validate an absolute HTTP(S) URL used by a caller-client helper.
@@ -588,5 +648,196 @@ mod tests {
                 .is_err()
         );
         assert!(validate_probe_request("/core.db", MirrorHealthLimits { max_mirrors: 0 }).is_err());
+    }
+
+    /// Mirror health tests for SOL-04 (probe URL scoping).
+    mod probe_scope {
+        use super::super::{
+            check_mirror_health, ensure_probe_scoped, is_dot_segment, mirror_probe_url,
+            validate_probe_request,
+        };
+        use crate::error::ArchToolkitError;
+        use crate::types::index::MirrorInfo;
+        use crate::types::package::{MirrorHealthLimits, MirrorHealthStatus};
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        /// One-probe limit used by every case.
+        const ONE: MirrorHealthLimits = MirrorHealthLimits { max_mirrors: 1 };
+        /// Directory-shaped mirror base used by the URL cases.
+        const BASE: &str = "https://mirror.example/arch/";
+
+        #[test]
+        /// What: SOL-04 reproduction: accepted probes never leave the mirror base.
+        ///
+        /// Inputs:
+        /// - Authority-, scheme- and traversal-shaped probe paths against `BASE`.
+        ///
+        /// Output:
+        /// - Backslash and (percent-encoded) dot-segment probes are rejected; the
+        ///   colon-bearing probe is accepted and stays under `/arch/` on `mirror.example`.
+        ///
+        /// Details:
+        /// - 0.3.0 accepted `/http://127.0.0.1:8080/private` and joined it to another host,
+        ///   and accepted `%2e%2e`, `\` and `.%2E` probes that escaped `/arch/`.
+        fn sol04_probe_paths_cannot_leave_mirror_authority_or_base() {
+            for probe in [
+                "/\\\\evil.example/x",
+                "/\\evil.example/x",
+                "/%2e%2e/private",
+                "/%2E%2E/%2e%2e/private",
+                "/.%2E/x",
+                "/./x",
+            ] {
+                assert!(
+                    validate_probe_request(probe, ONE).is_err(),
+                    "{probe:?} must be rejected"
+                );
+            }
+            let url = mirror_probe_url(BASE, "/http://127.0.0.1:8080/private").expect("url");
+            assert!(validate_probe_request("/http://127.0.0.1:8080/private", ONE).is_ok());
+            assert_eq!(
+                url.as_str(),
+                "https://mirror.example/arch/http://127.0.0.1:8080/private"
+            );
+        }
+
+        #[tokio::test]
+        /// What: SOL-04 reproduction: a probe path naming another server is not sent there.
+        ///
+        /// Inputs:
+        /// - Two loopback wiremock servers; mirror base on `trusted`, probe `/<other uri>/private`.
+        ///
+        /// Output:
+        /// - `other` receives no request; `trusted` receives the probe under `/arch/`.
+        ///
+        /// Details:
+        /// - 0.3.0 joined the probe as an absolute URL and requested `other`.
+        async fn sol04_probe_path_sends_no_request_to_other_server() {
+            let trusted = MockServer::start().await;
+            let other = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&trusted)
+                .await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&other)
+                .await;
+            let mirrors = vec![MirrorInfo {
+                url: format!("{}/arch/", trusted.uri()),
+                active: true,
+                protocols: vec!["http".to_string()],
+            }];
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("client");
+
+            let probe = format!("/{}/private", other.uri());
+            let health = check_mirror_health(&client, &mirrors, &probe, ONE)
+                .await
+                .expect("probe accepted");
+
+            assert_eq!(other.received_requests().await.unwrap_or_default().len(), 0);
+            let trusted_hits = trusted.received_requests().await.unwrap_or_default();
+            assert_eq!(trusted_hits.len(), 1);
+            assert!(trusted_hits[0].url.path().starts_with("/arch/"));
+            assert_eq!(health[0].status, MirrorHealthStatus::Reachable);
+        }
+
+        #[test]
+        /// What: Regression: ordinary probe paths resolve exactly as in 0.3.0.
+        ///
+        /// Inputs:
+        /// - `/core/os/x86_64/core.db` against bases with and without a trailing slash.
+        ///
+        /// Output:
+        /// - `https://mirror.example/arch/core/os/x86_64/core.db` for both.
+        ///
+        /// Details:
+        /// - Passes before and after the fix.
+        fn sol04_regular_probes_resolve_under_base() {
+            for base in [BASE, "https://mirror.example/arch"] {
+                assert_eq!(
+                    mirror_probe_url(base, "/core/os/x86_64/core.db")
+                        .expect("url")
+                        .as_str(),
+                    "https://mirror.example/arch/core/os/x86_64/core.db"
+                );
+            }
+            assert!(validate_probe_request("/core/os/x86_64/core.db", ONE).is_ok());
+        }
+
+        #[test]
+        /// What: SOL-04 reproduction: a colon in the first probe segment is not a scheme.
+        ///
+        /// Inputs:
+        /// - `/pkg-1:2.0-1.pkg.tar.zst` against `BASE`.
+        ///
+        /// Output:
+        /// - URL on `mirror.example` with path `/arch/pkg-1:2.0-1.pkg.tar.zst`.
+        ///
+        /// Details:
+        /// - 0.3.0 parsed the joined reference as an absolute URL with scheme `pkg-1`.
+        fn sol04_colon_probe_stays_under_base() {
+            let colon = mirror_probe_url(BASE, "/pkg-1:2.0-1.pkg.tar.zst").expect("url");
+            assert_eq!(colon.host_str(), Some("mirror.example"));
+            assert_eq!(colon.path(), "/arch/pkg-1:2.0-1.pkg.tar.zst");
+        }
+
+        #[test]
+        /// What: `ensure_probe_scoped` rejects joined URLs outside the base.
+        ///
+        /// Inputs:
+        /// - Base `BASE`; joined URLs on another host, port, scheme or path prefix.
+        ///
+        /// Output:
+        /// - `Err(InvalidInput)` for each escape; `Ok` for a URL under `/arch/`.
+        ///
+        /// Details:
+        /// - New-helper test; `/arch-other/` must not match the `/arch/` prefix.
+        fn sol04_join_escape_is_invalid_record() {
+            let base = reqwest::Url::parse(BASE).expect("base");
+            for joined in [
+                "https://evil.example/arch/x",
+                "https://mirror.example:8443/arch/x",
+                "http://mirror.example/arch/x",
+                "https://mirror.example/arch-other/x",
+                "https://mirror.example/private",
+            ] {
+                let joined = reqwest::Url::parse(joined).expect("joined");
+                assert!(
+                    matches!(
+                        ensure_probe_scoped(&base, &joined),
+                        Err(ArchToolkitError::InvalidInput(_))
+                    ),
+                    "{joined}"
+                );
+            }
+            let inside =
+                reqwest::Url::parse("https://mirror.example:443/arch/core.db").expect("url");
+            assert!(ensure_probe_scoped(&base, &inside).is_ok());
+        }
+
+        #[test]
+        /// What: `is_dot_segment` matches literal and percent-encoded dot segments only.
+        ///
+        /// Inputs:
+        /// - `.`, `..`, `%2e`, `.%2E`, `%2E%2e` and longer segments containing dots.
+        ///
+        /// Output:
+        /// - `true` for exact single/double-dot segments, `false` otherwise.
+        ///
+        /// Details:
+        /// - New-helper test (WHATWG single-/double-dot path segment definition).
+        fn dot_segments_are_detected() {
+            for segment in [".", "..", "%2e", "%2E", ".%2E", "%2e.", "%2E%2e"] {
+                assert!(is_dot_segment(segment), "{segment:?}");
+            }
+            for segment in ["", "...", "a.", ".db", "%2e%2e%2e", "core.db", "%2ex"] {
+                assert!(!is_dot_segment(segment), "{segment:?}");
+            }
+        }
     }
 }
