@@ -30,7 +30,22 @@ struct CommentExtractionContext<'a> {
     local_zone: &'a LocalZone,
 }
 
-/// Local time zone used to display AUR comment dates.
+/// What: Local time zone used to display AUR comment dates.
+///
+/// Inputs:
+/// - Built by `LocalZone::from_environment` from `TZ` and `/etc/localtime`;
+///   tests build it directly with a fixed zone.
+///
+/// Output:
+/// - `zone` converts UTC comment instants to local civil time; `tz_env`
+///   feeds the short-name rule of `timezone_label`.
+///
+/// Details:
+/// - `zone` is jiff's system zone (`TimeZone::try_system`, which honours `TZ`),
+///   else the `TZif` data of `/etc/localtime`, else UTC; see `resolve_zone`.
+/// - `tz_env` keeps the raw `TZ` text even when `zone` came from a fallback,
+///   because 0.3.0 labelled dates from `TZ` alone.
+/// - Read once per comments page so every comment uses the same zone.
 struct LocalZone {
     /// Zone from `TZ`, else `/etc/localtime`, else UTC
     zone: TimeZone,
@@ -643,7 +658,7 @@ fn sort_comments_by_date(comments: &mut [AurComment]) {
 /// - Returns the trimmed original string if parsing fails.
 ///
 /// Details:
-/// - Parses the date/time before the last `(` as UTC, as chrono 0.4.42 did;
+/// - Parses the date/time before the last `(` as UTC, as chrono 0.4.45 did;
 ///   the comment-date golden tests pin the output.
 fn convert_utc_to_local_date(utc_date_str: &str, local: &LocalZone) -> String {
     let utc_date_str = utc_date_str.trim();
@@ -662,7 +677,7 @@ fn convert_utc_to_local_date(utc_date_str: &str, local: &LocalZone) -> String {
 ///
 /// Details:
 /// - Unicode whitespace is mapped to ASCII spaces and signed years followed by
-///   whitespace are rejected, both to match chrono 0.4.42.
+///   whitespace are rejected, both to match chrono 0.4.45.
 fn to_local_date(utc_date_str: &str, local: &LocalZone) -> Option<String> {
     let ascii = ascii_whitespace(utc_date_str);
     let tz_start = ascii.rfind('(')?;
@@ -696,7 +711,7 @@ fn to_local_date(utc_date_str: &str, local: &LocalZone) -> Option<String> {
 ///   `ROK`); otherwise `UTC`, `UTC+2` or `UTC-3:30` from the offset.
 ///
 /// Details:
-/// - Real abbreviations such as `CEST` are never produced: chrono 0.4.42's
+/// - Real abbreviations such as `CEST` are never produced: chrono 0.4.45's
 ///   `%Z` printed the numeric offset, so 0.3.0 only ever used these two rules.
 fn timezone_label(offset_seconds: i32, tz_env: Option<&str>) -> String {
     if let Some(tz_name) = tz_env.and_then(|tz| tz.rsplit('/').next())
@@ -754,7 +769,7 @@ fn utc_seconds(dt: civil::DateTime) -> i64 {
 /// - Also accepts `YYYY-MM-DD HH:MM:SS`, `YYYY-MM-DDTHH:MM:SS`,
 ///   `YYYY-MM-DDTHH:MM:SS±HH[:]MM` (not `Z`), `YYYY-MM-DD` and Unix seconds
 ///   between 2000 and 2100
-/// - Mirrors chrono 0.4.42 acceptance; the comment-date golden tests pin it
+/// - Mirrors chrono 0.4.45 acceptance; the comment-date golden tests pin it
 /// - Returns None if parsing fails (will use string comparison for sorting)
 fn parse_date_to_timestamp(date_str: &str) -> Option<i64> {
     let date_str = date_str.trim();
@@ -812,7 +827,7 @@ fn parse_date_to_timestamp(date_str: &str) -> Option<i64> {
 /// - `s`: Trimmed date text with Unicode whitespace mapped to ASCII spaces.
 ///
 /// Output:
-/// - `Some(unix_seconds)` when chrono 0.4.42's `%Y-%m-%dT%H:%M:%S%z` accepted
+/// - `Some(unix_seconds)` when chrono 0.4.45's `%Y-%m-%dT%H:%M:%S%z` accepted
 ///   the text and the instant is in jiff's `Timestamp` range; `None` otherwise.
 ///
 /// Details:
@@ -820,9 +835,11 @@ fn parse_date_to_timestamp(date_str: &str) -> Option<i64> {
 ///   (≤ 23), any run of `:` or whitespace, then exactly two minute digits
 ///   (first ≤ 5). `Z` and offset seconds are rejected, as chrono did.
 /// - Whitespace before the sign is allowed.
+/// - U+2212 is a minus only at that offset sign; `compact_numeric_offset`
+///   rewrites it there. A U+2212 in the date head stays, so jiff rejects it as
+///   chrono did.
 fn parse_numeric_offset_timestamp(s: &str) -> Option<i64> {
-    let s = s.replace('\u{2212}', "-");
-    let sign_at = s.rfind(['+', '-'])?;
+    let sign_at = s.rfind(['+', '-', '\u{2212}'])?;
     let (head, offset) = s.split_at(sign_at);
     let compact = compact_numeric_offset(offset)?;
     let candidate = format!("{}{compact}", head.trim_end());
@@ -837,13 +854,20 @@ fn parse_numeric_offset_timestamp(s: &str) -> Option<i64> {
 /// - `offset`: Text starting at the sign, e.g. `+02:00`, `+0200`, `+02 : 00`.
 ///
 /// Output:
-/// - `Some("±HHMM")` when chrono 0.4.42 accepted the offset; `None` otherwise.
+/// - `Some("±HHMM")` when chrono 0.4.45 accepted the offset; `None` otherwise.
 ///
 /// Details:
 /// - Hours ≤ 23 and the first minute digit ≤ 5; between hours and minutes any
 ///   run of `:` or whitespace is allowed (chrono's colon-or-whitespace rule).
+/// - A U+2212 sign is written as `-`.
 fn compact_numeric_offset(offset: &str) -> Option<String> {
-    let (sign, rest) = offset.split_at(1);
+    let mut chars = offset.chars();
+    let sign = match chars.next()? {
+        '+' => '+',
+        '-' | '\u{2212}' => '-',
+        _ => return None,
+    };
+    let rest = chars.as_str();
     let hours = rest.get(..2)?;
     let minutes = rest[2..].trim_start_matches(|c: char| c == ':' || c.is_whitespace());
     let hours_ok = hours.bytes().all(|c| c.is_ascii_digit()) && hours <= "23";
@@ -1835,7 +1859,7 @@ mod tests {
     }
 
     #[test]
-    /// What: Comment timestamps match the chrono 0.4.42 golden table.
+    /// What: Comment timestamps match the chrono 0.4.45 golden table.
     ///
     /// Inputs:
     /// - `COMMENT_TIMESTAMP_GOLDEN`.
@@ -2054,7 +2078,7 @@ mod tests {
     /// - A comment whose date anchor text is `2025-05-15&nbsp;03:55 (UTC)`.
     ///
     /// Output:
-    /// - `date_timestamp == Some(1747281300)` (chrono 0.4.42 value).
+    /// - `date_timestamp == Some(1747281300)` (chrono 0.4.45 value).
     ///
     /// Details:
     /// - The HTML parser decodes `&nbsp;` to U+00A0.
@@ -2068,6 +2092,38 @@ mod tests {
         let parsed = parse_comments_html(&html, "foo").expect("parse");
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].date_timestamp, Some(1_747_281_300));
+    }
+
+    #[test]
+    /// What: U+2212 counts as a minus only at the offset sign of a comment date.
+    ///
+    /// Inputs:
+    /// - Comment dates with U+2212 as date separators, as a year sign, and as
+    ///   the offset sign.
+    ///
+    /// Output:
+    /// - `None`, `None` and `Some(1747288512)`, captured from chrono 0.4.45.
+    ///
+    /// Details:
+    /// - W10-I1-4: rewriting every U+2212 to `-` fabricated timestamps that
+    ///   changed comment sorting.
+    fn unicode_minus_only_at_offset_sign() {
+        let html = page_of(&[
+            comment_html(1, "a", "2025\u{2212}05\u{2212}15T03:55:12+0000", "<p>x</p>"),
+            comment_html(2, "b", "\u{2212}0001-01-01T00:00:00+0000", "<p>y</p>"),
+            comment_html(3, "c", "2025-05-15T03:55:12\u{2212}0200", "<p>z</p>"),
+        ]);
+        let parsed = parse_comments_html(&html, "foo").expect("parse");
+        let stamp_of = |author: &str| {
+            parsed
+                .iter()
+                .find(|c| c.author == author)
+                .map(|c| c.date_timestamp)
+        };
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(stamp_of("a"), Some(None));
+        assert_eq!(stamp_of("b"), Some(None));
+        assert_eq!(stamp_of("c"), Some(Some(1_747_288_512)));
     }
 
     #[test]
@@ -2105,7 +2161,7 @@ mod tests {
     ///   `TZ=CET-1CEST,M3.5.0,M10.5.0/3`.
     ///
     /// Output:
-    /// - Exact `(id, date, date_timestamp)` per comment, captured from chrono 0.4.42.
+    /// - Exact `(id, date, date_timestamp)` per comment, captured from chrono 0.4.45.
     ///
     /// Details:
     /// - Cross-checked with `TZ=Europe/Berlin date -d '<utc> UTC'`.
@@ -2116,7 +2172,7 @@ mod tests {
         }
     }
 
-    /// `(TZ, "id\tdate\ttimestamp" lines)` for the realistic page, captured from chrono 0.4.42.
+    /// `(TZ, "id\tdate\ttimestamp" lines)` for the realistic page, captured from chrono 0.4.45.
     const REALISTIC_PAGE_DATES: &[(&str, &[&str])] = &[
         (
             "UTC0",

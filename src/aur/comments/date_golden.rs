@@ -1,6 +1,6 @@
-//! Golden tables for AUR comment dates, captured from chrono 0.4.42 (arch-toolkit 0.3.0).
+//! Golden tables for AUR comment dates, captured from chrono 0.4.45 (arch-toolkit 0.3.0).
 
-/// `(input, parse_date_to_timestamp output)` captured from chrono 0.4.42.
+/// `(input, parse_date_to_timestamp output)` captured from chrono 0.4.45.
 pub const COMMENT_TIMESTAMP_GOLDEN: &[(&str, Option<i64>)] = &[
     ("2025-05-15 03:55 (UTC)", Some(1_747_281_300)),
     ("2025-12-31 23:30 (UTC)", Some(1_767_223_800)),
@@ -83,9 +83,24 @@ pub const COMMENT_TIMESTAMP_GOLDEN: &[(&str, Option<i64>)] = &[
     ("2025-05-15 03:55 (UTC) (x)", None),
     ("2025-05-15 3:5 (UTC)", Some(1_747_278_300)),
     ("2025-05-15 03:55:60 (UTC)", Some(1_747_281_359)),
+    // Round-1 review rows (W10-I1-4), captured from chrono 0.4.45 at 2d3f14d:
+    // U+2212 is a minus only at the offset sign, never in the date or year.
+    ("2025\u{2212}05\u{2212}15T03:55:12+0000", None),
+    ("\u{2212}0001-01-01T00:00:00+0000", None),
+    ("\u{2212} 0001-01-01T00:00:00+0000", None),
+    ("2025-05\u{2212}15T03:55:12+0000", None),
+    ("2025-05-15T03:55:12\u{2212}0000", Some(1_747_281_312)),
+    ("2025-05-15T03:55:12\u{2212}02:00", Some(1_747_288_512)),
+    ("2025\u{2212}05-15T03:55:12\u{2212}0200", None),
+    ("\u{2212}2025-05-15T03:55:12+0000", None),
+    ("2025-05-15T03:55:12 \u{2212}0200", Some(1_747_288_512)),
+    ("2025-05-15T03:55:12\u{2212} 0200", None),
+    ("2025-05-15T03:55:12+\u{2212}0200", None),
+    ("2025-05-15T03:55:12\u{2212}\u{2212}0200", None),
+    ("\u{2212}0001-01-01 00:00 (UTC)", None),
 ];
 
-/// Boundary rows (OPEN-3): `(input, timestamp)` captured from chrono 0.4.42.
+/// Boundary rows (OPEN-3): `(input, timestamp)` captured from chrono 0.4.45.
 pub const COMMENT_TIMESTAMP_OUT_OF_RANGE_CHRONO: &[(&str, Option<i64>)] = &[
     ("9999-12-31 23:59 (UTC)", Some(253_402_300_740)),
     ("10000-01-01 00:00 (UTC)", None),
@@ -147,7 +162,7 @@ pub const LOCAL_DATE_OUT_OF_RANGE_INPUTS: &[&str] = &[
     "9999-12-30 23:59 (UTC)",
 ];
 
-/// `(TZ, outputs in LOCAL_DATE_INPUTS order)` for zones that need no tzdb, captured from chrono 0.4.42.
+/// `(TZ, outputs in LOCAL_DATE_INPUTS order)` for zones that need no tzdb, captured from chrono 0.4.45.
 pub const LOCAL_DATE_GOLDEN_HERMETIC: &[(&str, &[&str])] = &[
     (
         "UTC0",
@@ -520,7 +535,7 @@ pub const LOCAL_DATE_GOLDEN_HERMETIC: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// `(TZ, outputs in LOCAL_DATE_INPUTS order)` for tzdb zone names, captured from chrono 0.4.42.
+/// `(TZ, outputs in LOCAL_DATE_INPUTS order)` for tzdb zone names, captured from chrono 0.4.45.
 pub const LOCAL_DATE_GOLDEN_TZDB: &[(&str, &[&str])] = &[
     (
         "CET",
@@ -811,7 +826,7 @@ pub const LOCAL_DATE_GOLDEN_TZDB: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Boundary rows (OPEN-3): `(TZ, outputs in LOCAL_DATE_OUT_OF_RANGE_INPUTS order)` captured from chrono 0.4.42.
+/// Boundary rows (OPEN-3): `(TZ, outputs in LOCAL_DATE_OUT_OF_RANGE_INPUTS order)` captured from chrono 0.4.45.
 pub const LOCAL_DATE_OUT_OF_RANGE_CHRONO: &[(&str, &[&str])] = &[
     (
         "UTC0",
