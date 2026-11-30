@@ -221,6 +221,8 @@ pub use fetch::{
 };
 
 // Re-export persist functions
-pub use persist::{load_from_disk, load_from_disk_or_default, save_to_disk};
+pub use persist::{
+    load_from_disk, load_from_disk_or_default, save_to_disk, save_to_disk_if_nonempty,
+};
 #[cfg(feature = "index")]
 pub use persist::{load_from_disk_async, save_to_disk_async};
