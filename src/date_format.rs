@@ -1,6 +1,6 @@
 //! Shared date helpers for feed dates (`news`) and AUR comment dates (`aur`).
 //!
-//! Both callers moved from chrono 0.4.42 to jiff and must keep the exact
+//! Both callers moved from chrono 0.4.45 to jiff and must keep the exact
 //! 0.3.0 output; these helpers hold the pieces of chrono behavior that jiff
 //! does not reproduce on its own. Golden tests in `tests/news_date_golden.rs`
 //! and `src/aur/comments/date_golden.rs` pin them.
@@ -39,7 +39,7 @@ pub fn format_ymd(date: Date) -> String {
 ///   by `' '`; borrowed when nothing changes.
 ///
 /// Details:
-/// - chrono 0.4.42 skipped Unicode whitespace where its format allowed
+/// - chrono 0.4.45 skipped Unicode whitespace where its format allowed
 ///   whitespace; jiff only skips ASCII whitespace. No collapsing or trimming,
 ///   so positions of non-whitespace characters keep their order.
 pub fn ascii_whitespace(input: &str) -> Cow<'_, str> {
@@ -64,7 +64,7 @@ pub fn ascii_whitespace(input: &str) -> Cow<'_, str> {
 ///   followed by a whitespace character.
 ///
 /// Details:
-/// - chrono 0.4.42 read the year digits right after the sign and rejected
+/// - chrono 0.4.45 read the year digits right after the sign and rejected
 ///   such input; jiff skips whitespace after the sign and would accept it.
 ///   Callers skip their `%Y`-leading attempts when this returns `true`.
 pub fn signed_year_has_gap(input: &str) -> bool {

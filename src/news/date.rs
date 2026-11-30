@@ -110,9 +110,12 @@ fn strip_time_and_zone(trimmed: &str) -> String {
 ///
 /// Details:
 /// - Handles feeds that omit the timezone, which the full RFC 2822 parser rejects.
-/// - Mirrors chrono 0.4.42 acceptance; the feed golden tests pin it.
+/// - Mirrors chrono 0.4.45 acceptance; the feed golden tests pin it.
 fn parse_partial_rfc2822(s: &str) -> Option<String> {
     let without_weekday = s.split_once(',').map_or(s, |(_, rest)| rest).trim();
+    if partial_year_has_gap(without_weekday) {
+        return None;
+    }
     for fmt in ["%d %b %Y %H:%M:%S", "%d %b %Y"] {
         if let Ok(dt) = DateTime::strptime(fmt, without_weekday) {
             return Some(format_ymd(dt.date()));
@@ -124,31 +127,46 @@ fn parse_partial_rfc2822(s: &str) -> Option<String> {
     None
 }
 
+/// What: Detect a signed year followed by whitespace in `D Mon ±YYYY`.
+///
+/// Inputs:
+/// - `s`: Partial RFC 2822 date without its weekday.
+///
+/// Output:
+/// - `true` when the text after the day digits and month letters starts
+///   with `+` or `-` followed by whitespace (`21 Aug + 2025`).
+///
+/// Details:
+/// - chrono read `%Y` digits right after the sign; jiff skips whitespace
+///   there and would accept it. Adjacent signs (`21 Aug +2025`) stay valid.
+fn partial_year_has_gap(s: &str) -> bool {
+    let after_month = s
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .trim_start()
+        .trim_start_matches(char::is_alphabetic);
+    signed_year_has_gap(after_month)
+}
+
 /// What: Parse a full RFC 2822 date into the `YYYY-MM-DD` of its written date.
 ///
 /// Inputs:
 /// - `s`: Trimmed feed date with Unicode whitespace mapped to ASCII spaces.
 ///
 /// Output:
-/// - `Some("YYYY-MM-DD")` when chrono 0.4.42's `parse_from_rfc2822` accepted
-///   the input, otherwise `None`.
+/// - `Some("YYYY-MM-DD")` when chrono 0.4.45's `parse_from_rfc2822` accepted
+///   the input and jiff can represent it, otherwise `None`.
 ///
 /// Details:
 /// - jiff is more lenient (several comments, `CEST`, `UTC`, `+2400`,
-///   `12 : 34`), so a syntax pre-check rejects what chrono rejected; jiff then
-///   does all calendar and weekday validation.
-/// - Mirrors chrono 0.4.42 acceptance; the feed golden tests pin it.
+///   `12 : 34 : 56`) and stricter (`12 :34`, `02025`), so
+///   `canonical_rfc2822` scans chrono's grammar and rebuilds the text in a
+///   form jiff reads the same way; jiff then does all calendar, weekday and
+///   range validation.
+/// - Mirrors chrono 0.4.45 acceptance; the feed golden tests pin it.
 fn parse_rfc2822_date(s: &str) -> Option<String> {
     let body = strip_rfc2822_comments(s)?;
-    if let Some((head, _)) = body.split_once(',')
-        && head.ends_with(char::is_whitespace)
-    {
-        return None;
-    }
-    if !rfc2822_tail_ok(body) {
-        return None;
-    }
-    jiff::fmt::rfc2822::parse(body)
+    let canonical = canonical_rfc2822(body)?;
+    jiff::fmt::rfc2822::parse(&canonical)
         .ok()
         .map(|zoned| format_ymd(zoned.date()))
 }
@@ -165,7 +183,7 @@ fn parse_rfc2822_date(s: &str) -> Option<String> {
 ///
 /// Details:
 /// - Nested comments and `\` escapes inside comments are allowed.
-/// - Mirrors chrono 0.4.42 acceptance; the feed golden tests pin it.
+/// - Mirrors chrono 0.4.45 acceptance; the feed golden tests pin it.
 fn strip_rfc2822_comments(s: &str) -> Option<&str> {
     let Some(start) = s.find('(') else {
         return Some(s);
@@ -188,38 +206,145 @@ fn strip_rfc2822_comments(s: &str) -> Option<&str> {
     (depth == 0).then(|| s[..start].trim_end())
 }
 
-/// What: Check the time and zone tokens of an RFC 2822 date.
+/// What: Rebuild an RFC 2822 date (comments removed) in canonical form.
 ///
 /// Inputs:
-/// - `body`: RFC 2822 date without comments.
+/// - `body`: RFC 2822 date with Unicode whitespace mapped to ASCII spaces
+///   and comments removed.
 ///
 /// Output:
-/// - `true` when the time is `HH:MM` or `HH:MM:SS` and the zone is
-///   `[+-]HHMM` (hours ≤ 23, minutes' first digit ≤ 5), one of the RFC 2822
-///   names, or a single military letter other than `J`.
+/// - `Some("[Www, ]D Mon YYYY HH:MM[:SS] ZONE")` when `body` follows the
+///   grammar chrono 0.4.45 scanned and its year is in 0..=9999; `None`
+///   otherwise.
 ///
 /// Details:
-/// - Mirrors chrono 0.4.42 acceptance; the feed golden tests pin it.
-fn rfc2822_tail_ok(body: &str) -> bool {
+/// - Grammar: optional `weekday,` (no whitespace before the comma), day of
+///   1-2 digits, whitespace, three-letter month, whitespace, a year of two or
+///   more digits, whitespace, `HH *S ":" *S MM [*S ":" SS]`, whitespace,
+///   zone. Whitespace after the second time colon is not allowed.
+/// - Years follow chrono: two digits below 50 add 2000, other two- and
+///   three-digit years add 1900, longer years (`02025`, `00049`) are read
+///   literally. The year is written with four digits so jiff applies no
+///   rule of its own; years above 9999 return `None` (OPEN-3).
+/// - Weekday and month names are validated by jiff.
+fn canonical_rfc2822(body: &str) -> Option<String> {
+    let (weekday, rest) = match body.split_once(',') {
+        Some((head, _)) if head.ends_with(char::is_whitespace) => return None,
+        Some((head, rest)) => (Some(head), rest),
+        None => (None, body),
+    };
+    let (day, s) = take_digits(rest.trim_start(), 1, 2)?;
+    let s = skip_required_space(s)?;
+    let month = s.get(..3)?;
+    let s = skip_required_space(&s[3..])?;
+    let (year_digits, s) = take_digits(s, 2, usize::MAX)?;
+    let year = rfc2822_year(year_digits)?;
+    let (time, s) = rfc2822_time(skip_required_space(s)?)?;
+    let zone = skip_required_space(s)?;
+    if !rfc2822_zone_ok(zone) {
+        return None;
+    }
+    let date_time = format!("{day} {month} {year:04} {time} {zone}");
+    Some(match weekday {
+        Some(name) => format!("{name}, {date_time}"),
+        None => date_time,
+    })
+}
+
+/// What: Scan chrono's RFC 2822 `time-of-day` and rebuild it as `HH:MM[:SS]`.
+///
+/// Inputs:
+/// - `s`: Text starting at the hour.
+///
+/// Output:
+/// - `Some((time, rest))` with the canonical time and the text after it;
+///   `None` when the time does not follow chrono's grammar.
+///
+/// Details:
+/// - Whitespace is allowed around the first colon and before the second
+///   colon, never after the second colon. Ranges are checked by jiff.
+fn rfc2822_time(s: &str) -> Option<(String, &str)> {
+    let (hour, s) = take_digits(s, 2, 2)?;
+    let s = s.trim_start().strip_prefix(':')?.trim_start();
+    let (minute, s) = take_digits(s, 2, 2)?;
+    if let Some(after_colon) = s.trim_start().strip_prefix(':') {
+        let (second, rest) = take_digits(after_colon, 2, 2)?;
+        return Some((format!("{hour}:{minute}:{second}"), rest));
+    }
+    Some((format!("{hour}:{minute}"), s))
+}
+
+/// What: Apply chrono's RFC 2822 year rules to a run of ASCII digits.
+///
+/// Inputs:
+/// - `digits`: Two or more ASCII digits.
+///
+/// Output:
+/// - The year when it is in 0..=9999; `None` otherwise.
+///
+/// Details:
+/// - Two digits below 50 add 2000, other two- and three-digit years add
+///   1900; longer runs are read literally, so `00049` is year 49 and
+///   `02025` is 2025. Digit runs too long for `i64` return `None`, as
+///   chrono's scanner overflowed on them.
+fn rfc2822_year(digits: &str) -> Option<i64> {
+    let value: i64 = digits.parse().ok()?;
+    let year = match (digits.len(), value) {
+        (2, 0..=49) => value + 2000,
+        (2 | 3, _) => value + 1900,
+        _ => value,
+    };
+    (0..=9999).contains(&year).then_some(year)
+}
+
+/// What: Split a leading run of ASCII digits.
+///
+/// Inputs:
+/// - `s`: Text to scan.
+/// - `min`, `max`: Required and maximum number of digits.
+///
+/// Output:
+/// - `Some((digits, rest))` with at most `max` digits when at least `min`
+///   were found; `None` otherwise.
+///
+/// Details:
+/// - Like chrono's scanner, stops after `max` digits even when more follow.
+fn take_digits(s: &str, min: usize, max: usize) -> Option<(&str, &str)> {
+    let count = s.bytes().take(max).take_while(u8::is_ascii_digit).count();
+    (count >= min).then(|| s.split_at(count))
+}
+
+/// What: Skip mandatory whitespace.
+///
+/// Inputs:
+/// - `s`: Text that must start with whitespace.
+///
+/// Output:
+/// - The text after all leading whitespace, or `None` if there was none.
+///
+/// Details:
+/// - Mirrors chrono's `scan::space`.
+fn skip_required_space(s: &str) -> Option<&str> {
+    let rest = s.trim_start();
+    (rest.len() < s.len()).then_some(rest)
+}
+
+/// What: Check the zone of an RFC 2822 date.
+///
+/// Inputs:
+/// - `zone`: Text after the time and its whitespace.
+///
+/// Output:
+/// - `true` when the zone is `[+-]HHMM` (hours ≤ 23, minutes' first digit
+///   ≤ 5), one of the RFC 2822 names, or a single military letter other
+///   than `J`.
+///
+/// Details:
+/// - Mirrors chrono 0.4.45 acceptance; the feed golden tests pin it.
+fn rfc2822_zone_ok(zone: &str) -> bool {
     const NAMED_ZONES: [&str; 11] = [
         "GMT", "UT", "Z", "EDT", "EST", "CDT", "CST", "MDT", "MST", "PDT", "PST",
     ];
-    let mut tokens = body.rsplit(char::is_whitespace).filter(|t| !t.is_empty());
-    let (Some(zone), Some(time)) = (tokens.next(), tokens.next()) else {
-        return false;
-    };
-    let time = time.as_bytes();
-    let time_ok = (time.len() == 5 || time.len() == 8)
-        && time.iter().enumerate().all(|(i, c)| {
-            if i == 2 || i == 5 {
-                *c == b':'
-            } else {
-                c.is_ascii_digit()
-            }
-        });
-    if !time_ok {
-        return false;
-    }
     match zone.as_bytes() {
         [b'+' | b'-', h1, h2, m1, m2] => {
             [h1, h2, m1, m2].iter().all(|c| c.is_ascii_digit())
@@ -239,7 +364,7 @@ fn rfc2822_tail_ok(body: &str) -> bool {
 /// - `s`: Trimmed original feed date (not whitespace-mapped).
 ///
 /// Output:
-/// - `Some("YYYY-MM-DD")` when chrono 0.4.42's `parse_from_rfc3339` accepted
+/// - `Some("YYYY-MM-DD")` when chrono 0.4.45's `parse_from_rfc3339` accepted
 ///   the input, otherwise `None`.
 ///
 /// Details:
@@ -247,7 +372,7 @@ fn rfc2822_tail_ok(body: &str) -> bool {
 ///   (U+2212 accepted as minus, hours ≤ 23); the fraction is cut to nine
 ///   digits because jiff rejects more. jiff's `Pieces` then validates the
 ///   calendar date and time.
-/// - Mirrors chrono 0.4.42 acceptance; the feed golden tests pin it.
+/// - Mirrors chrono 0.4.45 acceptance; the feed golden tests pin it.
 fn parse_rfc3339_date(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     if !rfc3339_head_ok(bytes) {

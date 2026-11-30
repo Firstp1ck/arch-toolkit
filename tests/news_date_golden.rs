@@ -1,15 +1,15 @@
 //! Golden tests for `normalize_feed_date`.
 //!
-//! Every expected value was captured from the chrono 0.4.42 implementation
-//! (arch-toolkit 0.3.0 behavior) before the switch to jiff, so the tables are
-//! an oracle independent of the current implementation. Never edit an
-//! expected value to match new output.
+//! Every expected value was captured from the chrono implementation at commit
+//! 2d3f14d (chrono 0.4.45 from its lockfile; arch-toolkit 0.3.0 behavior)
+//! before the switch to jiff, so the tables are an oracle independent of the
+//! current implementation. Never edit an expected value to match new output.
 
 #[cfg(feature = "news")]
 mod tests {
     use arch_toolkit::news::{normalize_feed_date, parse_advisories_atom, parse_arch_news_rss};
 
-    /// `(input, normalize_feed_date output)` captured from chrono 0.4.42 (arch-toolkit 0.3.0 behavior).
+    /// `(input, normalize_feed_date output)` captured from chrono 0.4.45 (arch-toolkit 0.3.0 behavior).
     const FEED_DATE_GOLDEN: &[(&str, &str)] = &[
         ("Thu, 21 Aug 2025 12:34:56 +0000", "2025-08-21"),
         ("Mon, 04 Aug 2025 09:00:00 +0000", "2025-08-04"),
@@ -199,9 +199,114 @@ mod tests {
         ("9999-12-30T21:59:59Z", "9999-12-30"),
         ("-9999-01-01T00:00:00", "-9999-01-01"),
         ("-9999-01-01", "-9999-01-01"),
+        // Round-1 review rows (W10-I1-1..3), captured from chrono 0.4.45 at 2d3f14d:
+        // RFC 2822 time whitespace, zero-padded years and signed-year gaps.
+        ("Thu, 21 Aug 2025 12 :34:56 +0000", "2025-08-21"),
+        ("Thu, 21 Aug 2025 12: 34:56 +0000", "2025-08-21"),
+        ("Thu, 21 Aug 2025 12 : 34:56 +0000", "2025-08-21"),
+        ("Thu, 21 Aug 2025 12:34 :56 +0000", "2025-08-21"),
+        (
+            "Thu, 21 Aug 2025 12:34: 56 +0000",
+            "Thu, 21 Aug 2025 12:34: 56",
+        ),
+        ("Thu, 21 Aug 2025 12 : 34 :56 +0000", "2025-08-21"),
+        (
+            "Thu, 21 Aug 2025 12:34 : 56 +0000",
+            "Thu, 21 Aug 2025 12:34 : 56",
+        ),
+        ("Thu, 21 Aug 2025 12 :34 +0000", "2025-08-21"),
+        ("Thu, 21 Aug 2025 12: 34 +0000", "2025-08-21"),
+        ("Thu, 21 Aug 2025 12 : 34 +0000", "2025-08-21"),
+        ("Thu, 21 Aug 2025 12\t:34:56 +0000", "2025-08-21"),
+        (
+            "Thu, 21 Aug 2025 12\u{a0}:\u{a0}34\u{a0}:56 +0000",
+            "2025-08-21",
+        ),
+        ("Thu, 21 Aug 2025 12\u{2003}:34:56 +0000", "2025-08-21"),
+        ("Thu, 21 Aug 2025 12:\u{202f}34:56 +0000", "2025-08-21"),
+        (
+            "Thu, 21 Aug 2025 12:34\u{a0}:\u{a0}56 +0000",
+            "Thu, 21 Aug 2025 12:34\u{a0}:\u{a0}56",
+        ),
+        (
+            "Thu, 21 Aug 2025 12:34:\t56 +0000",
+            "Thu, 21 Aug 2025 12:34:\t56",
+        ),
+        ("Thu, 21 Aug 2025 12 :34 :56 GMT", "2025-08-21"),
+        ("21 Aug 2025 12 :34:56 +0000", "2025-08-21"),
+        (
+            "Thu, 21 Aug 2025 12 :34:5 +0000",
+            "Thu, 21 Aug 2025 12 :34:5",
+        ),
+        (
+            "Thu, 21 Aug 2025 1 2:34:56 +0000",
+            "Thu, 21 Aug 2025 1 2:34:56",
+        ),
+        (
+            "Thu, 21 Aug 2025 12:3 4:56 +0000",
+            "Thu, 21 Aug 2025 12:3 4:56",
+        ),
+        (
+            "Thu, 21 Aug 2025 12 :34:56+0000",
+            "Thu, 21 Aug 2025 12 :34:56+0000",
+        ),
+        (
+            "Thu, 21 Aug 2025 12:34:56:00 +0000",
+            "Thu, 21 Aug 2025 12:34:56:00",
+        ),
+        ("Thu, 21 Aug 2025 12 :34 :56 +0000 (UTC)", "2025-08-21"),
+        (
+            "Thu, 21 Aug 2025 12::34:56 +0000",
+            "Thu, 21 Aug 2025 12::34:56",
+        ),
+        (
+            "Thu, 21 Aug 2025 12 :34 : +0000",
+            "Thu, 21 Aug 2025 12 :34 :",
+        ),
+        (
+            "Thu, 21 Aug 2025 24 :00:00 +0000",
+            "Thu, 21 Aug 2025 24 :00:00",
+        ),
+        ("Thu, 21 Aug 02025 12:34:56 +0000", "2025-08-21"),
+        ("21 Aug 00049 12:34:56 +0000", "0049-08-21"),
+        ("21 Aug 00025 12:34:56 +0000", "0025-08-21"),
+        ("21 Aug 000025 12:34:56 +0000", "0025-08-21"),
+        ("21 Aug 0025 12:34:56 +0000", "0025-08-21"),
+        ("21 Aug 025 12:34:56 +0000", "1925-08-21"),
+        ("21 Aug 0000 12:34:56 +0000", "0000-08-21"),
+        ("21 Aug 00000 12:34:56 +0000", "0000-08-21"),
+        ("21 Aug 09999 12:34:56 +0000", "9999-08-21"),
+        ("Sat, 21 Aug 01999 12:34:56 +0000", "1999-08-21"),
+        ("Thu, 21 Aug 02025 12:34 GMT", "2025-08-21"),
+        ("Thu, 21 Aug 0002025 12:34:56 +0000", "2025-08-21"),
+        (
+            "21 Aug 99999999999999999999 12:34:56 +0000",
+            "21 Aug 99999999999999999999",
+        ),
+        ("21 Aug 00 12:34:56 +0000", "2000-08-21"),
+        ("21 Aug 000 12:34:56 +0000", "1900-08-21"),
+        ("Fri, 21 Aug 02025 12:34:56 +0000", "Fri, 21 Aug 02025"),
+        ("21 Aug 2 12:34:56 +0000", "21 Aug 2"),
+        ("21 Aug + 2025", "21 Aug"),
+        ("21 Aug + 2025 12:34:56", "21 Aug"),
+        ("21 Aug +\u{a0}2025 12:34:56", "21 Aug"),
+        ("Thu, 21 Aug + 2025 12:34:56", "Thu, 21 Aug"),
+        ("21 Aug - 0001", "21 Aug - 0001"),
+        ("21 Aug -\u{2003}0001 00:00:00", "21 Aug -\u{2003}0001"),
+        ("Thu, 21 Aug +2025", "2025-08-21"),
+        ("21 Aug +2025 12:34:56", "2025-08-21"),
+        ("21 Aug  +2025", "2025-08-21"),
+        ("21 Aug -0001", "-0001-08-21"),
+        ("Thu, 21 Aug + 2025 12:34:56 +0000", "Thu, 21 Aug + 2025"),
+        ("21 Aug \u{a0}+2025", "2025-08-21"),
+        ("21 Aug +\t2025", "21 Aug"),
+        ("Thu, 21 Aug - 2025 12:34:56", "Thu, 21 Aug - 2025"),
+        ("21 Aug 2025 12: 34: 56", "2025-08-21"),
+        ("21 Aug 2025 12 :34:56", "21 Aug 2025 12 :34:56"),
+        ("21 Aug -2025 12:34:56", "-2025-08-21"),
     ];
 
-    /// Boundary rows (OPEN-3): `(input, output)` captured from chrono 0.4.42.
+    /// Boundary rows (OPEN-3): `(input, output)` captured from chrono 0.4.45.
     const FEED_DATE_OUT_OF_RANGE_CHRONO: &[(&str, &str)] = &[
         ("9999-12-31", "9999-12-31"),
         ("9999-12-31T23:59:59Z", "9999-12-31"),
@@ -262,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    /// What: Feed dates normalize exactly as chrono 0.4.42 did.
+    /// What: Feed dates normalize exactly as chrono 0.4.45 did.
     ///
     /// Inputs:
     /// - `FEED_DATE_GOLDEN`: real feed dates, accepted and rejected RFC 2822 and
@@ -316,7 +421,7 @@ mod tests {
     ///   an undecoded `&#160;` entity, and one Atom entry with microseconds.
     ///
     /// Output:
-    /// - Exact `date` fields captured from chrono 0.4.42.
+    /// - Exact `date` fields captured from chrono 0.4.45.
     ///
     /// Details:
     /// - Pacsea sorts and filters on these strings.
@@ -341,5 +446,33 @@ mod tests {
         let advisories = parse_advisories_atom(atom, 10, None);
         assert_eq!(advisories.len(), 1);
         assert_eq!(advisories[0].date, "2025-05-18");
+    }
+
+    #[test]
+    /// What: Round-1 review dates survive the public RSS parser as chrono left them.
+    ///
+    /// Inputs:
+    /// - RSS items whose `pubDate` has a space before the first time colon,
+    ///   a zero-padded year, and a signed year followed by a space.
+    ///
+    /// Output:
+    /// - `2025-08-21`, `2025-08-21` and `21 Aug`, captured from chrono 0.4.45.
+    ///
+    /// Details:
+    /// - W10-I1-1, W10-I1-2 and W10-I1-3; Pacsea sorts and filters on these strings.
+    fn rss_parser_keeps_review_round1_dates() {
+        let rss = "<rss><channel>\
+            <item><title>a</title><link>https://archlinux.org/news/a/</link>\
+            <pubDate>Thu, 21 Aug 2025 12 :34:56 +0000</pubDate></item>\
+            <item><title>b</title><link>https://archlinux.org/news/b/</link>\
+            <pubDate>Thu, 21 Aug 02025 12:34:56 +0000</pubDate></item>\
+            <item><title>c</title><link>https://archlinux.org/news/c/</link>\
+            <pubDate>21 Aug + 2025</pubDate></item>\
+            </channel></rss>";
+        let dates: Vec<_> = parse_arch_news_rss(rss, 10, None)
+            .into_iter()
+            .map(|item| item.date)
+            .collect();
+        assert_eq!(dates, ["2025-08-21", "2025-08-21", "21 Aug"]);
     }
 }
