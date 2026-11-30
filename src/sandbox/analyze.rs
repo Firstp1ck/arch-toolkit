@@ -521,7 +521,7 @@ mod tests {
     /// - Satisfied; then installed but not satisfied.
     ///
     /// Details:
-    /// - 0.3.0 asked `pacman -Qqo rust` and reported it missing.
+    /// - 0.3.0 asked pacman for the owner of a file named `rust` and reported it missing.
     fn ast02_sandbox_provided_versioned_uses_deptest() {
         let empty: HashSet<String> = HashSet::new();
         {
@@ -594,7 +594,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    /// What: One report makes one `-Q` and at most one `-T`, no `-Qqm`/`-Qqo`.
+    /// What: One report makes one `-Q` and at most one `-T`, and no other pacman call.
     ///
     /// Inputs:
     /// - PKGBUILD with six deps across three categories; first none installed, then all
@@ -617,7 +617,7 @@ mod tests {
             assert_eq!(info.missing_packages().len(), 4);
             assert_eq!(calls_of(&tools, "-Q"), 1);
             assert_eq!(calls_of(&tools, "-T"), 1);
-            assert_eq!(calls_of(&tools, "-Qqm") + calls_of(&tools, "-Qqo"), 0);
+            assert_eq!(tools.invocations("pacman").len(), 2);
         }
         let tools = FakeTools::new();
         tools.pacman_host(

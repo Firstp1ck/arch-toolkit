@@ -203,7 +203,7 @@ pub fn get_provided_packages<S: BuildHasher + Default>(
 /// Details:
 /// - First checks the caller-supplied installed and provided sets.
 /// - Then asks `pacman -T` whether an installed package is named `name` or provides it (alpm
-///   dependency semantics). `pacman -Qqo` (file ownership) is no longer used, so file names
+///   dependency semantics). File-ownership queries are no longer used, so file names
 ///   such as `true` do not count.
 /// - Names starting with `-` and names pacman cannot answer for (missing or failing pacman)
 ///   are reported as not installed.
