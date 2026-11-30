@@ -857,6 +857,9 @@ fn format_text_node(element: &ElementRef) -> String {
 }
 
 #[cfg(test)]
+mod date_golden;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::error::ArchToolkitError;
@@ -1385,20 +1388,19 @@ mod tests {
         assert_eq!(flags, vec![("a", true), ("nobody", false)]);
     }
 
-    #[test]
-    /// What: Golden output for a realistic page (captured from 0.3.0 parsing).
+    /// What: Build wave 8's realistic comment page fixture.
     ///
     /// Inputs:
+    /// - None.
+    ///
+    /// Output:
     /// - Two pinned and three regular comments with bold, code, relative links
     ///   and fragment date links.
     ///
-    /// Output:
-    /// - Exact ids, pinned flags, contents, timestamps and date URLs.
-    ///
     /// Details:
-    /// - Values match the `html_to_formatted_text` rules; `date` is not asserted.
-    fn realistic_page_exact_output() {
-        let html = page_of(&[
+    /// - Shared by `realistic_page_exact_output` and the date golden test.
+    fn realistic_page_html() -> String {
+        page_of(&[
             "<div id=\"pkgdetails\"><h2>Package Details: foo 1.0-1</h2></div>".into(),
             "<div class=\"comments package-comments\"><div class=\"comments-header\">".into(),
             PINNED_H.into(),
@@ -1437,7 +1439,23 @@ mod tests {
                 "<p>Patch at <a href=\"/packages/foo-git\">foo-git</a>.</p>",
             ),
             "</div>".into(),
-        ]);
+        ])
+    }
+
+    #[test]
+    /// What: Golden output for a realistic page (captured from 0.3.0 parsing).
+    ///
+    /// Inputs:
+    /// - Two pinned and three regular comments with bold, code, relative links
+    ///   and fragment date links.
+    ///
+    /// Output:
+    /// - Exact ids, pinned flags, contents, timestamps and date URLs.
+    ///
+    /// Details:
+    /// - Values match the `html_to_formatted_text` rules; `date` is not asserted.
+    fn realistic_page_exact_output() {
+        let html = realistic_page_html();
         let parsed = parse_comments_html(&html, "foo").expect("parse");
         assert_eq!(summary(&parsed), GOLDEN_SUMMARY.to_vec());
         let times: Vec<_> = parsed
@@ -1570,6 +1588,343 @@ mod tests {
         (
             Some(1_735_603_200),
             Some("https://aur.archlinux.org/packages/foo#comment-50"),
+        ),
+    ];
+
+    use super::date_golden::{
+        COMMENT_TIMESTAMP_GOLDEN, COMMENT_TIMESTAMP_OUT_OF_RANGE_CHRONO,
+        LOCAL_DATE_GOLDEN_HERMETIC, LOCAL_DATE_GOLDEN_TZDB, LOCAL_DATE_INPUTS,
+        LOCAL_DATE_OUT_OF_RANGE_CHRONO, LOCAL_DATE_OUT_OF_RANGE_INPUTS,
+    };
+
+    /// Environment variable that turns an ignored child test into a real run.
+    const DATE_CHILD_ENV: &str = "ATK_DATE_CHILD";
+    /// Prefix that marks child output lines among libtest's own output.
+    const DATE_CHILD_PREFIX: &str = "ATK_DATE\t";
+
+    /// What: Convert one AUR comment date with the local zone from the environment.
+    ///
+    /// Inputs:
+    /// - `input`: Comment date text as found on the AUR page.
+    ///
+    /// Output:
+    /// - The string `AurComment::date` would hold.
+    ///
+    /// Details:
+    /// - Single place the child tests call, so the golden tables do not depend
+    ///   on the conversion function's signature.
+    fn local_date_from_environment(input: &str) -> String {
+        convert_utc_to_local_date(input)
+    }
+
+    /// What: Run one ignored child test of this binary with a given `TZ`.
+    ///
+    /// Inputs:
+    /// - `test`: Full test path, e.g. `aur::comments::tests::local_date_child`.
+    /// - `tz`: Value for the child's `TZ` variable.
+    ///
+    /// Output:
+    /// - The child's output lines that carry `DATE_CHILD_PREFIX`, without the
+    ///   prefix and anything before it (libtest prints its `test ...` header on
+    ///   the same line as the first child line).
+    ///
+    /// Details:
+    /// - The parent environment is never changed; every child gets its own `TZ`.
+    fn run_date_child(test: &str, tz: &str) -> Vec<String> {
+        let exe = std::env::current_exe().expect("test binary path");
+        let output = std::process::Command::new(exe)
+            .env("TZ", tz)
+            .env(DATE_CHILD_ENV, "1")
+            .args([
+                test,
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("spawn child test");
+        assert!(
+            output.status.success(),
+            "child {test} with TZ={tz:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("utf-8 child output")
+            .lines()
+            .filter_map(|line| line.split_once(DATE_CHILD_PREFIX).map(|(_, rest)| rest))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// What: Compare child local-date output for each zone with a golden table.
+    ///
+    /// Inputs:
+    /// - `table`: `(TZ, expected outputs)` rows.
+    /// - `inputs`: Inputs the expected outputs belong to.
+    /// - `offset`: Index of the first relevant child output line.
+    ///
+    /// Output:
+    /// - `(TZ, input, expected, actual)` for each mismatch.
+    ///
+    /// Details:
+    /// - The child prints parity inputs first, then the boundary inputs.
+    fn local_date_mismatches(
+        table: &[(&str, &[&str])],
+        inputs: &[&str],
+        offset: usize,
+    ) -> Vec<(String, String, String, String)> {
+        let mut mismatches = Vec::new();
+        for &(zone, expected) in table {
+            let lines = run_date_child("aur::comments::tests::local_date_child", zone);
+            assert_eq!(
+                lines.len(),
+                LOCAL_DATE_INPUTS.len() + LOCAL_DATE_OUT_OF_RANGE_INPUTS.len()
+            );
+            for ((input, expected), actual) in inputs.iter().zip(expected).zip(&lines[offset..]) {
+                if actual != expected {
+                    mismatches.push((
+                        zone.to_string(),
+                        (*input).to_string(),
+                        (*expected).to_string(),
+                        actual.clone(),
+                    ));
+                }
+            }
+        }
+        mismatches
+    }
+
+    #[test]
+    #[ignore = "child process of the local-date golden tests"]
+    /// What: Child: print the local date for every golden input.
+    ///
+    /// Inputs:
+    /// - `TZ` set by the parent; `ATK_DATE_CHILD` must be set.
+    ///
+    /// Output:
+    /// - One prefixed line per input, parity inputs first.
+    ///
+    /// Details:
+    /// - Returns immediately when run outside a parent test.
+    fn local_date_child() {
+        if std::env::var_os(DATE_CHILD_ENV).is_none() {
+            return;
+        }
+        for input in LOCAL_DATE_INPUTS
+            .iter()
+            .chain(LOCAL_DATE_OUT_OF_RANGE_INPUTS)
+        {
+            println!("{DATE_CHILD_PREFIX}{}", local_date_from_environment(input));
+        }
+    }
+
+    #[test]
+    /// What: Comment timestamps match the chrono 0.4.42 golden table.
+    ///
+    /// Inputs:
+    /// - `COMMENT_TIMESTAMP_GOLDEN`.
+    ///
+    /// Output:
+    /// - No mismatches.
+    ///
+    /// Details:
+    /// - Spot reference: `date -u -d '2025-05-15 03:55' +%s` = 1747281300.
+    fn comment_timestamps_match_chrono_golden() {
+        let mismatches: Vec<_> = COMMENT_TIMESTAMP_GOLDEN
+            .iter()
+            .filter(|(input, expected)| parse_date_to_timestamp(input) != *expected)
+            .map(|(input, expected)| (*input, *expected, parse_date_to_timestamp(input)))
+            .collect();
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[test]
+    /// What: Boundary comment timestamps keep their chrono output.
+    ///
+    /// Inputs:
+    /// - `COMMENT_TIMESTAMP_OUT_OF_RANGE_CHRONO`.
+    ///
+    /// Output:
+    /// - No mismatches on the chrono implementation.
+    ///
+    /// Details:
+    /// - Baseline for the OPEN-3 decision.
+    fn comment_timestamps_out_of_range_chrono_baseline() {
+        let mismatches: Vec<_> = COMMENT_TIMESTAMP_OUT_OF_RANGE_CHRONO
+            .iter()
+            .filter(|(input, expected)| parse_date_to_timestamp(input) != *expected)
+            .map(|(input, expected)| (*input, *expected, parse_date_to_timestamp(input)))
+            .collect();
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[test]
+    /// What: Local comment dates match the chrono golden table in every zone.
+    ///
+    /// Inputs:
+    /// - Hermetic POSIX `TZ` strings (no tzdb needed), then tzdb names when
+    ///   `/usr/share/zoneinfo/<name>` exists.
+    ///
+    /// Output:
+    /// - No mismatches.
+    ///
+    /// Details:
+    /// - Runs one child process per zone; the parent's `TZ` is never touched.
+    fn local_dates_match_golden_across_time_zones() {
+        let mut mismatches =
+            local_date_mismatches(LOCAL_DATE_GOLDEN_HERMETIC, LOCAL_DATE_INPUTS, 0);
+        let tzdb: Vec<_> = LOCAL_DATE_GOLDEN_TZDB
+            .iter()
+            .copied()
+            .filter(|(zone, _)| {
+                let present = std::path::Path::new("/usr/share/zoneinfo")
+                    .join(zone)
+                    .exists();
+                if !present {
+                    println!("skipping TZ={zone}: no tzdb entry");
+                }
+                present
+            })
+            .collect();
+        mismatches.extend(local_date_mismatches(&tzdb, LOCAL_DATE_INPUTS, 0));
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[test]
+    /// What: Boundary local dates keep their chrono output.
+    ///
+    /// Inputs:
+    /// - `LOCAL_DATE_OUT_OF_RANGE_CHRONO` (hermetic zones).
+    ///
+    /// Output:
+    /// - No mismatches on the chrono implementation.
+    ///
+    /// Details:
+    /// - Baseline for the OPEN-3 decision.
+    fn local_dates_out_of_range_chrono_baseline() {
+        let mismatches = local_date_mismatches(
+            LOCAL_DATE_OUT_OF_RANGE_CHRONO,
+            LOCAL_DATE_OUT_OF_RANGE_INPUTS,
+            LOCAL_DATE_INPUTS.len(),
+        );
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[test]
+    /// What: An invalid `TZ` gives the same local dates as the system zone.
+    ///
+    /// Inputs:
+    /// - `TZ=Invalid/Zone` and `TZ=:/etc/localtime` child runs.
+    ///
+    /// Output:
+    /// - Identical output lines.
+    ///
+    /// Details:
+    /// - Host check, skipped without `/etc/localtime`; on a UTC host it cannot
+    ///   detect a missing fallback.
+    fn invalid_tz_matches_system_zone() {
+        if !std::path::Path::new("/etc/localtime").exists() {
+            println!("skipping: no /etc/localtime");
+            return;
+        }
+        let test = "aur::comments::tests::local_date_child";
+        assert_eq!(
+            run_date_child(test, "Invalid/Zone"),
+            run_date_child(test, ":/etc/localtime")
+        );
+    }
+
+    #[test]
+    /// What: A no-break space in the comment date keeps its timestamp.
+    ///
+    /// Inputs:
+    /// - A comment whose date anchor text is `2025-05-15&nbsp;03:55 (UTC)`.
+    ///
+    /// Output:
+    /// - `date_timestamp == Some(1747281300)` (chrono 0.4.42 value).
+    ///
+    /// Details:
+    /// - The HTML parser decodes `&nbsp;` to U+00A0.
+    fn nbsp_comment_date_keeps_timestamp() {
+        let html = page_of(&[comment_html(
+            1,
+            "a",
+            "2025-05-15&nbsp;03:55 (UTC)",
+            "<p>x</p>",
+        )]);
+        let parsed = parse_comments_html(&html, "foo").expect("parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].date_timestamp, Some(1_747_281_300));
+    }
+
+    #[test]
+    #[ignore = "child process of realistic_page_dates_match_golden"]
+    /// What: Child: print `(id, date, timestamp)` of the realistic page.
+    ///
+    /// Inputs:
+    /// - `TZ` set by the parent; `ATK_DATE_CHILD` must be set.
+    ///
+    /// Output:
+    /// - One prefixed tab-separated line per parsed comment.
+    ///
+    /// Details:
+    /// - Returns immediately when run outside a parent test.
+    fn realistic_page_child() {
+        if std::env::var_os(DATE_CHILD_ENV).is_none() {
+            return;
+        }
+        let parsed = parse_comments_html(&realistic_page_html(), "foo").expect("parse");
+        for comment in parsed {
+            println!(
+                "{DATE_CHILD_PREFIX}{}\t{}\t{:?}",
+                comment.id.unwrap_or_default(),
+                comment.date,
+                comment.date_timestamp
+            );
+        }
+    }
+
+    #[test]
+    /// What: End-to-end comment dates of wave 8's realistic page.
+    ///
+    /// Inputs:
+    /// - `realistic_page_html()` parsed under `TZ=UTC0` and
+    ///   `TZ=CET-1CEST,M3.5.0,M10.5.0/3`.
+    ///
+    /// Output:
+    /// - Exact `(id, date, date_timestamp)` per comment, captured from chrono 0.4.42.
+    ///
+    /// Details:
+    /// - Cross-checked with `TZ=Europe/Berlin date -d '<utc> UTC'`.
+    fn realistic_page_dates_match_golden() {
+        let test = "aur::comments::tests::realistic_page_child";
+        for (zone, expected) in REALISTIC_PAGE_DATES {
+            assert_eq!(run_date_child(test, zone), *expected, "TZ={zone}");
+        }
+    }
+
+    /// `(TZ, "id\tdate\ttimestamp" lines)` for the realistic page, captured from chrono 0.4.42.
+    const REALISTIC_PAGE_DATES: &[(&str, &[&str])] = &[
+        (
+            "UTC0",
+            &[
+                "comment-40\t2025-03-04 11:30 (UTC)\tSome(1741087800)",
+                "comment-41\t2025-01-02 10:00 (UTC)\tSome(1735812000)",
+                "comment-52\t2025-06-01 08:15 (UTC)\tSome(1748765700)",
+                "comment-51\t2025-05-20 23:59 (UTC)\tSome(1747785540)",
+                "comment-50\t2024-12-31 00:00 (UTC)\tSome(1735603200)",
+            ],
+        ),
+        (
+            "CET-1CEST,M3.5.0,M10.5.0/3",
+            &[
+                "comment-40\t2025-03-04 12:30 (UTC+1)\tSome(1741087800)",
+                "comment-41\t2025-01-02 11:00 (UTC+1)\tSome(1735812000)",
+                "comment-52\t2025-06-01 10:15 (UTC+2)\tSome(1748765700)",
+                "comment-51\t2025-05-21 01:59 (UTC+2)\tSome(1747785540)",
+                "comment-50\t2024-12-31 01:00 (UTC+1)\tSome(1735603200)",
+            ],
         ),
     ];
 }
