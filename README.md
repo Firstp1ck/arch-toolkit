@@ -61,7 +61,7 @@ Add `arch-toolkit` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-arch-toolkit = "0.3"
+arch-toolkit = "0.4"
 ```
 
 ### Feature Flags
@@ -78,25 +78,25 @@ arch-toolkit = "0.3"
 To disable default features:
 
 ```toml
-arch-toolkit = { version = "0.3", default-features = false, features = ["aur"] }
+arch-toolkit = { version = "0.4", default-features = false, features = ["aur"] }
 ```
 
 To enable dependency parsing:
 
 ```toml
-arch-toolkit = { version = "0.3", features = ["deps"] }
+arch-toolkit = { version = "0.4", features = ["deps"] }
 ```
 
 To enable disk caching:
 
 ```toml
-arch-toolkit = { version = "0.3", features = ["cache-disk"] }
+arch-toolkit = { version = "0.4", features = ["cache-disk"] }
 ```
 
 To enable package index queries:
 
 ```toml
-arch-toolkit = { version = "0.3", features = ["index"] }
+arch-toolkit = { version = "0.4", features = ["index"] }
 ```
 
 ## Quick Start

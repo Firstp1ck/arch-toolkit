@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
 ### Added
 
 - `deps::get_installed_full_version`, `deps::get_installed_full_versions` and `deps::get_available_full_version`, which return `[epoch:]pkgver-pkgrel` exactly as pacman prints it.
@@ -774,7 +776,8 @@ Found a bug or have a feature request? Open an issue on [GitHub](https://github.
 - **Complexity thresholds**: Cyclomatic and data flow complexity < 25
 - **Cache design**: Generic `Cache<K, V>` trait for extensibility
 
-[Unreleased]: https://github.com/Firstp1ck/arch-toolkit/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Firstp1ck/arch-toolkit/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Firstp1ck/arch-toolkit/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Firstp1ck/arch-toolkit/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Firstp1ck/arch-toolkit/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Firstp1ck/arch-toolkit/releases/tag/v0.1.0
