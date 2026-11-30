@@ -313,7 +313,7 @@ Query installed and upgradable packages:
 ```rust
 use arch_toolkit::deps::{
     get_installed_packages, get_upgradable_packages,
-    get_installed_version, get_available_version,
+    get_installed_full_version, get_available_full_version,
 };
 
 // Get installed packages
@@ -324,13 +324,13 @@ println!("Found {} installed packages", installed.len());
 let upgradable = get_upgradable_packages()?;
 println!("Found {} upgradable packages", upgradable.len());
 
-// Get installed version
-if let Ok(version) = get_installed_version("pacman") {
+// Get installed version ([epoch:]pkgver-pkgrel)
+if let Ok(version) = get_installed_full_version("pacman") {
     println!("Installed pacman version: {}", version);
 }
 
-// Get available version
-if let Some(version) = get_available_version("pacman") {
+// Get available version ([epoch:]pkgver-pkgrel)
+if let Some(version) = get_available_full_version("pacman") {
     println!("Available pacman version: {}", version);
 }
 ```
@@ -358,28 +358,38 @@ Query installed packages and search official repositories (requires `index` feat
 
 ```rust
 use arch_toolkit::index::{
-    fetch_official_index, get_installed_packages, is_installed, load_from_disk, save_to_disk,
-    search_official,
+    IndexFetchOptions, detect_enabled_repos, fetch_official_index_with, is_installed,
+    load_from_disk, save_to_disk_if_nonempty, search_official, try_refresh_installed_cache,
 };
 use std::path::Path;
 
 // Query installed packages
-let installed = get_installed_packages()?;
+let installed = try_refresh_installed_cache(None)?;
 if is_installed("vim", Some(&installed)) {
     println!("vim is installed");
 }
 
-// Load a cached official index, falling back to a fresh fetch
+// Load a cached official index, falling back to a fresh fetch from the
+// repositories enabled in pacman.conf (per-repository failures are reported)
 let path = Path::new("official_index.json");
-let index = load_from_disk(path).or_else(|_| fetch_official_index())?;
+let index = match load_from_disk(path) {
+    Ok(index) => index,
+    Err(_) => {
+        let report = fetch_official_index_with(&detect_enabled_repos(), &IndexFetchOptions::new())?;
+        for failure in &report.failures {
+            eprintln!("skipped {failure}");
+        }
+        report.into_index()
+    }
+};
 
 // Search the official index
 for result in search_official(&index, "ripgrep", false) {
     println!("{}/{} {}", result.package.repo, result.package.name, result.package.version);
 }
 
-// Persist the index for the next session
-save_to_disk(&index, path)?;
+// Persist the index for the next session (keeps the old file if the index is empty)
+save_to_disk_if_nonempty(&index, path)?;
 ```
 
 ### Install Command Building

@@ -796,9 +796,15 @@ fn test_reverse_dependency_analyzer_uninstalled_package() -> Result<()> {
     }];
 
     let result = analyzer.analyze(&packages)?;
-    // Uninstalled packages should return empty result
+    // An uninstalled target has no dependents, but analyze still reports one
+    // zero-total summary per requested target.
     assert_eq!(result.dependents.len(), 0);
-    assert_eq!(result.summaries.len(), 0);
+    assert_eq!(result.summaries.len(), 1);
+    let summary = &result.summaries[0];
+    assert_eq!(summary.package, "nonexistent-package-xyz123");
+    assert_eq!(summary.direct_dependents, 0);
+    assert_eq!(summary.transitive_dependents, 0);
+    assert_eq!(summary.total_dependents, 0);
     Ok(())
 }
 
