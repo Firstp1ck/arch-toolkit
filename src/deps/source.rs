@@ -19,11 +19,12 @@ use std::hash::BuildHasher;
 /// - Returns a tuple with the determined `DependencySource` and a flag indicating core membership.
 ///
 /// Details:
-/// - Prefers inspecting `pacman -Qi` metadata when the package is installed; otherwise defaults to heuristics.
-/// - For installed packages: uses `pacman -Qi` to read the "Repository" field.
-/// - For uninstalled packages: uses `pacman -Si` to check if it exists in official repositories.
-/// - Handles local packages (repo = "local" or empty) specially.
-/// - Downgrades gracefully to official classifications when the repository field cannot be read.
+/// - Installed packages: `pacman -Si` (sync databases) gives the repository. An installed
+///   package that no sync database has is foreign (AUR or local) and reported as `Local`.
+///   The name heuristic (`core` for system packages, else `extra`) is used only when pacman
+///   cannot answer.
+/// - Uninstalled packages: `pacman -Si` checks whether an official repository has it;
+///   otherwise the result is `Aur`.
 /// - Sets `LC_ALL=C` and `LANG=C` for consistent locale-independent output.
 /// - Returns reasonable defaults when pacman is unavailable (graceful degradation).
 ///
@@ -59,14 +60,9 @@ pub fn determine_dependency_source<S: BuildHasher>(
         {
             // Package exists in official repos - determine which repo
             let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                if line.starts_with("Repository")
-                    && let Some(colon_pos) = line.find(':')
-                {
-                    let repo = line[colon_pos + 1..].trim().to_lowercase();
-                    let is_core = repo == "core";
-                    return (DependencySource::Official { repo }, is_core);
-                }
+            if let Some(repo) = repository_from_si(&text) {
+                let is_core = repo == "core";
+                return (DependencySource::Official { repo }, is_core);
             }
             // Found in official repos but couldn't determine repo - assume extra
             return (
@@ -94,38 +90,15 @@ pub fn determine_dependency_source<S: BuildHasher>(
         return (DependencySource::Aur, false);
     }
 
-    // Package is installed - check which repository it came from
+    // Package is installed - ask the sync databases which repository has it
     if is_option_like(name) {
-        tracing::debug!("Skipping pacman -Qi {}: operand starts with '-'", name);
-    }
-    let output =
-        (!is_option_like(name)).then(|| ToolCommand::pacman().args(["-Qi"]).operands([name]).run());
-
-    match output {
-        Some(Ok(output)) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            // Look for "Repository" field in pacman -Qi output
-            for line in text.lines() {
-                if line.starts_with("Repository")
-                    && let Some(colon_pos) = line.find(':')
-                {
-                    let repo = line[colon_pos + 1..].trim().to_lowercase();
-                    let is_core = repo == "core";
-                    // Handle local packages specially
-                    if repo == "local" || repo.is_empty() {
-                        return (DependencySource::Local, false);
-                    }
-                    return (DependencySource::Official { repo }, is_core);
-                }
-            }
-        }
-        _ => {
-            // Fallback: try pacman -Q to see if it's installed
-            // If we can't determine repo, assume it's from an official repo
-            tracing::debug!(
-                "Could not determine repository for {}, assuming official",
-                name
-            );
+        tracing::debug!("Skipping pacman -Si {}: operand starts with '-'", name);
+    } else {
+        match installed_sync_origin(name) {
+            Ok(origin) => return origin,
+            Err(reason) => tracing::debug!(
+                "could not determine repository for {name}: {reason}; assuming official"
+            ),
         }
     }
 
@@ -141,6 +114,63 @@ pub fn determine_dependency_source<S: BuildHasher>(
         },
         is_core,
     )
+}
+
+/// What: Read the first `Repository` field of `pacman -Si` output.
+///
+/// Inputs:
+/// - `text`: `pacman -Si` stdout (`LC_ALL=C`).
+///
+/// Output:
+/// - Lowercased repository name, or `None` when the field is missing or empty.
+///
+/// Details:
+/// - With several sync repositories holding the name, pacman prints the one it would use first.
+fn repository_from_si(text: &str) -> Option<String> {
+    text.lines()
+        .filter(|line| line.starts_with("Repository"))
+        .find_map(|line| line.split_once(':'))
+        .map(|(_, value)| value.trim().to_lowercase())
+        .filter(|repo| !repo.is_empty())
+}
+
+/// What: Classify an installed package by its sync-database origin.
+///
+/// Inputs:
+/// - `name`: Installed package name (not option-like).
+///
+/// Output:
+/// - `Ok((Official { repo }, is_core))` for a sync package, `Ok((Local, false))` for a
+///   foreign one, `Err(reason)` when pacman cannot answer.
+///
+/// Details:
+/// - Foreign means `pacman -Si` reports `error: package '<name>' was not found`, the
+///   per-name form of `pacman -Qm`. `-Si` matches names only, not provides.
+fn installed_sync_origin(name: &str) -> Result<(DependencySource, bool), String> {
+    let output = ToolCommand::pacman()
+        .args(["-Si"])
+        .operands([name])
+        .run()
+        .map_err(|e| e.to_string())?;
+    if output.status.success() {
+        let text = String::from_utf8_lossy(&output.stdout);
+        return repository_from_si(&text)
+            .map(|repo| {
+                let is_core = repo == "core";
+                (DependencySource::Official { repo }, is_core)
+            })
+            .ok_or_else(|| "pacman -Si printed no Repository field".to_string());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let not_found = format!("error: package '{name}' was not found");
+    if stderr.lines().any(|line| line.trim() == not_found) {
+        return Ok((DependencySource::Local, false));
+    }
+    Err(format!(
+        "pacman -Si exited with {:?}: {}",
+        output.status.code(),
+        stderr.trim()
+    ))
 }
 
 /// What: Identify whether a dependency belongs to a curated list of critical system packages.
@@ -418,6 +448,149 @@ mod tests {
                 }
                 _ => panic!("pacman should be from official core repository"),
             }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod origin_tests {
+    use super::*;
+    use crate::test_support::{FakeReply, FakeTools};
+
+    /// What: Installed-set containing one name.
+    ///
+    /// Inputs:
+    /// - `name`: Package name.
+    ///
+    /// Output:
+    /// - Set with `name`.
+    ///
+    /// Details:
+    /// - None.
+    fn installed(name: &str) -> HashSet<String> {
+        HashSet::from([name.to_string()])
+    }
+
+    /// What: T-AST18-1, an installed package no sync database has is foreign (`Local`).
+    ///
+    /// Inputs:
+    /// - Installed `aurpkg`; `pacman -Si aurpkg` answers not-found.
+    ///
+    /// Output:
+    /// - `(Local, false)`.
+    ///
+    /// Details:
+    /// - `pacman -Qm` semantics: installed packages not found in the sync databases. Before
+    ///   AST-18 this was `Official { repo: "extra" }` by name heuristic.
+    #[test]
+    fn installed_foreign_is_local() {
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[(
+                "-Si aurpkg",
+                FakeReply::fail(1, "error: package 'aurpkg' was not found\n"),
+            )],
+            &FakeReply::fail(1, "error: unexpected call\n"),
+        );
+        let _path = tools.isolate_path();
+        assert_eq!(
+            determine_dependency_source("aurpkg", &installed("aurpkg")),
+            (DependencySource::Local, false)
+        );
+    }
+
+    /// What: T-AST18-2, an installed repository package gets its sync repository.
+    ///
+    /// Inputs:
+    /// - `-Si glibc` in core, `-Si dracut` in endeavouros.
+    ///
+    /// Output:
+    /// - `(Official core, true)` and `(Official endeavouros, false)`.
+    ///
+    /// Details:
+    /// - None.
+    #[test]
+    fn installed_repo_package_uses_sync_repository() {
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[
+                (
+                    "-Si glibc",
+                    FakeReply::ok("Repository      : core\nName            : glibc\n"),
+                ),
+                (
+                    "-Si dracut",
+                    FakeReply::ok("Repository      : endeavouros\nName            : dracut\n"),
+                ),
+            ],
+            &FakeReply::fail(1, "error: unexpected call\n"),
+        );
+        let _path = tools.isolate_path();
+        assert_eq!(
+            determine_dependency_source("glibc", &installed("glibc")),
+            (
+                DependencySource::Official {
+                    repo: "core".into()
+                },
+                true
+            )
+        );
+        assert_eq!(
+            determine_dependency_source("dracut", &installed("dracut")),
+            (
+                DependencySource::Official {
+                    repo: "endeavouros".into()
+                },
+                false
+            )
+        );
+    }
+
+    /// What: T-AST18-3, the name heuristic remains when pacman cannot answer.
+    ///
+    /// Inputs:
+    /// - `-Si` failing with an alpm error; then no pacman at all.
+    ///
+    /// Output:
+    /// - `glibc` → core/true, `firefox` → extra/false in both cases.
+    ///
+    /// Details:
+    /// - Pins graceful degradation.
+    #[test]
+    fn installed_unknown_falls_back_to_heuristic() {
+        let expect = |name: &str| {
+            let core = name == "glibc";
+            (
+                DependencySource::Official {
+                    repo: if core { "core" } else { "extra" }.into(),
+                },
+                core,
+            )
+        };
+        {
+            let tools = FakeTools::new();
+            tools.canned(
+                "pacman",
+                &[],
+                &FakeReply::fail(1, "error: failed to initialize alpm library\n"),
+            );
+            let _path = tools.isolate_path();
+            for name in ["glibc", "firefox"] {
+                assert_eq!(
+                    determine_dependency_source(name, &installed(name)),
+                    expect(name)
+                );
+            }
+        }
+        let tools = FakeTools::new();
+        let _path = tools.isolate_path();
+        for name in ["glibc", "firefox"] {
+            assert_eq!(
+                determine_dependency_source(name, &installed(name)),
+                expect(name)
+            );
         }
     }
 }

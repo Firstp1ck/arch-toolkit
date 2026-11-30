@@ -7,12 +7,18 @@
 use crate::cli_operands::is_option_like;
 use crate::deps::query::get_installed_packages;
 use crate::error::{ArchToolkitError, Result};
-use crate::process::ToolCommand;
+use crate::process::{HELPER_TOOL_TIMEOUT, ToolCommand};
 use crate::types::dependency::{
     Dependency, DependencySource, DependencyStatus, PackageRef, ReverseDependencyReport,
     ReverseDependencySummary,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
+use std::rc::Rc;
+
+/// Per-package `pacman -Qi` lookups an analysis makes before it loads one full `pacman -Qi`
+/// snapshot. One package costs about 17 ms, the full snapshot 0.4-0.6 s, so small analyses
+/// (removing a leaf package) stay fast and large ones pay for one snapshot (OPEN-1).
+const SNAPSHOT_AFTER_LOOKUPS: usize = 8;
 
 /// Reverse dependency analyzer for removal operations.
 ///
@@ -54,7 +60,12 @@ impl ReverseDependencyAnalyzer {
     /// - Returns a `Result` containing `ReverseDependencyReport` on success, or an `ArchToolkitError` on failure.
     ///
     /// Details:
-    /// - Performs breadth-first search (BFS) traversal using `pacman -Qi` metadata.
+    /// - Performs breadth-first search (BFS) traversal using `pacman -Qi` metadata. The first
+    ///   8 lookups query one package each; a larger walk then loads one full `pacman -Qi`
+    ///   snapshot (per-package queries again if that fails).
+    /// - Each dependent's `source` comes from one `pacman -Sl`: `Official { repo }` for a
+    ///   package in a sync database (`is_core` for `core`), `Local` for a foreign package or
+    ///   when pacman cannot list the sync databases.
     /// - Aggregates per-root relationships to track direct vs transitive dependents.
     /// - Only analyzes installed packages: a root or dependent for which `pacman -Qi` reports
     ///   `error: package '<name>' was not found` is skipped. Any other `pacman -Qi` failure,
@@ -108,6 +119,11 @@ impl ReverseDependencyAnalyzer {
             walk_root(&mut state, root)?;
         }
 
+        let sync_repos = if state.aggregated.is_empty() {
+            None
+        } else {
+            load_sync_repos()
+        };
         let ReverseResolverState { aggregated, .. } = state;
 
         let mut summary_map: HashMap<String, ReverseDependencySummary> = HashMap::new();
@@ -145,7 +161,7 @@ impl ReverseDependencyAnalyzer {
 
         let mut dependencies: Vec<Dependency> = aggregated
             .into_iter()
-            .map(|(name, entry)| convert_entry(name, entry))
+            .map(|(name, entry)| convert_entry(name, entry, sync_repos.as_ref()))
             .collect();
         dependencies.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -225,11 +241,34 @@ struct ReverseResolverState {
     /// Aggregated reverse dependency entries by package name.
     aggregated: HashMap<String, AggregatedEntry>,
     /// Cache of package information by package name.
-    cache: HashMap<String, PkgInfo>,
+    cache: HashMap<String, Rc<PkgInfo>>,
     /// Set of missing package names.
     missing: HashSet<String>,
     /// Set of target package names for reverse dependency resolution.
     target_names: HashSet<String>,
+    /// Lookups that missed `cache` and `missing` so far.
+    lookups: usize,
+    /// Full `pacman -Qi` snapshot state.
+    snapshot: Snapshot,
+}
+
+/// What: State of the full `pacman -Qi` snapshot within one analysis.
+///
+/// Inputs:
+/// - Loaded lazily by `ReverseResolverState::pkg_info`.
+///
+/// Output:
+/// - Answers lookups once loaded.
+///
+/// Details:
+/// - `Failed` is never retried within the analysis; lookups then run per package.
+enum Snapshot {
+    /// Not requested yet.
+    NotLoaded,
+    /// Every installed package by name.
+    Loaded(HashMap<String, Rc<PkgInfo>>),
+    /// Loading failed; use per-package queries.
+    Failed,
 }
 
 impl ReverseResolverState {
@@ -250,13 +289,15 @@ impl ReverseResolverState {
             cache: HashMap::new(),
             missing: HashSet::new(),
             target_names,
+            lookups: 0,
+            snapshot: Snapshot::NotLoaded,
         }
     }
 
     /// What: Fetch and cache package information for a given name.
     ///
     /// Inputs:
-    /// - `name`: Package whose metadata should be retrieved via `pacman -Qi`.
+    /// - `name`: Package whose metadata should be retrieved.
     ///
     /// Output:
     /// - `Ok(Some(info))` when installed, `Ok(None)` when not installed, `Err` when the
@@ -264,18 +305,32 @@ impl ReverseResolverState {
     ///
     /// Details:
     /// - Memoizes hits and "not installed" misses across the traversal.
+    /// - The first [`SNAPSHOT_AFTER_LOOKUPS`] lookups run `pacman -Qi <name>`; the next one
+    ///   loads a full `pacman -Qi` snapshot, which then answers every lookup (a name absent
+    ///   from it is not installed). If the snapshot fails, lookups stay per package.
     /// - Failures are not memoized; the caller stops the analysis on the first one.
-    fn pkg_info(&mut self, name: &str) -> Result<Option<PkgInfo>> {
+    fn pkg_info(&mut self, name: &str) -> Result<Option<Rc<PkgInfo>>> {
         if let Some(info) = self.cache.get(name) {
-            return Ok(Some(info.clone()));
+            return Ok(Some(Rc::clone(info)));
         }
         if self.missing.contains(name) {
             return Ok(None);
         }
 
-        match fetch_pkg_info(name)? {
+        self.lookups += 1;
+        if matches!(self.snapshot, Snapshot::NotLoaded) && self.lookups > SNAPSHOT_AFTER_LOOKUPS {
+            self.snapshot = load_snapshot().map_or(Snapshot::Failed, Snapshot::Loaded);
+        }
+        let lookup = match &self.snapshot {
+            Snapshot::Loaded(map) => map.get(name).map_or(PkgInfoLookup::NotFound, |info| {
+                PkgInfoLookup::Found(Rc::clone(info))
+            }),
+            Snapshot::NotLoaded | Snapshot::Failed => fetch_pkg_info(name)?,
+        };
+
+        match lookup {
             PkgInfoLookup::Found(info) => {
-                self.cache.insert(name.to_string(), info.clone());
+                self.cache.insert(name.to_string(), Rc::clone(&info));
                 Ok(Some(info))
             }
             PkgInfoLookup::NotFound => {
@@ -386,8 +441,8 @@ struct PkgInfo {
 /// - Maintains deduplicated parent sets for each root to explain conflict chains clearly.
 #[derive(Clone, Debug)]
 struct AggregatedEntry {
-    /// Package information.
-    info: PkgInfo,
+    /// Package information (shared with the lookup cache).
+    info: Rc<PkgInfo>,
     /// Relationship information per removal root.
     per_root: HashMap<String, RootRelation>,
     /// Whether this package is selected for removal.
@@ -470,13 +525,21 @@ impl RootRelation {
 /// Inputs:
 /// - `name`: Canonical dependent package name.
 /// - `entry`: Aggregated structure containing metadata and per-root relations.
+/// - `sync_repos`: Package name to sync repository (`pacman -Sl`), when available.
 ///
 /// Output:
 /// - Returns a `Dependency` tailored for preflight summaries with conflict reasoning.
 ///
 /// Details:
 /// - Merges parent sets, sorts presentation fields, and infers system/core flags for display.
-fn convert_entry(name: String, entry: AggregatedEntry) -> Dependency {
+/// - With `sync_repos`, a dependent in a sync database is `Official { repo }` (`is_core` for
+///   `core`), and one absent from it is foreign (`Local`). Without it, the `Repository`
+///   field of `pacman -Qi` is used, which pacman does not print for installed packages.
+fn convert_entry(
+    name: String,
+    entry: AggregatedEntry,
+    sync_repos: Option<&HashMap<String, String>>,
+) -> Dependency {
     let AggregatedEntry {
         info,
         per_root,
@@ -490,7 +553,7 @@ fn convert_entry(name: String, entry: AggregatedEntry) -> Dependency {
         groups,
         required_by: _,
         explicit,
-    } = info;
+    } = Rc::unwrap_or_clone(info);
 
     let mut required_by: Vec<String> = per_root.keys().cloned().collect();
     required_by.sort();
@@ -534,6 +597,9 @@ fn convert_entry(name: String, entry: AggregatedEntry) -> Dependency {
         reason_parts.join("; ")
     };
 
+    let repo = sync_repos.map_or(repo, |map| {
+        map.get(&pkg_name).or_else(|| map.get(&name)).cloned()
+    });
     let source = match repo.as_deref() {
         Some(repo) if repo.eq_ignore_ascii_case("local") || repo.is_empty() => {
             DependencySource::Local
@@ -577,7 +643,7 @@ fn convert_entry(name: String, entry: AggregatedEntry) -> Dependency {
 /// - Query failures are reported separately as `Err`, so callers can fail closed.
 enum PkgInfoLookup {
     /// The package is installed; parsed `pacman -Qi` metadata.
-    Found(PkgInfo),
+    Found(Rc<PkgInfo>),
     /// The package is not installed (or its name cannot be a package operand).
     NotFound,
 }
@@ -636,26 +702,149 @@ fn fetch_pkg_info(name: &str) -> Result<PkgInfoLookup> {
 
     let text = String::from_utf8_lossy(&output.stdout);
     let map = parse_key_value_output(&text);
+    Ok(PkgInfoLookup::Found(Rc::new(pkg_info_from_map(&map, name))))
+}
 
-    let required_by = split_ws_or_none(map.get("Required By"));
-    let groups = split_ws_or_none(map.get("Groups"));
-    let version = map.get("Version").cloned().unwrap_or_default();
-    let repo = map.get("Repository").cloned();
+/// What: Build a `PkgInfo` from one parsed `pacman -Qi` record.
+///
+/// Inputs:
+/// - `map`: Fields of one record (from `parse_key_value_output`).
+/// - `fallback_name`: Name to use when the record has no `Name` field.
+///
+/// Output:
+/// - The extracted `PkgInfo`.
+///
+/// Details:
+/// - Shared by the per-package query and the full snapshot.
+fn pkg_info_from_map(map: &BTreeMap<String, String>, fallback_name: &str) -> PkgInfo {
     let install_reason = map
         .get("Install Reason")
         .cloned()
         .unwrap_or_default()
         .to_lowercase();
-    let explicit = install_reason.contains("explicit");
+    PkgInfo {
+        name: map
+            .get("Name")
+            .cloned()
+            .unwrap_or_else(|| fallback_name.to_string()),
+        version: map.get("Version").cloned().unwrap_or_default(),
+        repo: map.get("Repository").cloned(),
+        groups: split_ws_or_none(map.get("Groups")),
+        required_by: split_ws_or_none(map.get("Required By")),
+        explicit: install_reason.contains("explicit"),
+    }
+}
 
-    Ok(PkgInfoLookup::Found(PkgInfo {
-        name: map.get("Name").cloned().unwrap_or_else(|| name.to_string()),
-        version,
-        repo,
-        groups,
-        required_by,
-        explicit,
-    }))
+/// What: Split full `pacman -Qi` output into package records.
+///
+/// Inputs:
+/// - `text`: Output of `pacman -Qi` without operands (`LC_ALL=C`).
+///
+/// Output:
+/// - One `PkgInfo` per record that has a `Name` field, in output order.
+///
+/// Details:
+/// - pacman separates records with a blank line. Records without `Name` are skipped.
+fn parse_pkg_info_records(text: &str) -> Vec<PkgInfo> {
+    let mut records = Vec::new();
+    let mut current = String::new();
+    for line in text.lines().chain(std::iter::once("")) {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                let map = parse_key_value_output(&current);
+                if map.contains_key("Name") {
+                    records.push(pkg_info_from_map(&map, ""));
+                }
+                current.clear();
+            }
+        } else {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    records
+}
+
+/// What: Load every installed package with one full `pacman -Qi`.
+///
+/// Inputs:
+/// - None.
+///
+/// Output:
+/// - `Some(map)` by package name, or `None` when pacman failed, timed out or was missing.
+///
+/// Details:
+/// - Uses the helper deadline (30 s) because the output covers the whole local database.
+/// - Failure is logged at `warn!`; the caller falls back to per-package queries.
+fn load_snapshot() -> Option<HashMap<String, Rc<PkgInfo>>> {
+    tracing::debug!("Running: pacman -Qi (full snapshot)");
+    let output = ToolCommand::pacman()
+        .args(["-Qi"])
+        .timeout(HELPER_TOOL_TIMEOUT)
+        .run();
+    let failure = match output {
+        Ok(output) if output.status.success() => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let records = parse_pkg_info_records(&text);
+            return Some(
+                records
+                    .into_iter()
+                    .map(|info| (info.name.clone(), Rc::new(info)))
+                    .collect(),
+            );
+        }
+        Ok(output) => format!(
+            "exit {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Err(e) => e.to_string(),
+    };
+    tracing::warn!(
+        "full pacman -Qi snapshot failed ({failure}); falling back to per-package queries"
+    );
+    None
+}
+
+/// What: Map package names to the sync repository pacman would install them from.
+///
+/// Inputs:
+/// - None.
+///
+/// Output:
+/// - `Some(name -> repo)` from `pacman -Sl`, or `None` when pacman cannot answer.
+///
+/// Details:
+/// - pacman lists repositories in pacman.conf order, so the first repository per name wins.
+/// - An installed package absent from the map is foreign (AUR or local).
+fn load_sync_repos() -> Option<HashMap<String, String>> {
+    tracing::debug!("Running: pacman -Sl");
+    let output = match ToolCommand::pacman().args(["-Sl"]).run() {
+        Ok(output) if output.status.success() => output,
+        Ok(output) => {
+            tracing::debug!(
+                "pacman -Sl failed ({:?}): {}; reverse dependents keep source Local",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::debug!("pacman -Sl could not run: {e}; reverse dependents keep source Local");
+            return None;
+        }
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut repos = HashMap::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        if let (Some(repo), Some(name)) = (fields.next(), fields.next()) {
+            repos
+                .entry(name.to_string())
+                .or_insert_with(|| repo.to_string());
+        }
+    }
+    Some(repos)
 }
 
 /// What: Parse pacman key-value output into a searchable map.
@@ -850,7 +1039,9 @@ mod tests {
     fn update_entry_tracks_root_relations_and_selection() {
         let targets = vec![pkg_ref("root"), pkg_ref("app")];
         let mut state = ReverseResolverState::new(&targets);
-        state.cache.insert("app".into(), pkg_info_stub("app"));
+        state
+            .cache
+            .insert("app".into(), Rc::new(pkg_info_stub("app")));
 
         state
             .update_entry("app", "root", "root", 1)
@@ -890,19 +1081,19 @@ mod tests {
         relation_b.record("parent_y", 2);
 
         let entry = AggregatedEntry {
-            info: PkgInfo {
+            info: Rc::new(PkgInfo {
                 name: "dep_alias".into(),
                 version: "3.1".into(),
                 repo: Some("core".into()),
                 groups: vec!["base".into()],
                 required_by: Vec::new(),
                 explicit: true,
-            },
+            }),
             per_root: HashMap::from([("root".into(), relation_a), ("other".into(), relation_b)]),
             selected_for_removal: true,
         };
 
-        let info = convert_entry("dep".into(), entry);
+        let info = convert_entry("dep".into(), entry, None);
         let DependencyStatus::Conflict { reason } = &info.status else {
             panic!("expected conflict status");
         };
@@ -1252,5 +1443,500 @@ mod pacman_tests {
 
         assert!(fetch_pkg_info("x").is_err());
         assert!(fetch_pkg_info("z").is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod snapshot_tests {
+    use super::*;
+    use crate::test_support::{FakeReply, FakeTools};
+    use crate::types::dependency::PackageSource;
+
+    /// Packages in the `chain20` fixture.
+    const CHAIN: usize = 20;
+
+    /// What: Official `PackageRef` for analyzer input.
+    ///
+    /// Inputs:
+    /// - `name`: Package name.
+    ///
+    /// Output:
+    /// - `PackageRef` in `extra`.
+    ///
+    /// Details:
+    /// - The analyzer reads only the name.
+    fn target(name: &str) -> PackageRef {
+        PackageRef {
+            name: name.into(),
+            version: "1-1".into(),
+            source: PackageSource::Official {
+                repo: "extra".into(),
+                arch: "x86_64".into(),
+            },
+        }
+    }
+
+    /// What: Name of chain package `i`.
+    ///
+    /// Inputs:
+    /// - `i`: Index.
+    ///
+    /// Output:
+    /// - `pNN`.
+    ///
+    /// Details:
+    /// - None.
+    fn chain_name(i: usize) -> String {
+        format!("p{i:02}")
+    }
+
+    /// What: `pacman -Qi` record for one package.
+    ///
+    /// Inputs:
+    /// - `name`: Package name.
+    /// - `required_by`: "Required By" value.
+    ///
+    /// Output:
+    /// - Record text without a trailing blank line.
+    ///
+    /// Details:
+    /// - `LC_ALL=C` pacman 7 layout.
+    fn record(name: &str, required_by: &str) -> String {
+        format!(
+            "Name            : {name}\nVersion         : 1-1\nGroups          : None\nRequired By     : {required_by}\nInstall Reason  : Installed as a dependency for another package\n"
+        )
+    }
+
+    /// What: Record of chain package `i` (`p(i)` is required by `p(i+1)`).
+    ///
+    /// Inputs:
+    /// - `i`: Index.
+    ///
+    /// Output:
+    /// - Record text.
+    ///
+    /// Details:
+    /// - `p19` has `Required By : None`.
+    fn chain_record(i: usize) -> String {
+        let required_by = if i + 1 < CHAIN {
+            chain_name(i + 1)
+        } else {
+            "None".to_string()
+        };
+        record(&chain_name(i), &required_by)
+    }
+
+    /// What: Full `pacman -Qi` output of the chain.
+    ///
+    /// Inputs:
+    /// - `skip`: Index to leave out, if any.
+    ///
+    /// Output:
+    /// - Records joined by blank lines.
+    ///
+    /// Details:
+    /// - pacman ends every record with a blank line.
+    fn chain_snapshot(skip: Option<usize>) -> String {
+        (0..CHAIN)
+            .filter(|i| Some(*i) != skip)
+            .map(|i| chain_record(i) + "\n")
+            .collect()
+    }
+
+    /// What: Install a fake pacman serving the chain.
+    ///
+    /// Inputs:
+    /// - `tools`: Fake-tool directory.
+    /// - `snapshot`: Reply to bare `-Qi`.
+    /// - `overrides`: Per-package replies replacing the chain record.
+    ///
+    /// Output:
+    /// - None.
+    ///
+    /// Details:
+    /// - `-Sl` falls through to the fallback failure (sync repos unknown).
+    fn install_chain(tools: &FakeTools, snapshot: FakeReply, overrides: &[(&str, FakeReply)]) {
+        let mut replies: Vec<(String, FakeReply)> = (0..CHAIN)
+            .map(|i| {
+                let name = chain_name(i);
+                let reply = overrides
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map_or_else(|| FakeReply::ok(&chain_record(i)), |(_, r)| r.clone());
+                (format!("-Qi {name}"), reply)
+            })
+            .collect();
+        replies.push(("-Qi".to_string(), snapshot));
+        let borrowed: Vec<(&str, FakeReply)> = replies
+            .iter()
+            .map(|(k, r)| (k.as_str(), r.clone()))
+            .collect();
+        tools.canned(
+            "pacman",
+            &borrowed,
+            &FakeReply::fail(1, "error: unexpected call\n"),
+        );
+    }
+
+    /// What: Split pacman invocations into per-package and bare `-Qi` counts.
+    ///
+    /// Inputs:
+    /// - `tools`: Fake-tool directory.
+    ///
+    /// Output:
+    /// - `(per_package, bare)`.
+    ///
+    /// Details:
+    /// - None.
+    fn qi_counts(tools: &FakeTools) -> (usize, usize) {
+        let calls = tools.invocations("pacman");
+        let per_package = calls
+            .iter()
+            .filter(|c| c.len() == 3 && c[0] == "-Qi" && c[1] == "--")
+            .count();
+        let bare = calls
+            .iter()
+            .filter(|c| *c == &vec!["-Qi".to_string()])
+            .count();
+        (per_package, bare)
+    }
+
+    /// What: Assert the expected chain report for root `p00`.
+    ///
+    /// Inputs:
+    /// - `report`: Analyzer report.
+    /// - `dependents`: Expected dependent count.
+    ///
+    /// Output:
+    /// - Panics on mismatch.
+    ///
+    /// Details:
+    /// - Expected values derived by hand from the chain: one direct dependent (`p01`), the
+    ///   rest transitive.
+    fn assert_chain_report(report: &ReverseDependencyReport, dependents: usize) {
+        let names: Vec<&str> = report.dependents.iter().map(|d| d.name.as_str()).collect();
+        let expected: Vec<String> = (1..=dependents).map(chain_name).collect();
+        assert_eq!(names, expected);
+        let summary = report
+            .summaries
+            .iter()
+            .find(|s| s.package == "p00")
+            .expect("p00 summary");
+        assert_eq!(summary.direct_dependents, 1);
+        assert_eq!(summary.transitive_dependents, dependents - 1);
+        assert_eq!(summary.total_dependents, dependents);
+    }
+
+    /// What: T-AST15-1, a large walk loads one snapshot after 8 per-package lookups.
+    ///
+    /// Inputs:
+    /// - chain20, root `p00`.
+    ///
+    /// Output:
+    /// - Same report as per-package; 8 `-Qi -- pNN` calls and one bare `-Qi`.
+    ///
+    /// Details:
+    /// - Before AST-15: 20 per-package calls.
+    #[test]
+    fn analyze_uses_one_snapshot_for_large_walk() {
+        let tools = FakeTools::new();
+        install_chain(&tools, FakeReply::ok(&chain_snapshot(None)), &[]);
+        let _path = tools.isolate_path();
+        let report = ReverseDependencyAnalyzer::new()
+            .analyze(&[target("p00")])
+            .expect("analyze");
+        assert_chain_report(&report, 19);
+        assert_eq!(qi_counts(&tools), (8, 1));
+    }
+
+    /// What: T-AST15-2, a small walk spawns no snapshot.
+    ///
+    /// Inputs:
+    /// - chain20, root `p17`.
+    ///
+    /// Output:
+    /// - 2 dependents, 3 per-package calls, no bare `-Qi`.
+    ///
+    /// Details:
+    /// - None.
+    #[test]
+    fn analyze_small_walk_spawns_no_snapshot() {
+        let tools = FakeTools::new();
+        install_chain(&tools, FakeReply::ok(&chain_snapshot(None)), &[]);
+        let _path = tools.isolate_path();
+        let report = ReverseDependencyAnalyzer::new()
+            .analyze(&[target("p17")])
+            .expect("analyze");
+        assert_eq!(report.dependents.len(), 2);
+        assert_eq!(qi_counts(&tools), (3, 0));
+    }
+
+    /// What: T-AST15-3, a failed snapshot falls back to per-package queries.
+    ///
+    /// Inputs:
+    /// - chain20, bare `-Qi` fails.
+    ///
+    /// Output:
+    /// - Same report; 20 per-package calls plus one snapshot attempt.
+    ///
+    /// Details:
+    /// - The snapshot is not retried within one analysis.
+    #[test]
+    fn snapshot_failure_falls_back_per_package() {
+        let tools = FakeTools::new();
+        install_chain(&tools, FakeReply::fail(1, "error: simulated\n"), &[]);
+        let _path = tools.isolate_path();
+        let report = ReverseDependencyAnalyzer::new()
+            .analyze(&[target("p00")])
+            .expect("analyze");
+        assert_chain_report(&report, 19);
+        assert_eq!(qi_counts(&tools), (20, 1));
+    }
+
+    /// What: T-AST15-4, a name missing from a loaded snapshot is "not installed".
+    ///
+    /// Inputs:
+    /// - chain20 without `p19` in the snapshot; `-Qi p19` answers not-found.
+    ///
+    /// Output:
+    /// - `Ok` with 18 dependents.
+    ///
+    /// Details:
+    /// - Wave 3 `NotFound` classification is kept.
+    #[test]
+    fn snapshot_absent_name_is_not_found() {
+        let tools = FakeTools::new();
+        install_chain(
+            &tools,
+            FakeReply::ok(&chain_snapshot(Some(19))),
+            &[(
+                "p19",
+                FakeReply::fail(1, "error: package 'p19' was not found\n"),
+            )],
+        );
+        let _path = tools.isolate_path();
+        let report = ReverseDependencyAnalyzer::new()
+            .analyze(&[target("p00")])
+            .expect("analyze");
+        assert_eq!(report.dependents.len(), 18);
+    }
+
+    /// What: T-AST15-5, a per-package failure after a failed snapshot is `Err` (D3).
+    ///
+    /// Inputs:
+    /// - chain20, snapshot fails, `-Qi p12` fails with a database error.
+    ///
+    /// Output:
+    /// - `Err`.
+    ///
+    /// Details:
+    /// - None.
+    #[test]
+    fn per_package_failure_after_failed_snapshot_is_err() {
+        let tools = FakeTools::new();
+        install_chain(
+            &tools,
+            FakeReply::fail(1, "error: simulated\n"),
+            &[(
+                "p12",
+                FakeReply::fail(1, "error: could not open database\n"),
+            )],
+        );
+        let _path = tools.isolate_path();
+        let result = ReverseDependencyAnalyzer::new().analyze(&[target("p00")]);
+        assert!(result.is_err(), "expected Err, got {result:?}");
+    }
+
+    /// What: Install a fake pacman for root `root` with leaf dependents and a `-Sl` reply.
+    ///
+    /// Inputs:
+    /// - `tools`: Fake-tool directory.
+    /// - `root`: Root package.
+    /// - `dependents`: Leaf dependents of the root.
+    /// - `sync_list`: Reply to `pacman -Sl`.
+    ///
+    /// Output:
+    /// - None.
+    ///
+    /// Details:
+    /// - None.
+    fn install_origin(tools: &FakeTools, root: &str, dependents: &[&str], sync_list: FakeReply) {
+        let mut replies: Vec<(String, FakeReply)> = vec![(
+            format!("-Qi {root}"),
+            FakeReply::ok(&record(root, &dependents.join(" "))),
+        )];
+        for dependent in dependents {
+            replies.push((
+                format!("-Qi {dependent}"),
+                FakeReply::ok(&record(dependent, "None")),
+            ));
+        }
+        replies.push(("-Sl".to_string(), sync_list));
+        let borrowed: Vec<(&str, FakeReply)> = replies
+            .iter()
+            .map(|(k, r)| (k.as_str(), r.clone()))
+            .collect();
+        tools.canned(
+            "pacman",
+            &borrowed,
+            &FakeReply::fail(1, "error: unexpected call\n"),
+        );
+    }
+
+    /// What: `(source, is_core)` of a named dependent in a report.
+    ///
+    /// Inputs:
+    /// - `report`: Analyzer report.
+    /// - `name`: Dependent name.
+    ///
+    /// Output:
+    /// - Source and `is_core`.
+    ///
+    /// Details:
+    /// - Panics when absent.
+    fn origin(report: &ReverseDependencyReport, name: &str) -> (DependencySource, bool) {
+        let dep = report
+            .dependents
+            .iter()
+            .find(|d| d.name == name)
+            .expect("dependent present");
+        (dep.source.clone(), dep.is_core)
+    }
+
+    /// What: `parse_pkg_info_records` splits the 20-record chain snapshot.
+    ///
+    /// Inputs:
+    /// - Full chain20 snapshot text.
+    ///
+    /// Output:
+    /// - 20 records with matching names and `Required By` lists.
+    ///
+    /// Details:
+    /// - New-helper unit test; a record without `Name` is skipped.
+    #[test]
+    fn parse_pkg_info_records_splits_chain() {
+        let text = chain_snapshot(None) + "Version : 1\n";
+        let records = parse_pkg_info_records(&text);
+        assert_eq!(records.len(), CHAIN);
+        for (i, info) in records.iter().enumerate() {
+            assert_eq!(info.name, chain_name(i));
+            let expected: Vec<String> = if i + 1 < CHAIN {
+                vec![chain_name(i + 1)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(info.required_by, expected);
+            assert!(!info.explicit);
+        }
+    }
+
+    /// What: T-AST18-4, dependents carry their sync repository; foreign ones are `Local`.
+    ///
+    /// Inputs:
+    /// - Root `glibc` required by `aurpkg vim bash`; `-Sl` lists glibc/bash in core, vim in extra.
+    ///
+    /// Output:
+    /// - `aurpkg` Local/false, `bash` core/true, `vim` extra/false.
+    ///
+    /// Details:
+    /// - Before AST-18 every dependent was Local with `is_core == false`.
+    #[test]
+    fn reverse_dependents_use_sync_repository() {
+        let tools = FakeTools::new();
+        install_origin(
+            &tools,
+            "glibc",
+            &["aurpkg", "vim", "bash"],
+            FakeReply::ok(
+                "core glibc 2.44-1 [installed]\ncore bash 5.3-1 [installed]\nextra vim 9.1-1 [installed]\n",
+            ),
+        );
+        let _path = tools.isolate_path();
+        let report = ReverseDependencyAnalyzer::new()
+            .analyze(&[target("glibc")])
+            .expect("analyze");
+        assert_eq!(origin(&report, "aurpkg"), (DependencySource::Local, false));
+        assert_eq!(
+            origin(&report, "bash"),
+            (
+                DependencySource::Official {
+                    repo: "core".into()
+                },
+                true
+            )
+        );
+        assert_eq!(
+            origin(&report, "vim"),
+            (
+                DependencySource::Official {
+                    repo: "extra".into()
+                },
+                false
+            )
+        );
+    }
+
+    /// What: T-AST18-5, the first repository in `-Sl` order wins.
+    ///
+    /// Inputs:
+    /// - `-Sl` lists `endeavouros dracut` before `extra dracut`.
+    ///
+    /// Output:
+    /// - `dracut` is `Official { repo: "endeavouros" }`.
+    ///
+    /// Details:
+    /// - pacman prints repositories in pacman.conf order.
+    #[test]
+    fn reverse_duplicate_repo_takes_first() {
+        let tools = FakeTools::new();
+        install_origin(
+            &tools,
+            "systemd",
+            &["dracut"],
+            FakeReply::ok(
+                "core systemd 258-1 [installed]\nendeavouros dracut 107-1 [installed]\nextra dracut 107-2\n",
+            ),
+        );
+        let _path = tools.isolate_path();
+        let report = ReverseDependencyAnalyzer::new()
+            .analyze(&[target("systemd")])
+            .expect("analyze");
+        assert_eq!(
+            origin(&report, "dracut"),
+            (
+                DependencySource::Official {
+                    repo: "endeavouros".into()
+                },
+                false
+            )
+        );
+    }
+
+    /// What: T-AST18-6, a failing `-Sl` leaves every dependent `Local`.
+    ///
+    /// Inputs:
+    /// - `-Sl` fails.
+    ///
+    /// Output:
+    /// - `Ok`; all dependents Local/false.
+    ///
+    /// Details:
+    /// - Pins the degradation path.
+    #[test]
+    fn reverse_sync_list_failure_is_local() {
+        let tools = FakeTools::new();
+        install_origin(
+            &tools,
+            "glibc",
+            &["vim", "bash"],
+            FakeReply::fail(1, "error: failed to initialize alpm library\n"),
+        );
+        let _path = tools.isolate_path();
+        let report = ReverseDependencyAnalyzer::new()
+            .analyze(&[target("glibc")])
+            .expect("analyze");
+        for name in ["vim", "bash"] {
+            assert_eq!(origin(&report, name), (DependencySource::Local, false));
+        }
     }
 }

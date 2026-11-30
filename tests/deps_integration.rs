@@ -1111,7 +1111,7 @@ mod operand_tests {
             &tools,
             "pacman",
             &[(
-                "-Qi foo",
+                "-Si foo",
                 FakeReply::ok(&info_block("foo", "extra", "None")),
             )],
         );
@@ -1134,9 +1134,10 @@ mod operand_tests {
                 false
             )
         );
+        // AST-18 (wave 5): installed packages are classified through the sync databases.
         assert_eq!(
             tools.invocations("pacman"),
-            vec![argv(&["-Qi", "--", "foo"])]
+            vec![argv(&["-Si", "--", "foo"])]
         );
     }
 

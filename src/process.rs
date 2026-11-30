@@ -376,6 +376,26 @@ impl ToolCommand {
         self
     }
 
+    /// What: Replace the deadline.
+    ///
+    /// Inputs:
+    /// - `timeout`: New deadline.
+    ///
+    /// Output:
+    /// - Updated command.
+    ///
+    /// Details:
+    /// - The test override still takes precedence in test builds.
+    #[cfg_attr(
+        not(feature = "deps"),
+        allow(dead_code, reason = "only the deps feature uses it")
+    )]
+    #[must_use]
+    pub const fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
     /// What: Send stderr to the null device instead of capturing it.
     ///
     /// Inputs:
