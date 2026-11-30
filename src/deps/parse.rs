@@ -18,14 +18,6 @@ const NONE_LABELS: &[&str] = &["None"];
 /// Labels that indicate the "Conflicts With" field in pacman output.
 const CONFLICTS_LABELS: &[&str] = &["Conflicts With"];
 
-/// Common English words to filter out from dependency parsing.
-/// These are not valid package names and appear in description text.
-const COMMON_WORDS: &[&str] = &[
-    "for", "to", "with", "is", "that", "using", "usually", "bundled", "bindings", "tooling", "the",
-    "and", "or", "in", "on", "at", "by", "from", "as", "if", "when", "where", "which", "what",
-    "how", "why",
-];
-
 /// What: Split a dependency specification into name and version requirement.
 ///
 /// Inputs:
@@ -66,23 +58,22 @@ pub fn parse_dep_spec(spec: &str) -> DependencySpec {
     DependencySpec::new(spec.trim())
 }
 
-/// What: Check if a token looks like a valid package name.
+/// What: Check if a token is a dependency with valid pacman package-name syntax.
 ///
 /// Inputs:
-/// - `token`: A whitespace-separated token from pacman output.
+/// - `token`: A whitespace-separated token from pacman output, such as `python>=3.12`.
 ///
 /// Output:
-/// - Returns `true` if token appears to be a valid package name.
+/// - Returns `true` if the token's name is a valid package name.
 ///
 /// Details:
-/// - Filters out .so files (virtual packages)
-/// - Filters out common English words
-/// - Filters out tokens shorter than 2 characters
-/// - Filters out tokens starting with non-alphanumeric (except - and _)
-/// - Filters out tokens ending with colons
-/// - Requires at least one alphanumeric character
+/// - Filters out .so files (virtual packages).
+/// - The name (text before any version operator) must be non-empty, ASCII, use only
+///   `A-Z a-z 0-9 @ . _ + -`, and not start with `-` or `.`, as in makepkg's
+///   `lint_one_pkgname`. Real short names such as `r`, `at` and `which` are accepted.
+/// - When an operator is present, the version after it must be non-empty.
 fn is_valid_package_token(token: &str) -> bool {
-    if token.is_empty() || token.len() < 2 {
+    if token.is_empty() {
         return false;
     }
 
@@ -96,26 +87,54 @@ fn is_valid_package_token(token: &str) -> bool {
         }
     }
 
-    // Filter out common words
-    if COMMON_WORDS.contains(&lower.as_str()) {
+    let spec = parse_dep_spec(token);
+    if !spec.version_req.is_empty()
+        && spec
+            .version_req
+            .trim_start_matches(['<', '>', '='])
+            .is_empty()
+    {
         return false;
     }
+    is_valid_package_name(&spec.name)
+}
 
-    // Check first character
-    let Some(first_char) = token.chars().next() else {
-        return false;
-    };
-    if !first_char.is_alphanumeric() && first_char != '-' && first_char != '_' {
-        return false;
-    }
+/// What: Check pacman package-name syntax.
+///
+/// Inputs:
+/// - `name`: Package name without a version requirement.
+///
+/// Output:
+/// - `true` when the name is non-empty, uses only `A-Z a-z 0-9 @ . _ + -` and does not start
+///   with `-` or `.`.
+///
+/// Details:
+/// - Reference: makepkg `lint_pkgbuild/pkgname.sh` (`lint_one_pkgname`).
+fn is_valid_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['-', '.'])
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"@._+-".contains(&byte))
+}
 
-    // Filter out tokens ending with colons
-    if token.ends_with(':') {
-        return false;
-    }
-
-    // Must contain at least one alphanumeric character
-    token.chars().any(char::is_alphanumeric)
+/// What: Value of a pacman info field when the line is that field.
+///
+/// Inputs:
+/// - `line`: One line of `pacman -Si`/`-Qi` output.
+/// - `label`: Field label such as `Depends On`.
+///
+/// Output:
+/// - The trimmed text after `:`, or `None` when the line is not the field.
+///
+/// Details:
+/// - The line must start with `label`, followed by optional spaces or tabs and `:`. A label
+///   mentioned elsewhere, such as in a `Description`, does not match.
+fn field_value<'a>(line: &'a str, label: &str) -> Option<&'a str> {
+    line.strip_prefix(label)?
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix(':')
+        .map(str::trim)
 }
 
 /// What: Collect continuation lines for a pacman -Si field.
@@ -167,11 +186,11 @@ fn collect_continuation_lines(lines: &[&str], start_index: usize, field_value: &
 /// - Returns vector of dependency specification strings (without .so virtual packages).
 ///
 /// Details:
-/// - Scans for lines starting with "Depends On"
+/// - Scans for the line starting with "Depends On", optional spaces and `:`
 /// - Handles multi-line dependencies (continuation lines are indented)
 /// - Splits dependencies on whitespace
 /// - Filters out .so virtual packages
-/// - Filters out common words and invalid tokens
+/// - Filters out tokens without valid pacman package-name syntax
 /// - Deduplicates dependencies (returns unique list)
 /// - Returns empty vector if no dependencies or "None"
 ///
@@ -193,14 +212,10 @@ pub fn parse_pacman_si_deps(text: &str) -> Vec<String> {
     let lines: Vec<&str> = text.lines().collect();
 
     for (i, line) in lines.iter().enumerate() {
-        // Check if line starts with any known "Depends On" label
-        let is_depends_line = DEPENDS_LABELS.iter().any(|label| line.starts_with(label))
-            || (line.contains("Depends") && line.contains("On"));
-
-        if is_depends_line && let Some(colon_pos) = line.find(':') {
-            // Start with text after colon on the "Depends On" line
-            let initial_value = line[colon_pos + 1..].trim();
-
+        if let Some(initial_value) = DEPENDS_LABELS
+            .iter()
+            .find_map(|label| field_value(line, label))
+        {
             // Collect continuation lines (indented lines without field names)
             let deps_str = collect_continuation_lines(&lines, i, initial_value);
 
@@ -243,7 +258,7 @@ pub fn parse_pacman_si_deps(text: &str) -> Vec<String> {
 /// - Returns vector of package names that conflict (without version constraints).
 ///
 /// Details:
-/// - Scans for lines starting with "Conflicts With"
+/// - Scans for the line starting with "Conflicts With", optional spaces and `:`
 /// - Handles multi-line conflicts (continuation lines are indented)
 /// - Splits conflicts on whitespace
 /// - Removes version constraints from package names
@@ -288,14 +303,10 @@ pub fn parse_pacman_si_conflicts(text: &str) -> Vec<String> {
 fn conflicts_field_value(text: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     for (i, line) in lines.iter().enumerate() {
-        // Check if line starts with any known "Conflicts With" label
-        let is_conflicts_line = CONFLICTS_LABELS.iter().any(|label| line.starts_with(label))
-            || (line.contains("Conflicts") && line.contains("With"));
-
-        if is_conflicts_line && let Some(colon_pos) = line.find(':') {
-            // Start with text after colon on the "Conflicts With" line
-            let initial_value = line[colon_pos + 1..].trim();
-
+        if let Some(initial_value) = CONFLICTS_LABELS
+            .iter()
+            .find_map(|label| field_value(line, label))
+        {
             // Collect continuation lines (indented lines without field names)
             let conflicts_str = collect_continuation_lines(&lines, i, initial_value);
 
@@ -450,17 +461,100 @@ mod tests {
         assert!(!is_valid_package_token("libfoo.so=0-64"));
     }
 
+    /// What: Real package names that are also English words or one letter are kept.
+    ///
+    /// Inputs:
+    /// - `which`, `at`, `r`, `for`.
+    ///
+    /// Output:
+    /// - All valid.
+    ///
+    /// Details:
+    /// - Reference: makepkg `lint_one_pkgname` accepts them; `extra/r`, `extra/at` and
+    ///   `core/which` exist.
     #[test]
-    fn is_valid_package_token_common_words() {
-        assert!(!is_valid_package_token("for"));
-        assert!(!is_valid_package_token("with"));
-        assert!(!is_valid_package_token("the"));
+    fn is_valid_package_token_accepts_real_short_names() {
+        assert!(is_valid_package_token("which"));
+        assert!(is_valid_package_token("at"));
+        assert!(is_valid_package_token("r"));
+        assert!(is_valid_package_token("for"));
     }
 
+    /// What: Empty tokens are invalid; a one-letter name is valid.
+    ///
+    /// Inputs:
+    /// - `""`, `"a"`.
+    ///
+    /// Output:
+    /// - `false`, `true`.
+    ///
+    /// Details:
+    /// - makepkg `lint_one_pkgname` has no minimum length beyond non-empty.
     #[test]
     fn is_valid_package_token_short() {
-        assert!(!is_valid_package_token("a"));
+        assert!(is_valid_package_token("a"));
         assert!(!is_valid_package_token(""));
+    }
+
+    /// What: Real short names on a `Depends On` line are kept.
+    ///
+    /// Inputs:
+    /// - `Depends On      : which glibc at r`.
+    ///
+    /// Output:
+    /// - `[which, glibc, at, r]`.
+    ///
+    /// Details:
+    /// - AST-20 reproduction; pacman's own field (`pacman -Si r` is `extra/r`).
+    #[test]
+    fn ast20_real_names_kept() {
+        assert_eq!(
+            parse_pacman_si_deps("Depends On      : which glibc at r\n"),
+            vec!["which", "glibc", "at", "r"]
+        );
+    }
+
+    /// What: A `Description` line mentioning "Depends On" is not the field.
+    ///
+    /// Inputs:
+    /// - `Description     : Depends On nothing` then `Depends On      : glibc`.
+    ///
+    /// Output:
+    /// - `[glibc]`.
+    ///
+    /// Details:
+    /// - AST-20 control: the label must start the line.
+    #[test]
+    fn ast20_description_line_is_not_the_field() {
+        assert_eq!(
+            parse_pacman_si_deps("Description     : Depends On nothing\nDepends On      : glibc\n"),
+            vec!["glibc"]
+        );
+        assert_eq!(
+            parse_pacman_si_conflicts(
+                "Description     : Conflicts With nothing\nConflicts With  : vi\n"
+            ),
+            vec!["vi"]
+        );
+    }
+
+    /// What: Tokens that break pacman's name syntax are dropped.
+    ///
+    /// Inputs:
+    /// - `-x .y café ok>=1 bad>= libfoo.so`.
+    ///
+    /// Output:
+    /// - `[ok>=1]`.
+    ///
+    /// Details:
+    /// - AST-20 reproduction; makepkg `lint_one_pkgname` (no leading `-`/`.`, ASCII
+    ///   `[A-Za-z0-9@._+-]`) plus a non-empty version after an operator.
+    #[test]
+    fn ast20_invalid_syntax_dropped() {
+        assert_eq!(
+            parse_pacman_si_deps("Depends On      : -x .y caf\u{e9} ok>=1 bad>= libfoo.so\n"),
+            vec!["ok>=1"]
+        );
     }
 
     #[test]
