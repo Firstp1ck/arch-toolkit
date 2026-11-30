@@ -4,8 +4,10 @@
 //! dependency status, and handle batch operations for efficient dependency resolution.
 
 use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
-use crate::deps::graph::{DependencyMetadataProvider, resolve_dependency_graph};
-use crate::deps::parse::{parse_dep_spec, parse_pacman_si_conflicts, parse_pacman_si_deps};
+use crate::deps::graph::{
+    DependencyMetadataProvider, intersect_requirement, resolve_dependency_graph,
+};
+use crate::deps::parse::{parse_dep_spec, parse_pacman_si_conflict_specs, parse_pacman_si_deps};
 use crate::deps::pkgbuild::parse_pkgbuild_deps;
 use crate::deps::query::{
     get_available_full_version, get_installed_full_version, get_installed_packages,
@@ -16,10 +18,10 @@ use crate::deps::source::{determine_dependency_source, is_system_package};
 use crate::deps::version::version_satisfies;
 use crate::error::Result;
 use crate::types::dependency::{
-    Dependency, DependencyGraphConfig, DependencyGraphResolution, DependencySource,
-    DependencyStatus, PackageRef, PackageSource, ResolverConfig,
+    Dependency, DependencyConstraintRange, DependencyGraphConfig, DependencyGraphResolution,
+    DependencySource, DependencyStatus, PackageRef, PackageSource, ResolverConfig,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::process::{Command, Stdio};
 
@@ -762,7 +764,30 @@ fn resolve_package_deps<S: BuildHasher>(
 /// );
 /// println!("Found {} conflicts", conflicts.len());
 /// ```
+// Keep the 0.3.0 signature: adding `#[must_use]` would emit new warnings downstream.
+#[allow(clippy::must_use_candidate)]
 pub fn fetch_package_conflicts(name: &str, source: &PackageSource) -> Vec<String> {
+    let mut seen = HashSet::new();
+    fetch_package_conflict_specs(name, source)
+        .into_iter()
+        .map(|spec| parse_dep_spec(&spec).name)
+        .filter(|conflict| seen.insert(conflict.clone()))
+        .collect()
+}
+
+/// What: Fetch full conflict specs (with version constraints) for a package.
+///
+/// Inputs:
+/// - `name`: Package identifier.
+/// - `source`: Official repository (including `local`) or AUR.
+///
+/// Output:
+/// - Specs such as `foo<1` or `bar`; empty on error or when the name starts with `-`.
+///
+/// Details:
+/// - Same queries as [`fetch_package_conflicts`] (`pacman -Qi`/`-Si`, `paru`/`yay -Si`, all
+///   with `--`); the public function maps these specs to names.
+fn fetch_package_conflict_specs(name: &str, source: &PackageSource) -> Vec<String> {
     if is_option_like(name) {
         tracing::debug!(
             "Skipping conflict query for {}: operand starts with '-'",
@@ -786,7 +811,7 @@ pub fn fetch_package_conflicts(name: &str, source: &PackageSource) -> Vec<String
                     && output.status.success()
                 {
                     let text = String::from_utf8_lossy(&output.stdout);
-                    return parse_pacman_si_conflicts(&text);
+                    return parse_pacman_si_conflict_specs(&text);
                 }
                 return Vec::new();
             }
@@ -804,7 +829,7 @@ pub fn fetch_package_conflicts(name: &str, source: &PackageSource) -> Vec<String
                 && output.status.success()
             {
                 let text = String::from_utf8_lossy(&output.stdout);
-                return parse_pacman_si_conflicts(&text);
+                return parse_pacman_si_conflict_specs(&text);
             }
         }
         PackageSource::Aur => {
@@ -825,7 +850,7 @@ pub fn fetch_package_conflicts(name: &str, source: &PackageSource) -> Vec<String
                     && output.status.success()
                 {
                     let text = String::from_utf8_lossy(&output.stdout);
-                    let conflicts = parse_pacman_si_conflicts(&text);
+                    let conflicts = parse_pacman_si_conflict_specs(&text);
                     if !conflicts.is_empty() {
                         return conflicts;
                     }
@@ -845,7 +870,7 @@ pub fn fetch_package_conflicts(name: &str, source: &PackageSource) -> Vec<String
                     && output.status.success()
                 {
                     let text = String::from_utf8_lossy(&output.stdout);
-                    let conflicts = parse_pacman_si_conflicts(&text);
+                    let conflicts = parse_pacman_si_conflict_specs(&text);
                     if !conflicts.is_empty() {
                         return conflicts;
                     }
@@ -879,6 +904,223 @@ pub fn fetch_package_conflicts(name: &str, source: &PackageSource) -> Vec<String
 /// - Priority order: Conflict (0) < Missing (1) < `ToInstall` (2) < `ToUpgrade` (3) < Installed (4).
 const fn dependency_priority(status: &DependencyStatus) -> u8 {
     status.priority()
+}
+
+/// What: Whether a parsed conflict applies to an installed package or a root of the transaction.
+///
+/// Inputs:
+/// - `conflict_name`: Package name from the conflict spec.
+/// - `conflict_req`: Version constraint from the spec (`<1`), or empty.
+/// - `installed`: Names of installed packages.
+/// - `roots`: Packages being resolved.
+///
+/// Output:
+/// - `true` when the conflict holds for an installed package or a root.
+///
+/// Details:
+/// - Installed: an unknown installed version counts as conflicting (conservative).
+/// - Root: an empty `PackageRef.version` counts as conflicting (conservative).
+/// - Unversioned conflicts behave as in 0.3.0.
+fn conflict_applies<S: BuildHasher>(
+    conflict_name: &str,
+    conflict_req: &str,
+    installed: &HashSet<String, S>,
+    roots: &[PackageRef],
+) -> bool {
+    let installed_hit = installed.contains(conflict_name)
+        && (conflict_req.is_empty()
+            || get_installed_full_version(conflict_name)
+                .ok()
+                .is_none_or(|version| version_satisfies(&version, conflict_req)));
+    installed_hit
+        || roots.iter().any(|root| {
+            root.name == conflict_name
+                && (conflict_req.is_empty()
+                    || root.version.is_empty()
+                    || version_satisfies(&root.version, conflict_req))
+        })
+}
+
+/// What: Record conflicts declared by the root packages.
+///
+/// Inputs:
+/// - `packages`: Root packages.
+/// - `installed`, `provided`, `upgradable`: Host sets passed to `merge_dependency`.
+/// - `deps`: Dependency map to update.
+/// - `conflicts`: Conflicting names, appended in first-seen order.
+///
+/// Output:
+/// - Adds a `Conflict { "Conflicts with <root>" }` entry for every applying conflict.
+///
+/// Details:
+/// - Uses the conflict specs from `pacman -Si` so versioned conflicts (`foo<1`) are checked
+///   through [`conflict_applies`].
+fn record_root_conflicts<S: BuildHasher>(
+    packages: &[PackageRef],
+    installed: &HashSet<String, S>,
+    provided: &HashSet<String, S>,
+    upgradable: &HashSet<String, S>,
+    deps: &mut HashMap<String, Dependency>,
+    conflicts: &mut Vec<String>,
+) {
+    for package in packages {
+        for spec in fetch_package_conflict_specs(&package.name, &package.source) {
+            let parsed = parse_dep_spec(&spec);
+            if !conflict_applies(&parsed.name, &parsed.version_req, installed, packages) {
+                continue;
+            }
+            if !conflicts.contains(&parsed.name) {
+                conflicts.push(parsed.name.clone());
+            }
+            let dep = Dependency {
+                name: parsed.name,
+                version_req: String::new(),
+                status: DependencyStatus::Conflict {
+                    reason: format!("Conflicts with {}", package.name),
+                },
+                source: DependencySource::Local,
+                required_by: vec![package.name.clone()],
+                depends_on: Vec::new(),
+                is_core: false,
+                is_system: false,
+            };
+            merge_dependency(&dep, &package.name, installed, provided, upgradable, deps);
+        }
+    }
+}
+
+/// What: Strip the pkgrel from a requirement, keeping its operator.
+///
+/// Inputs:
+/// - `requirement`: Operator and version, such as `>=1.0-2`.
+///
+/// Output:
+/// - The release-less requirement (`>=1.0`); unchanged when there is no pkgrel.
+///
+/// Details:
+/// - The pkgrel follows the last `-` of the version, as in libalpm `parseEVR`.
+fn release_less_requirement(requirement: &str) -> String {
+    let version_start = requirement
+        .find(|c: char| !matches!(c, '<' | '>' | '='))
+        .unwrap_or(requirement.len());
+    let (operator, version) = requirement.split_at(version_start);
+    version.rsplit_once('-').map_or_else(
+        || requirement.to_string(),
+        |(pkgver, _)| format!("{operator}{pkgver}"),
+    )
+}
+
+/// What: Whether a set of requirements has a common satisfying version.
+///
+/// Inputs:
+/// - `requirements`: Operator-and-version requirements.
+///
+/// Output:
+/// - `true` when the folded interval is non-empty.
+///
+/// Details:
+/// - Uses the graph interval algebra (`intersect_requirement`).
+fn requirements_compatible<'a>(requirements: impl IntoIterator<Item = &'a str>) -> bool {
+    requirements
+        .into_iter()
+        .try_fold(
+            DependencyConstraintRange::default(),
+            |range, requirement| intersect_requirement(&range, requirement),
+        )
+        .is_some()
+}
+
+/// What: Describe the requirements on one dependency when they contradict each other.
+///
+/// Inputs:
+/// - `name`: Dependency name (for diagnostics).
+/// - `requirements`: `(version_req, parent)` pairs collected during resolution.
+///
+/// Output:
+/// - `Some(">=2 (r1), <2 (r2)")` when no version satisfies all of them; `None` otherwise.
+///
+/// Details:
+/// - Malformed requirements are skipped (debug log) so garbage cannot create a conflict.
+/// - Pairs are sorted by parent, then requirement, so the answer and text do not depend on
+///   input order.
+/// - The full fold being empty is not enough: a release-less provide (`bar=1.0`) satisfies
+///   `>=1.0-2` and `<=1.0-1` at once, so the release-less projection must be empty too.
+fn incompatible_requirement_list(name: &str, requirements: &[(String, String)]) -> Option<String> {
+    let mut usable: Vec<&(String, String)> = requirements
+        .iter()
+        .filter(|(requirement, parent)| {
+            let well_formed =
+                intersect_requirement(&DependencyConstraintRange::default(), requirement).is_some();
+            if !well_formed {
+                tracing::debug!(
+                    dependency = name,
+                    parent = parent.as_str(),
+                    requirement = requirement.as_str(),
+                    "skipping malformed version requirement"
+                );
+            }
+            well_formed
+        })
+        .collect();
+    usable.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    usable.dedup();
+    let distinct: HashSet<&str> = usable
+        .iter()
+        .map(|(requirement, _)| requirement.as_str())
+        .collect();
+    if distinct.len() < 2 || requirements_compatible(usable.iter().map(|(r, _)| r.as_str())) {
+        return None;
+    }
+    let projected: Vec<String> = usable
+        .iter()
+        .map(|(requirement, _)| release_less_requirement(requirement))
+        .collect();
+    if requirements_compatible(projected.iter().map(String::as_str)) {
+        return None;
+    }
+    Some(
+        usable
+            .iter()
+            .map(|(requirement, parent)| format!("{requirement} ({parent})"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+/// What: Mark dependencies whose requirements from different parents contradict each other.
+///
+/// Inputs:
+/// - `deps`: Merged dependency map.
+/// - `requirements`: Dependency name → `(version_req, parent)` pairs.
+/// - `conflicts`: Conflicting names; contradicted dependencies are appended if absent.
+///
+/// Output:
+/// - Sets `Conflict { "Incompatible version requirements: ..." }` on contradicted entries that
+///   are not already a conflict.
+///
+/// Details:
+/// - `BTreeMap` iteration keeps `conflicts` deterministic. `version_req` stays as merged.
+fn mark_incompatible_requirements(
+    deps: &mut HashMap<String, Dependency>,
+    requirements: &BTreeMap<String, Vec<(String, String)>>,
+    conflicts: &mut Vec<String>,
+) {
+    for (name, pairs) in requirements {
+        let Some(list) = incompatible_requirement_list(name, pairs) else {
+            continue;
+        };
+        let Some(entry) = deps.get_mut(name) else {
+            continue;
+        };
+        if !matches!(entry.status, DependencyStatus::Conflict { .. }) {
+            entry.status = DependencyStatus::Conflict {
+                reason: format!("Incompatible version requirements: {list}"),
+            };
+        }
+        if !conflicts.contains(name) {
+            conflicts.push(name.clone());
+        }
+    }
 }
 
 /// What: Merge a dependency into the dependency map.
@@ -1141,6 +1383,7 @@ impl DependencyResolver {
         let mut deps: HashMap<String, Dependency> = HashMap::new();
         let mut conflicts: Vec<String> = Vec::new();
         let mut missing: Vec<String> = Vec::new();
+        let mut requirements: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
 
         // Get installed packages set
         tracing::info!("Fetching list of installed packages...");
@@ -1158,42 +1401,15 @@ impl DependencyResolver {
         let upgradable = get_upgradable_packages()?;
         tracing::info!("Found {} upgradable packages", upgradable.len());
 
-        // Initialize set of root packages (for tracking)
-        let root_names: HashSet<String> = packages.iter().map(|p| p.name.clone()).collect();
-
-        // Check conflicts for packages being installed
         tracing::info!("Checking conflicts for {} package(s)", packages.len());
-        for package in packages {
-            let package_conflicts = fetch_package_conflicts(&package.name, &package.source);
-            for conflict_name in package_conflicts {
-                if installed.contains(&conflict_name) || root_names.contains(&conflict_name) {
-                    if !conflicts.contains(&conflict_name) {
-                        conflicts.push(conflict_name.clone());
-                    }
-                    // Mark as conflict in dependency map
-                    let dep = Dependency {
-                        name: conflict_name,
-                        version_req: String::new(),
-                        status: DependencyStatus::Conflict {
-                            reason: format!("Conflicts with {}", package.name),
-                        },
-                        source: DependencySource::Local,
-                        required_by: vec![package.name.clone()],
-                        depends_on: Vec::new(),
-                        is_core: false,
-                        is_system: false,
-                    };
-                    merge_dependency(
-                        &dep,
-                        &package.name,
-                        &installed,
-                        &provided,
-                        &upgradable,
-                        &mut deps,
-                    );
-                }
-            }
-        }
+        record_root_conflicts(
+            packages,
+            &installed,
+            &provided,
+            &upgradable,
+            &mut deps,
+            &mut conflicts,
+        );
 
         // Batch fetch official package dependencies to reduce pacman command overhead
         let official_packages: Vec<&str> = packages
@@ -1276,6 +1492,12 @@ impl DependencyResolver {
                 if matches!(dep.status, DependencyStatus::Missing) && !missing.contains(&dep.name) {
                     missing.push(dep.name.clone());
                 }
+                if !dep.version_req.is_empty() {
+                    requirements
+                        .entry(dep.name.clone())
+                        .or_default()
+                        .push((dep.version_req.clone(), package.name.clone()));
+                }
 
                 merge_dependency(
                     &dep,
@@ -1290,6 +1512,8 @@ impl DependencyResolver {
                 // This prevents resolving transitive dependencies which can be slow and error-prone
             }
         }
+
+        mark_incompatible_requirements(&mut deps, &requirements, &mut conflicts);
 
         let mut result: Vec<Dependency> = deps.into_values().collect();
         tracing::info!("Total unique dependencies found: {}", result.len());
@@ -1368,6 +1592,137 @@ mod tests {
         assert_eq!(package_blocks.len(), 2);
         assert!(package_blocks[0].contains("firefox"));
         assert!(package_blocks[1].contains("vim"));
+    }
+
+    /// What: Build a `(version_req, parent)` list for requirement tests.
+    ///
+    /// Inputs:
+    /// - `pairs`: `(requirement, parent)` string pairs.
+    ///
+    /// Output:
+    /// - Owned pairs.
+    ///
+    /// Details:
+    /// - None.
+    fn requirement_pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(requirement, parent)| ((*requirement).to_string(), (*parent).to_string()))
+            .collect()
+    }
+
+    #[test]
+    /// What: AST-14: malformed requirements never create a conflict.
+    ///
+    /// Inputs:
+    /// - `~1` (r1) next to `>=2` (r2).
+    ///
+    /// Output:
+    /// - No incompatibility.
+    ///
+    /// Details:
+    /// - `~1` has no supported operator and is skipped.
+    fn ast14_malformed_requirement_is_skipped() {
+        let pairs = requirement_pairs(&[("~1", "r1"), (">=2", "r2")]);
+        assert_eq!(incompatible_requirement_list("bar", &pairs), None);
+    }
+
+    #[test]
+    /// What: AST-14: `=1.0` and `>=1.0-1` are compatible.
+    ///
+    /// Inputs:
+    /// - `=1.0` (r1), `>=1.0-1` (r2).
+    ///
+    /// Output:
+    /// - No incompatibility (vercmp `1.0 1.0-1` = 0, inclusive).
+    ///
+    /// Details:
+    /// - None.
+    fn ast14_pkgver_only_equality_is_compatible() {
+        let pairs = requirement_pairs(&[("=1.0", "r1"), (">=1.0-1", "r2")]);
+        assert_eq!(incompatible_requirement_list("bar", &pairs), None);
+    }
+
+    #[test]
+    /// What: AST-14: contradiction text is sorted by parent, independent of input order.
+    ///
+    /// Inputs:
+    /// - `<2` (r2) and `>=2` (r1) in both orders.
+    ///
+    /// Output:
+    /// - `">=2 (r1), <2 (r2)"`.
+    ///
+    /// Details:
+    /// - None.
+    fn ast14_incompatible_list_is_order_independent() {
+        let forward = requirement_pairs(&[(">=2", "r1"), ("<2", "r2")]);
+        let reverse = requirement_pairs(&[("<2", "r2"), (">=2", "r1")]);
+        let expected = Some(">=2 (r1), <2 (r2)".to_string());
+        assert_eq!(incompatible_requirement_list("bar", &forward), expected);
+        assert_eq!(incompatible_requirement_list("bar", &reverse), expected);
+    }
+
+    #[test]
+    /// What: Release-less projection keeps the operator and epoch.
+    ///
+    /// Inputs:
+    /// - Requirements with and without pkgrel.
+    ///
+    /// Output:
+    /// - pkgrel removed only when present.
+    ///
+    /// Details:
+    /// - None.
+    fn release_less_requirement_strips_pkgrel() {
+        assert_eq!(release_less_requirement(">=1.0-2"), ">=1.0");
+        assert_eq!(release_less_requirement("<=1:2.0-1"), "<=1:2.0");
+        assert_eq!(release_less_requirement("=1.0"), "=1.0");
+    }
+
+    #[test]
+    /// What: AST-14: a contradicted entry becomes a conflict and is listed once.
+    ///
+    /// Inputs:
+    /// - `bar` with `>=2` (r1) and `<2` (r2); `bar` already listed in `conflicts`.
+    ///
+    /// Output:
+    /// - Status `Conflict`, `conflicts == ["bar"]`.
+    ///
+    /// Details:
+    /// - None.
+    fn ast14_mark_incompatible_requirements_sets_conflict() {
+        let mut deps = HashMap::new();
+        deps.insert(
+            "bar".to_string(),
+            Dependency {
+                name: "bar".to_string(),
+                version_req: ">=2".to_string(),
+                status: DependencyStatus::ToInstall,
+                source: DependencySource::Local,
+                required_by: vec!["r1".to_string(), "r2".to_string()],
+                depends_on: Vec::new(),
+                is_core: false,
+                is_system: false,
+            },
+        );
+        let mut requirements = BTreeMap::new();
+        requirements.insert(
+            "bar".to_string(),
+            requirement_pairs(&[(">=2", "r1"), ("<2", "r2")]),
+        );
+        let mut conflicts = vec!["bar".to_string()];
+        mark_incompatible_requirements(&mut deps, &requirements, &mut conflicts);
+        assert_eq!(conflicts, vec!["bar".to_string()]);
+        assert_eq!(
+            deps.get("bar").map(|dep| dep.status.clone()),
+            Some(DependencyStatus::Conflict {
+                reason: "Incompatible version requirements: >=2 (r1), <2 (r2)".to_string()
+            })
+        );
+        assert_eq!(
+            deps.get("bar").map(|dep| dep.version_req.as_str()),
+            Some(">=2")
+        );
     }
 
     #[test]

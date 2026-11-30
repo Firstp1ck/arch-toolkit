@@ -3,12 +3,13 @@
 //! This module keeps graph expansion separate from the legacy synchronous host resolver so callers
 //! can inject verified `.SRCINFO` metadata without enabling the `aur` feature.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use crate::deps::parse::parse_dep_spec;
 use crate::deps::srcinfo::{GraphSrcinfoData, SrcinfoPackage, parse_srcinfo_graph};
-use crate::deps::version::{compare_versions, version_satisfies};
+use crate::deps::version::{parse_evr, rpmvercmp, version_satisfies};
 use crate::error::{ArchToolkitError, Result};
 use crate::types::dependency::{
     DependencyConstraintRange, DependencyGraphConfig, DependencyGraphDiagnostic,
@@ -383,7 +384,9 @@ fn provider_satisfies_request(
 /// Details:
 /// - The interval supports `=`, `>`, `>=`, `<`, and `<=`; exact constraints become equal inclusive
 ///   lower and upper bounds. The function never inspects host package state.
-fn intersect_requirement(
+/// - Bounds compare with alpm semantics through [`bound_key_cmp`]: a bound without pkgrel
+///   constrains only `[epoch:]pkgver`, so `>1.0-1` and `=1.0` intersect (at `1.0-2`).
+pub(super) fn intersect_requirement(
     range: &DependencyConstraintRange,
     requirement: &str,
 ) -> Option<DependencyConstraintRange> {
@@ -415,6 +418,130 @@ fn intersect_requirement(
     range_is_valid(&candidate).then_some(candidate)
 }
 
+/// What: Split a bound version into its `[epoch:]pkgver` part and optional pkgrel.
+///
+/// Inputs:
+/// - `version`: Bound version such as `1:2.0-3` or `2.0`.
+///
+/// Output:
+/// - `(epoch, pkgver, release)` borrowed from `version`; the epoch is `"0"` when absent.
+///
+/// Details:
+/// - Delegates to the libalpm `parseEVR` port so bounds and `compare_versions` split alike.
+fn split_release(version: &str) -> (&str, &str, Option<&str>) {
+    parse_evr(version)
+}
+
+/// What: Compare two interval bounds as keys in the ordered space of full versions.
+///
+/// Inputs:
+/// - `a`, `b`: Bounds to compare.
+/// - `a_lower`, `b_lower`: Whether each bound is a lower bound (`>`, `>=`, lower half of `=`).
+///
+/// Output:
+/// - Ordering of the two bound keys.
+///
+/// Details:
+/// - Each key is `(epoch:pkgver, rel)`. A bound without pkgrel gets a sentinel `rel`: lower
+///   inclusive and upper exclusive → `-inf`; lower exclusive and upper inclusive → `+inf`. With
+///   `-inf < Some(r) < +inf`, `>=p`, `>p`, `<p`, `<=p` match alpm's pkgver-only comparison.
+/// - The `epoch:pkgver` parts never include a release, so pkgrel cannot leak into that step,
+///   and equal spellings (`1.001` vs `1.1`) compare `Equal`.
+fn bound_key_cmp(
+    a: &DependencyVersionBound,
+    a_lower: bool,
+    b: &DependencyVersionBound,
+    b_lower: bool,
+) -> Ordering {
+    let (a_epoch, a_version, a_release) = split_release(&a.version);
+    let (b_epoch, b_version, b_release) = split_release(&b.version);
+    rpmvercmp(a_epoch.as_bytes(), b_epoch.as_bytes())
+        .then_with(|| rpmvercmp(a_version.as_bytes(), b_version.as_bytes()))
+        .then_with(|| {
+            release_key(a_release, a.inclusive, a_lower).cmp_with(&release_key(
+                b_release,
+                b.inclusive,
+                b_lower,
+            ))
+        })
+}
+
+/// What: Release component of a bound key.
+///
+/// Inputs:
+/// - None (enum).
+///
+/// Output:
+/// - Ordered as `NegInf < Release(_) < PosInf`.
+///
+/// Details:
+/// - Two `Release` values compare through `rpmvercmp`, so `Ord` is not derived.
+enum ReleaseKey<'a> {
+    /// Below every concrete release.
+    NegInf,
+    /// A concrete pkgrel.
+    Release(&'a str),
+    /// Above every concrete release.
+    PosInf,
+}
+
+impl ReleaseKey<'_> {
+    /// What: Compare two release keys.
+    ///
+    /// Inputs:
+    /// - `other`: Key to compare against.
+    ///
+    /// Output:
+    /// - Ordering with `NegInf < Release(_) < PosInf`.
+    ///
+    /// Details:
+    /// - Concrete releases use `rpmvercmp`.
+    fn cmp_with(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Release(a), Self::Release(b)) => rpmvercmp(a.as_bytes(), b.as_bytes()),
+            _ => self.rank().cmp(&other.rank()),
+        }
+    }
+
+    /// What: Coarse rank used for sentinel comparisons.
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - 0 for `NegInf`, 1 for `Release`, 2 for `PosInf`.
+    ///
+    /// Details:
+    /// - Only called when at least one side is a sentinel.
+    const fn rank(&self) -> u8 {
+        match self {
+            Self::NegInf => 0,
+            Self::Release(_) => 1,
+            Self::PosInf => 2,
+        }
+    }
+}
+
+/// What: Build the release key of one bound.
+///
+/// Inputs:
+/// - `release`: Bound pkgrel, if the version has one.
+/// - `inclusive`: Whether the bound includes its version.
+/// - `lower`: Whether the bound is a lower bound.
+///
+/// Output:
+/// - The bound's `ReleaseKey`.
+///
+/// Details:
+/// - Lower inclusive / upper exclusive → `NegInf`; lower exclusive / upper inclusive → `PosInf`.
+const fn release_key(release: Option<&str>, inclusive: bool, lower: bool) -> ReleaseKey<'_> {
+    match release {
+        Some(release) => ReleaseKey::Release(release),
+        None if inclusive == lower => ReleaseKey::NegInf,
+        None => ReleaseKey::PosInf,
+    }
+}
+
 /// What: Update an interval lower bound with the more restrictive requirement.
 ///
 /// Inputs:
@@ -422,16 +549,18 @@ fn intersect_requirement(
 /// - `candidate`: New lower bound.
 ///
 /// Output:
-/// - Keeps the larger version, with exclusive equality taking precedence.
+/// - Keeps the larger bound key; on equal keys an exclusive bound replaces an inclusive one.
 ///
 /// Details:
 /// - This is pure constraint algebra and deliberately does not query installed packages.
+/// - Keys come from [`bound_key_cmp`]; no string equality is used.
 fn update_lower(current: &mut Option<DependencyVersionBound>, candidate: DependencyVersionBound) {
     let should_replace = current.as_ref().is_none_or(|existing| {
-        matches!(
-            compare_versions(&candidate.version, &existing.version),
-            std::cmp::Ordering::Greater
-        ) || (candidate.version == existing.version && !candidate.inclusive && existing.inclusive)
+        match bound_key_cmp(&candidate, true, existing, true) {
+            Ordering::Greater => true,
+            Ordering::Equal => !candidate.inclusive && existing.inclusive,
+            Ordering::Less => false,
+        }
     });
     if should_replace {
         *current = Some(candidate);
@@ -445,16 +574,18 @@ fn update_lower(current: &mut Option<DependencyVersionBound>, candidate: Depende
 /// - `candidate`: New upper bound.
 ///
 /// Output:
-/// - Keeps the smaller version, with exclusive equality taking precedence.
+/// - Keeps the smaller bound key; on equal keys an exclusive bound replaces an inclusive one.
 ///
 /// Details:
 /// - This is pure constraint algebra and deliberately does not query installed packages.
+/// - Keys come from [`bound_key_cmp`]; no string equality is used.
 fn update_upper(current: &mut Option<DependencyVersionBound>, candidate: DependencyVersionBound) {
     let should_replace = current.as_ref().is_none_or(|existing| {
-        matches!(
-            compare_versions(&candidate.version, &existing.version),
-            std::cmp::Ordering::Less
-        ) || (candidate.version == existing.version && !candidate.inclusive && existing.inclusive)
+        match bound_key_cmp(&candidate, false, existing, false) {
+            Ordering::Less => true,
+            Ordering::Equal => !candidate.inclusive && existing.inclusive,
+            Ordering::Greater => false,
+        }
     });
     if should_replace {
         *current = Some(candidate);
@@ -470,15 +601,16 @@ fn update_upper(current: &mut Option<DependencyVersionBound>, candidate: Depende
 /// - Returns `true` for compatible or unbounded ranges.
 ///
 /// Details:
-/// - Equal bounds are incompatible whenever either side excludes equality.
+/// - Compares bound keys ([`bound_key_cmp`]); equal keys are compatible only when both bounds
+///   include the point.
 fn range_is_valid(range: &DependencyConstraintRange) -> bool {
     let (Some(lower), Some(upper)) = (&range.lower, &range.upper) else {
         return true;
     };
-    match compare_versions(&lower.version, &upper.version) {
-        std::cmp::Ordering::Less => true,
-        std::cmp::Ordering::Greater => false,
-        std::cmp::Ordering::Equal => lower.inclusive && upper.inclusive,
+    match bound_key_cmp(lower, true, upper, false) {
+        Ordering::Less => true,
+        Ordering::Greater => false,
+        Ordering::Equal => lower.inclusive && upper.inclusive,
     }
 }
 
@@ -1298,6 +1430,90 @@ mod tests {
             Some("1:3.0-1")
         );
         assert!(intersect_requirement(&range, "<1:2.0-3").is_none());
+    }
+
+    /// What: Fold requirements with `intersect_requirement` in the given order.
+    ///
+    /// Inputs:
+    /// - `requirements`: Requirements without the package name.
+    ///
+    /// Output:
+    /// - `true` when the intersection is non-empty.
+    ///
+    /// Details:
+    /// - Test helper for the W02-R1-1 reviewer cases.
+    fn fold_is_compatible(requirements: &[&str]) -> bool {
+        requirements
+            .iter()
+            .try_fold(
+                DependencyConstraintRange::default(),
+                |range, requirement| intersect_requirement(&range, requirement),
+            )
+            .is_some()
+    }
+
+    #[test]
+    /// What: W02-R1-1 reviewer cases are order- and spelling-independent.
+    ///
+    /// Inputs:
+    /// - Requirement sets folded in every order.
+    ///
+    /// Output:
+    /// - `>=1.001`/`>1.1`/`<=1.1` and `>=1.001`/`<1.1` are empty; `>1.0-1`/`=1.0`,
+    ///   `>=1.0`/`<=1.0-1` and `=1.0`/`>=1.0-1` are compatible; `>=1.0-2`/`<=1.0-1` is empty.
+    ///
+    /// Details:
+    /// - Expected answers come from host `vercmp` (`1.001 1.1` = 0, `1.0-2 1.0` = 0) and alpm's
+    ///   pkgver-only rule; 0.3.0 broke ties by string equality.
+    fn intersect_requirement_bound_keys_follow_alpm() {
+        let cases: [(&[&str], bool); 7] = [
+            (&[">=1.001", ">1.1", "<=1.1"], false),
+            (&[">=1.001", "<1.1"], false),
+            (&[">1.0-1", "=1.0"], true),
+            (&[">=1.0", "<=1.0-1"], true),
+            (&["=1.0", ">=1.0-1"], true),
+            (&[">=1.0-2", "<=1.0-1"], false),
+            (&[">=1.0", "<1.0"], false),
+        ];
+        for (requirements, expected) in cases {
+            let mut forward = requirements.to_vec();
+            assert_eq!(fold_is_compatible(&forward), expected, "{forward:?}");
+            forward.reverse();
+            assert_eq!(fold_is_compatible(&forward), expected, "{forward:?}");
+            if requirements.len() == 3 {
+                let rotated = [requirements[1], requirements[2], requirements[0]];
+                assert_eq!(fold_is_compatible(&rotated), expected, "{rotated:?}");
+            }
+        }
+    }
+
+    #[test]
+    /// What: Release-less bounds use sentinels; equal spellings pick the stricter bound.
+    ///
+    /// Inputs:
+    /// - `>=1.1` then `>1.001`; `<=1.1` then `<1.001`.
+    ///
+    /// Output:
+    /// - The exclusive bound replaces the inclusive one regardless of spelling.
+    ///
+    /// Details:
+    /// - None.
+    fn intersect_requirement_equal_spelling_prefers_exclusive() {
+        let range = intersect_requirement(&DependencyConstraintRange::default(), ">=1.1")
+            .and_then(|range| intersect_requirement(&range, ">1.001"))
+            .and_then(|range| intersect_requirement(&range, "<=1.1"))
+            .and_then(|range| intersect_requirement(&range, "<1.001"));
+        assert!(range.is_none());
+        let lower = intersect_requirement(&DependencyConstraintRange::default(), ">=1.1")
+            .and_then(|range| intersect_requirement(&range, ">1.001"))
+            .and_then(|range| range.lower);
+        assert_eq!(
+            lower,
+            Some(DependencyVersionBound {
+                version: "1.001".to_string(),
+                inclusive: false
+            })
+        );
     }
 
     /// What: Verify graph configuration rejects disabled safety bounds.

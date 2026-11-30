@@ -744,52 +744,54 @@ mod tests {
     #[test]
     #[ignore = "needs host vercmp or ATK_VERCMP_PAIRS"]
     fn ast03_matches_host_vercmp_random() {
-        let pairs: Vec<(String, String, i32)> = if let Ok(path) = std::env::var("ATK_VERCMP_PAIRS")
-        {
-            std::fs::read_to_string(path)
-                .expect("read ATK_VERCMP_PAIRS")
-                .lines()
-                .filter_map(|line| {
-                    let mut fields = line.split('\t');
-                    let left = fields.next()?.to_string();
-                    let right = fields.next()?.to_string();
-                    let expected = fields.next()?.trim().parse().ok()?;
-                    Some((left, right, expected))
-                })
-                .collect()
-        } else {
-            let alphabet = [
-                "0", "1", "2", "3", "9", "a", "b", "z", ".", "_", "-", ":", "+", "~", "ä", "rc",
-                "alpha", "beta", "00", "10",
-            ];
-            let mut state: u64 = 0x5eed_2026_1130;
-            let mut next = move || {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1);
-                usize::try_from(state >> 33).unwrap_or(0)
-            };
-            let word = |next: &mut dyn FnMut() -> usize| {
-                (0..next() % 6)
-                    .map(|_| alphabet[next() % alphabet.len()])
-                    .collect::<String>()
-            };
-            (0..2000)
-                .map(|_| {
-                    let left = word(&mut next);
-                    let right = word(&mut next);
-                    let output = std::process::Command::new("/usr/bin/vercmp")
-                        .args([&left, &right])
-                        .output()
-                        .expect("run /usr/bin/vercmp");
-                    let expected = String::from_utf8_lossy(&output.stdout)
-                        .trim()
-                        .parse()
-                        .expect("vercmp prints an integer");
-                    (left, right, expected)
-                })
-                .collect()
-        };
+        let pairs: Vec<(String, String, i32)> = std::env::var("ATK_VERCMP_PAIRS").map_or_else(
+            |_| {
+                let alphabet = [
+                    "0", "1", "2", "3", "9", "a", "b", "z", ".", "_", "-", ":", "+", "~", "ä",
+                    "rc", "alpha", "beta", "00", "10",
+                ];
+                let mut state: u64 = 0x5eed_2026_1130;
+                let mut next = move || {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1);
+                    usize::try_from(state >> 33).unwrap_or(0)
+                };
+                let word = |next: &mut dyn FnMut() -> usize| {
+                    (0..next() % 6)
+                        .map(|_| alphabet[next() % alphabet.len()])
+                        .collect::<String>()
+                };
+                (0..2000)
+                    .map(|_| {
+                        let left = word(&mut next);
+                        let right = word(&mut next);
+                        let output = std::process::Command::new("/usr/bin/vercmp")
+                            .args([&left, &right])
+                            .output()
+                            .expect("run /usr/bin/vercmp");
+                        let expected = String::from_utf8_lossy(&output.stdout)
+                            .trim()
+                            .parse()
+                            .expect("vercmp prints an integer");
+                        (left, right, expected)
+                    })
+                    .collect()
+            },
+            |path| {
+                std::fs::read_to_string(path)
+                    .expect("read ATK_VERCMP_PAIRS")
+                    .lines()
+                    .filter_map(|line| {
+                        let mut fields = line.split('\t');
+                        let left = fields.next()?.to_string();
+                        let right = fields.next()?.to_string();
+                        let expected = fields.next()?.trim().parse().ok()?;
+                        Some((left, right, expected))
+                    })
+                    .collect()
+            },
+        );
         let mismatches: Vec<_> = pairs
             .iter()
             .filter(|(left, right, expected)| {

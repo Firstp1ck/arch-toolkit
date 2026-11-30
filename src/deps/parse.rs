@@ -266,8 +266,27 @@ pub fn parse_pacman_si_deps(text: &str) -> Vec<String> {
 /// ```
 #[must_use]
 pub fn parse_pacman_si_conflicts(text: &str) -> Vec<String> {
-    let lines: Vec<&str> = text.lines().collect();
+    let mut seen = HashSet::new();
+    parse_pacman_si_conflict_specs(text)
+        .into_iter()
+        .map(|spec| parse_dep_spec(&spec).name)
+        .filter(|name| seen.insert(name.clone()))
+        .collect()
+}
 
+/// What: Locate the value of the "Conflicts With" field in `pacman -Si`/`-Qi` output.
+///
+/// Inputs:
+/// - `text`: Raw pacman info output.
+///
+/// Output:
+/// - `Some(value)` with continuation lines joined; `None` when the field is absent, empty or
+///   a "None" equivalent.
+///
+/// Details:
+/// - Shared by the name-only and full-spec conflict parsers.
+fn conflicts_field_value(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
     for (i, line) in lines.iter().enumerate() {
         // Check if line starts with any known "Conflicts With" label
         let is_conflicts_line = CONFLICTS_LABELS.iter().any(|label| line.starts_with(label))
@@ -287,33 +306,73 @@ pub fn parse_pacman_si_conflicts(text: &str) -> Vec<String> {
                     .iter()
                     .any(|label| conflicts_str_trimmed.eq_ignore_ascii_case(label))
             {
-                return Vec::new();
+                return None;
             }
-
-            // Split, filter, extract package name (remove version), deduplicate, and collect
-            let mut seen = HashSet::new();
-            return conflicts_str_trimmed
-                .split_whitespace()
-                .map(str::trim)
-                .filter(|s| is_valid_package_token(s))
-                .map(|s| parse_dep_spec(s).name)
-                .filter_map(|name| {
-                    // Deduplicate: only add if not seen before
-                    if seen.insert(name.clone()) {
-                        Some(name)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            return Some(conflicts_str_trimmed.to_string());
         }
     }
-    Vec::new()
+    None
+}
+
+/// What: Extract full conflict specs (with version constraints) from pacman info output.
+///
+/// Inputs:
+/// - `text`: Raw stdout from `pacman -Si`/`-Qi` (or a helper's `-Si`).
+///
+/// Output:
+/// - Specs such as `foo<1` or `bar`, deduplicated by full spec, in field order.
+///
+/// Details:
+/// - Applies the same token filter as [`parse_pacman_si_conflicts`], which maps these specs
+///   to names; versioned conflicts are evaluated by `DependencyResolver::resolve`.
+pub fn parse_pacman_si_conflict_specs(text: &str) -> Vec<String> {
+    let Some(value) = conflicts_field_value(text) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    value
+        .split_whitespace()
+        .filter(|token| is_valid_package_token(token))
+        .map(ToString::to_string)
+        .filter(|spec| seen.insert(spec.clone()))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What: Full conflict specs keep version constraints; the name parser is unchanged.
+    ///
+    /// Inputs:
+    /// - `Conflicts With : foo<1 bar baz>=2 foo<1`.
+    ///
+    /// Output:
+    /// - Specs `["foo<1", "bar", "baz>=2"]`; names `["foo", "bar", "baz"]`.
+    ///
+    /// Details:
+    /// - AST-13 regression for the shared field locator.
+    #[test]
+    fn ast13_conflict_specs_keep_constraints() {
+        let text = "Conflicts With : foo<1 bar baz>=2 foo<1\n";
+        assert_eq!(
+            parse_pacman_si_conflict_specs(text),
+            vec!["foo<1", "bar", "baz>=2"]
+        );
+        assert_eq!(parse_pacman_si_conflicts(text), vec!["foo", "bar", "baz"]);
+        assert_eq!(
+            parse_pacman_si_conflict_specs("Conflicts With : foo<1 foo>2\n"),
+            vec!["foo<1", "foo>2"]
+        );
+        assert_eq!(
+            parse_pacman_si_conflicts("Conflicts With : foo<1 foo>2\n"),
+            vec!["foo"]
+        );
+        assert_eq!(
+            parse_pacman_si_conflict_specs("Conflicts With : None\n"),
+            Vec::<String>::new()
+        );
+    }
 
     // === parse_dep_spec tests ===
 

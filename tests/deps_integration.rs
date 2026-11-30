@@ -1521,3 +1521,395 @@ mod satisfaction_tests {
         );
     }
 }
+
+/// Hermetic resolver tests for versioned conflicts (AST-13) and incompatible requirements (AST-14).
+#[cfg(unix)]
+mod resolver_version_tests {
+    use super::common::fake_tools::FakeTools;
+    use arch_toolkit::deps::DependencyResolver;
+    use arch_toolkit::types::DependencyStatus;
+    use arch_toolkit::{DependencyResolution, PackageRef, PackageSource};
+    use std::fmt::Write as _;
+
+    /// What: Single-quote a value for bash.
+    ///
+    /// Inputs:
+    /// - `value`: Raw text.
+    ///
+    /// Output:
+    /// - Quoted shell word.
+    ///
+    /// Details:
+    /// - None.
+    fn quote(value: &str) -> String {
+        format!("'{}'", value.replace('\'', r"'\''"))
+    }
+
+    /// What: Fake host for `DependencyResolver::resolve`.
+    ///
+    /// Inputs:
+    /// - `installed`: `(name, version)` pairs for `-Qq` / `-Q`.
+    /// - `repo`: `(name, depends, conflicts)` rows printed by `-Si` (repository `extra`).
+    /// - `satisfied`: Specs `pacman -T` reports as satisfied.
+    ///
+    /// Output:
+    /// - Fake-tool directory with `pacman` installed.
+    ///
+    /// Details:
+    /// - `-Qu` exits 1 (no upgrades); unknown `-Si`/`-Qi`/`-Q` names exit 1 like pacman.
+    fn resolver_host(
+        installed: &[(&str, &str)],
+        repo: &[(&str, &str, &str)],
+        satisfied: &[&str],
+    ) -> FakeTools {
+        let mut listing = String::new();
+        for (name, version) in installed {
+            let _ = writeln!(listing, "{name} {version}");
+        }
+        let mut si_cases = String::new();
+        for (name, depends, conflicts) in repo {
+            let block = format!(
+                "Repository      : extra\nName            : {name}\nVersion         : 1.0-1\nDepends On      : {depends}\nConflicts With  : {conflicts}\n\n"
+            );
+            let _ = writeln!(
+                si_cases,
+                "    {}) printf '%s' {} ;;",
+                quote(name),
+                quote(&block)
+            );
+        }
+        let body = format!(
+            r#"listing={listing}
+satisfied={satisfied}
+op="$1"; shift
+[[ "$1" == "--" ]] && shift
+si() {{
+  case "$1" in
+{si_cases}    *) return 1 ;;
+  esac
+}}
+case "$op" in
+  -Qq) printf '%s' "$listing" | awk '{{ print $1 }}'; exit 0 ;;
+  -Qu) exit 1 ;;
+  -Q)
+    if [[ $# -eq 0 ]]; then printf '%s' "$listing"; exit 0; fi
+    line=$(printf '%s' "$listing" | awk -v n="$1" '$1 == n {{ print; exit }}')
+    [[ -n "$line" ]] && {{ printf '%s\n' "$line"; exit 0; }}
+    echo "error: package '$1' was not found" >&2; exit 1 ;;
+  -Si)
+    rc=0
+    for n in "$@"; do si "$n" || {{ echo "error: package '$n' was not found" >&2; rc=1; }}; done
+    exit $rc ;;
+  -T)
+    rc=0
+    for spec in "$@"; do
+      if ! printf '%s' "$satisfied" | grep -qxF -- "$spec"; then printf '%s\n' "$spec"; rc=127; fi
+    done
+    exit $rc ;;
+esac
+echo "error: package not found" >&2
+exit 1
+"#,
+            listing = quote(&listing),
+            satisfied = quote(&satisfied.join("\n")),
+        );
+        let tools = FakeTools::new();
+        tools.script("pacman", &body);
+        tools
+    }
+
+    /// What: Official package reference.
+    ///
+    /// Inputs:
+    /// - `name`: Package name.
+    /// - `version`: `PackageRef.version` (may be empty).
+    ///
+    /// Output:
+    /// - `PackageRef` from repository `extra`.
+    ///
+    /// Details:
+    /// - None.
+    fn official(name: &str, version: &str) -> PackageRef {
+        PackageRef {
+            name: name.to_string(),
+            version: version.to_string(),
+            source: PackageSource::Official {
+                repo: "extra".into(),
+                arch: "x86_64".into(),
+            },
+        }
+    }
+
+    /// What: Resolve roots against a fake host.
+    ///
+    /// Inputs:
+    /// - `tools`: Fake host from [`resolver_host`].
+    /// - `roots`: Root packages in input order.
+    ///
+    /// Output:
+    /// - Resolution result.
+    ///
+    /// Details:
+    /// - Holds the PATH guard for the call.
+    fn resolve(tools: &FakeTools, roots: &[PackageRef]) -> DependencyResolution {
+        let _path_guard = tools.isolate_path();
+        DependencyResolver::new()
+            .resolve(roots)
+            .expect("resolve against fake host")
+    }
+
+    /// What: Status of `bar` in a resolution.
+    ///
+    /// Inputs:
+    /// - `resolution`: Resolver output.
+    ///
+    /// Output:
+    /// - `bar`'s status.
+    ///
+    /// Details:
+    /// - Panics when `bar` is absent.
+    fn bar_status(resolution: &DependencyResolution) -> DependencyStatus {
+        resolution
+            .dependencies
+            .iter()
+            .find(|dep| dep.name == "bar")
+            .map(|dep| dep.status.clone())
+            .expect("bar resolved")
+    }
+
+    #[test]
+    /// What: AST-13: a versioned conflict is checked against the installed version.
+    ///
+    /// Inputs:
+    /// - Installed `foo 1.2-1` and `root`; `root` conflicts `foo<1`, then `foo<2`, then `foo`.
+    ///
+    /// Output:
+    /// - No conflict for `foo<1` (vercmp `1.2-1 1` = 1); `["foo"]` with
+    ///   `Conflict { "Conflicts with root" }` for `foo<2` and for unversioned `foo`.
+    ///
+    /// Details:
+    /// - 0.3.0 treated `foo<1` as unconditional.
+    fn ast13_versioned_conflict_respects_installed_version() {
+        for (conflict, expected) in [("foo<1", false), ("foo<2", true), ("foo", true)] {
+            let tools = resolver_host(
+                &[("foo", "1.2-1"), ("root", "1.0-1")],
+                &[("root", "None", conflict)],
+                &[],
+            );
+            let resolution = resolve(&tools, &[official("root", "1.0-1")]);
+            if expected {
+                assert_eq!(resolution.conflicts, vec!["foo".to_string()], "{conflict}");
+                let foo = resolution
+                    .dependencies
+                    .iter()
+                    .find(|dep| dep.name == "foo")
+                    .expect("foo entry");
+                assert_eq!(
+                    foo.status,
+                    DependencyStatus::Conflict {
+                        reason: "Conflicts with root".to_string()
+                    }
+                );
+            } else {
+                assert!(
+                    resolution.conflicts.is_empty(),
+                    "{conflict}: {resolution:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    /// What: AST-13: a versioned conflict with another root uses that root's version.
+    ///
+    /// Inputs:
+    /// - Roots `root` (conflicts `bar>=2`) and `bar` with version `1.0-1`, then `""`.
+    ///
+    /// Output:
+    /// - No conflict for `1.0-1`; conflict for an unknown version (conservative).
+    ///
+    /// Details:
+    /// - None.
+    fn ast13_conflict_with_root_version() {
+        for (version, expected) in [("1.0-1", false), ("", true)] {
+            let tools = resolver_host(
+                &[],
+                &[("root", "None", "bar>=2"), ("bar", "None", "None")],
+                &[],
+            );
+            let resolution = resolve(
+                &tools,
+                &[official("root", "1.0-1"), official("bar", version)],
+            );
+            assert_eq!(
+                resolution.conflicts.contains(&"bar".to_string()),
+                expected,
+                "bar version {version:?}: {resolution:?}"
+            );
+        }
+    }
+
+    /// What: Resolve parents `r1..rn` requiring the given `bar` specs, in both root orders.
+    ///
+    /// Inputs:
+    /// - `requirements`: One `bar` spec per parent, assigned to `r1`, `r2`, ...
+    /// - `satisfied`: `-T` answers.
+    ///
+    /// Output:
+    /// - Resolutions for the forward and reversed root order.
+    ///
+    /// Details:
+    /// - `bar` is not installed unless `satisfied` says so.
+    fn resolve_requirements(
+        requirements: &[&str],
+        satisfied: &[&str],
+    ) -> Vec<DependencyResolution> {
+        let parents: Vec<String> = (1..=requirements.len()).map(|i| format!("r{i}")).collect();
+        let repo: Vec<(&str, &str, &str)> = parents
+            .iter()
+            .zip(requirements)
+            .map(|(parent, requirement)| (parent.as_str(), *requirement, "None"))
+            .collect();
+        let tools = resolver_host(&[], &repo, satisfied);
+        let mut roots: Vec<PackageRef> = parents.iter().map(|p| official(p, "1.0-1")).collect();
+        let forward = resolve(&tools, &roots);
+        roots.reverse();
+        let reverse = resolve(&tools, &roots);
+        vec![forward, reverse]
+    }
+
+    /// What: Every permutation of a slice.
+    ///
+    /// Inputs:
+    /// - `items`: Items to permute.
+    ///
+    /// Output:
+    /// - All orderings.
+    ///
+    /// Details:
+    /// - Small inputs only.
+    fn permutations<'a>(items: &[&'a str]) -> Vec<Vec<&'a str>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut result = Vec::new();
+        for index in 0..items.len() {
+            let mut rest = items.to_vec();
+            let first = rest.remove(index);
+            for mut tail in permutations(&rest) {
+                tail.insert(0, first);
+                result.push(tail);
+            }
+        }
+        result
+    }
+
+    /// What: Assert whether `bar` is reported as conflicting in every resolution.
+    ///
+    /// Inputs:
+    /// - `resolutions`: Results to check.
+    /// - `conflict`: Expected answer.
+    /// - `label`: Case description for failures.
+    ///
+    /// Output:
+    /// - None; panics on mismatch.
+    ///
+    /// Details:
+    /// - Checks both the status and `DependencyResolution.conflicts`.
+    fn assert_bar_conflict(resolutions: &[DependencyResolution], conflict: bool, label: &str) {
+        for resolution in resolutions {
+            let status = bar_status(resolution);
+            assert_eq!(
+                matches!(status, DependencyStatus::Conflict { .. }),
+                conflict,
+                "{label}: {status:?}"
+            );
+            assert_eq!(
+                resolution.conflicts.contains(&"bar".to_string()),
+                conflict,
+                "{label}: {:?}",
+                resolution.conflicts
+            );
+        }
+    }
+
+    #[test]
+    /// What: AST-14: contradictory requirements from two parents are a conflict in both orders.
+    ///
+    /// Inputs:
+    /// - `r1` requires `bar>=2`, `r2` requires `bar<2`; `bar` not installed.
+    ///
+    /// Output:
+    /// - `Conflict { "Incompatible version requirements: >=2 (r1), <2 (r2)" }` and `bar` in
+    ///   `conflicts`, for both root orders.
+    ///
+    /// Details:
+    /// - 0.3.0 merged the requirements silently by input order.
+    fn ast14_incompatible_requirements_conflict_both_orders() {
+        for resolution in resolve_requirements(&["bar>=2", "bar<2"], &[]) {
+            assert_eq!(
+                bar_status(&resolution),
+                DependencyStatus::Conflict {
+                    reason: "Incompatible version requirements: >=2 (r1), <2 (r2)".to_string()
+                }
+            );
+            assert!(resolution.conflicts.contains(&"bar".to_string()));
+        }
+    }
+
+    #[test]
+    /// What: AST-14 regression: compatible requirements are not a conflict.
+    ///
+    /// Inputs:
+    /// - `bar>=1` and `bar<3`.
+    ///
+    /// Output:
+    /// - `bar` not conflicting (status `ToInstall`, as before).
+    ///
+    /// Details:
+    /// - None.
+    fn ast14_compatible_requirements_unchanged() {
+        for resolution in resolve_requirements(&["bar>=1", "bar<3"], &[]) {
+            assert_eq!(bar_status(&resolution), DependencyStatus::ToInstall);
+            assert_eq!(resolution.conflicts, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    /// What: AST-14 reviewer cases (W02-R1-1, W02-R2-1) under every parent assignment.
+    ///
+    /// Inputs:
+    /// - Requirement sets permuted over parents `r1..rn`, each resolved in both root orders.
+    ///
+    /// Output:
+    /// - Conflict for `>=1.001`/`>1.1`/`<=1.1` and `>=1.001`/`<1.1`; no conflict for
+    ///   `>1.0-1`/`=1.0`, `>=1.0`/`<=1.0-1`, and `>=1.0-2`/`<=1.0-1` satisfied by a
+    ///   release-less provide (`pacman -T` confirms both specs).
+    ///
+    /// Details:
+    /// - Expected answers come from host `vercmp` (`1.001 1.1` = 0) and alpm's pkgver-only
+    ///   rule; host evidence for the provide case: `libv4l=1.32.0`.
+    fn ast14_reviewer_cases_all_assignments() {
+        let cases: [(&[&str], &[&str], bool); 5] = [
+            (&["bar>=1.001", "bar>1.1", "bar<=1.1"], &[], true),
+            (&["bar>=1.001", "bar<1.1"], &[], true),
+            (&["bar>1.0-1", "bar=1.0"], &[], false),
+            (&["bar>=1.0", "bar<=1.0-1"], &[], false),
+            (
+                &["bar>=1.0-2", "bar<=1.0-1"],
+                &["bar", "bar>=1.0-2", "bar<=1.0-1"],
+                false,
+            ),
+        ];
+        for (requirements, satisfied, conflict) in cases {
+            for assignment in permutations(requirements) {
+                let label = format!("{assignment:?}");
+                assert_bar_conflict(
+                    &resolve_requirements(&assignment, satisfied),
+                    conflict,
+                    &label,
+                );
+            }
+        }
+    }
+}
