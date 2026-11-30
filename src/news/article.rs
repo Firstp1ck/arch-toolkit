@@ -225,18 +225,25 @@ fn ensure_article_input_bound(html: &str) -> Result<()> {
 /// Details:
 /// - Unterminated tags are treated as literal text, which avoids silently
 ///   dropping visible content from malformed pages.
+/// - After one `<!--` without a later `-->`, no later opener can have one
+///   either, so the `-->` search is skipped for the rest of the input.
 fn scan_article_html(
     html: &str,
     base_url: &reqwest::Url,
     extractor: &mut ArticleTextExtractor,
 ) -> Result<()> {
     let mut remaining = html;
+    let mut comment_terminator_absent = false;
     while let Some(start) = remaining.find('<') {
         extractor.append_text(&remaining[..start])?;
         remaining = &remaining[start..];
-        if let Some(after_comment) = skip_html_comment(remaining) {
-            remaining = after_comment;
-            continue;
+        match scan_html_comment(remaining, comment_terminator_absent) {
+            CommentToken::Complete(after_comment) => {
+                remaining = after_comment;
+                continue;
+            }
+            CommentToken::Unterminated => comment_terminator_absent = true,
+            CommentToken::NotComment => {}
         }
         let Some(end) = find_tag_end(remaining) else {
             extractor.append_text(remaining)?;
@@ -248,21 +255,53 @@ fn scan_article_html(
     extractor.append_text(remaining)
 }
 
+/// What: Result of checking for an HTML comment at the current `<`.
+///
+/// Inputs:
+/// - Produced by `scan_html_comment`.
+///
+/// Output:
+/// - How `scan_article_html` continues.
+///
+/// Details:
+/// - `Unterminated` means no `-->` exists anywhere after this opener, so
+///   none can exist after any later opener either.
+#[derive(Debug, PartialEq, Eq)]
+enum CommentToken<'a> {
+    /// The input does not start with `<!--`.
+    NotComment,
+    /// A complete comment; holds the input after its `-->`.
+    Complete(&'a str),
+    /// A `<!--` without a later `-->`.
+    Unterminated,
+}
+
 /// What: Skip one complete HTML comment when the input begins with one.
 ///
 /// Inputs:
 /// - `input`: Remaining HTML beginning at a possible `<` token.
+/// - `terminator_absent`: `true` once an earlier search over a longer suffix
+///   of the same input found no `-->`.
 ///
 /// Output:
-/// - Remaining input after a complete comment, or `None` for non-comments and
-///   unterminated comments.
+/// - `NotComment`, `Complete(rest)` or `Unterminated`.
 ///
 /// Details:
 /// - Comment text is never emitted into article output.
-fn skip_html_comment(input: &str) -> Option<&str> {
-    let suffix = input.strip_prefix("<!--")?;
-    let end = suffix.find("-->")?;
-    Some(&suffix[end + 3..])
+/// - With `terminator_absent` set, the search is skipped: every later suffix
+///   is a sub-slice of the one that already failed.
+fn scan_html_comment(input: &str, terminator_absent: bool) -> CommentToken<'_> {
+    let Some(suffix) = input.strip_prefix("<!--") else {
+        return CommentToken::NotComment;
+    };
+    if terminator_absent {
+        return CommentToken::Unterminated;
+    }
+    suffix
+        .find("-->")
+        .map_or(CommentToken::Unterminated, |end| {
+            CommentToken::Complete(&suffix[end + 3..])
+        })
 }
 
 /// What: Locate the closing `>` of one HTML tag while respecting quotes.
@@ -962,7 +1001,7 @@ fn decode_numeric_entity(entity: &str) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_ARTICLE_HTML_BYTES, extract_article_text};
+    use super::{CommentToken, MAX_ARTICLE_HTML_BYTES, extract_article_text, scan_html_comment};
 
     #[test]
     /// What: Verify supported article structures become safe readable text.
@@ -1088,6 +1127,100 @@ mod tests {
         assert_eq!(
             super::attribute_value("é='x' href='/ok'", "href").as_deref(),
             Some("/ok")
+        );
+    }
+
+    #[test]
+    /// What: SOL-V-03: many unterminated comment openers produce no text.
+    ///
+    /// Inputs:
+    /// - `"<!--x>"` repeated 1000 times.
+    ///
+    /// Output:
+    /// - `Ok("")`.
+    ///
+    /// Details:
+    /// - Each opener falls through to tag scanning as tag `!--x`, which is ignored.
+    fn unterminated_comment_openers_produce_no_text() {
+        let out = extract_article_text(
+            &"<!--x>".repeat(1000),
+            "https://archlinux.org/news/example/",
+        )
+        .expect("extract");
+        assert_eq!(out, "");
+    }
+
+    #[test]
+    /// What: SOL-V-03 golden: a complete comment followed by unterminated openers.
+    ///
+    /// Inputs:
+    /// - One terminated comment, then two `<!--` without `-->`.
+    ///
+    /// Output:
+    /// - Output captured from the 0.3.0 scanner.
+    ///
+    /// Details:
+    /// - Later openers still fall through to tag scanning.
+    fn complete_comment_then_unterminated_opener_golden() {
+        let out = extract_article_text(
+            "<p>a<!-- one -->b</p><!-- open <b>tail</b><!-- again <i>end</i>",
+            "https://archlinux.org/news/example/",
+        )
+        .expect("extract");
+        assert_eq!(out, "a b\n\ntail end");
+    }
+
+    #[test]
+    #[ignore = "measurement; run with --release --ignored --nocapture"]
+    /// What: SOL-V-03 measurement: scan time for unterminated comment openers.
+    ///
+    /// Inputs:
+    /// - 120 kB to 480 kB of `<!--x>`.
+    ///
+    /// Output:
+    /// - Timings on stderr; no assertion on time.
+    ///
+    /// Details:
+    /// - Expect a few ms, linear, after the terminator flag.
+    fn solv_unterminated_comment_openers_timing() {
+        for repeat in [20_000usize, 40_000, 80_000] {
+            let html = "<!--x>".repeat(repeat);
+            assert!(html.len() <= MAX_ARTICLE_HTML_BYTES);
+            let start = std::time::Instant::now();
+            let _ = extract_article_text(&html, "https://archlinux.org/news/example/");
+            eprintln!(
+                "comment-openers n={repeat} bytes={} elapsed={:?}",
+                html.len(),
+                start.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    /// What: Unit cases for `scan_html_comment`.
+    ///
+    /// Inputs:
+    /// - Non-comment, complete, unterminated, and flag-set inputs.
+    ///
+    /// Output:
+    /// - `NotComment`, `Complete("y")`, `Unterminated`, `Unterminated`.
+    ///
+    /// Details:
+    /// - The last case documents the precondition: the flag is set only after
+    ///   a failed search over a superset of the input.
+    fn scan_html_comment_unit_cases() {
+        assert_eq!(scan_html_comment("<p>", false), CommentToken::NotComment);
+        assert_eq!(
+            scan_html_comment("<!--x-->y", false),
+            CommentToken::Complete("y")
+        );
+        assert_eq!(
+            scan_html_comment("<!--x", false),
+            CommentToken::Unterminated
+        );
+        assert_eq!(
+            scan_html_comment("<!--x-->y", true),
+            CommentToken::Unterminated
         );
     }
 }
