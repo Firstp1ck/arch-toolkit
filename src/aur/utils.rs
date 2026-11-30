@@ -3,6 +3,8 @@
 use serde_json::Value;
 use std::fmt::Write;
 
+use crate::error::{ArchToolkitError, Result};
+
 /// What: Percent-encode a string for use in URLs according to RFC 3986.
 ///
 /// Inputs:
@@ -140,6 +142,52 @@ pub fn u64_of(v: &Value, keys: &[&str]) -> Option<u64> {
     None
 }
 
+/// What: Validate an aurweb RPC v5 envelope and return its `results` array.
+///
+/// Inputs:
+/// - `json`: Parsed response body.
+/// - `operation`: Operation label, for example `AUR search` or `AUR info`.
+/// - `subject`: What was requested, for example `query 'python'` or `packages [yay]`.
+///
+/// Output:
+/// - `Ok(&[Value])` with the result rows.
+///
+/// Details:
+/// - Checked in order: `type == "error"` or a non-empty (trimmed) string `error` is a
+///   rejection; then `results` must be an array. `error: null` is ignored.
+/// - The `results` check alone is not enough: aurweb's error envelope carries `"results": []`.
+///
+/// # Errors
+///
+/// - `ArchToolkitError::Parse` naming the operation, subject and server message when the
+///   RPC rejected the request, or noting the missing/non-array `results`.
+pub(crate) fn rpc_results<'a>(
+    json: &'a Value,
+    operation: &str,
+    subject: &str,
+) -> Result<&'a [Value]> {
+    let error_text = json
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let is_error_type = json.get("type").and_then(Value::as_str) == Some("error");
+    if is_error_type || error_text.is_some() {
+        let message = error_text.unwrap_or("no error message provided");
+        return Err(ArchToolkitError::Parse(format!(
+            "{operation} for {subject} was rejected by the AUR RPC: {message}"
+        )));
+    }
+    json.get("results")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or_else(|| {
+            ArchToolkitError::Parse(format!(
+                "{operation} for {subject} returned an invalid AUR RPC response: missing or non-array \"results\""
+            ))
+        })
+}
+
 /// What: Manufacture a `reqwest::Error` for error-context tests.
 ///
 /// Output:
@@ -155,5 +203,86 @@ pub fn mock_reqwest_error() -> reqwest::Error {
     match reqwest::Proxy::all("not a valid proxy url") {
         Err(e) => e,
         Ok(_) => unreachable!("invalid proxy URL must not parse"),
+    }
+}
+
+#[cfg(test)]
+mod rpc_results_tests {
+    use super::rpc_results;
+    use crate::error::ArchToolkitError;
+    use serde_json::json;
+
+    #[test]
+    /// What: `error: null` next to a results array is accepted.
+    ///
+    /// Inputs:
+    /// - `{"type":"search","error":null,"results":[{}]}`.
+    ///
+    /// Output:
+    /// - `Ok` with one row.
+    ///
+    /// Details:
+    /// - None.
+    fn null_error_with_results_is_ok() {
+        let body = json!({"type": "search", "error": null, "results": [{}]});
+        let rows = rpc_results(&body, "AUR search", "query 'x'").expect("valid envelope");
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    /// What: `type: "error"` without a message still fails with a placeholder.
+    ///
+    /// Inputs:
+    /// - `{"type":"error","results":[]}`.
+    ///
+    /// Output:
+    /// - `Parse` ending with `no error message provided`.
+    ///
+    /// Details:
+    /// - None.
+    fn error_type_without_message_uses_placeholder() {
+        let body = json!({"type": "error", "results": []});
+        let error = rpc_results(&body, "AUR search", "query 'x'").expect_err("error envelope");
+        assert!(
+            matches!(&error, ArchToolkitError::Parse(m) if m == "AUR search for query 'x' was rejected by the AUR RPC: no error message provided"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    /// What: A whitespace-only `error` on a normal result is ignored.
+    ///
+    /// Inputs:
+    /// - `{"type":"search","error":"  ","results":[]}`.
+    ///
+    /// Output:
+    /// - `Ok` with no rows.
+    ///
+    /// Details:
+    /// - None.
+    fn whitespace_error_with_search_type_is_ok() {
+        let body = json!({"type": "search", "error": "  ", "results": []});
+        let rows = rpc_results(&body, "AUR search", "query 'x'").expect("valid envelope");
+        assert_eq!(rows.len(), 0);
+    }
+
+    #[test]
+    /// What: A non-empty `error` without `type` is a rejection.
+    ///
+    /// Inputs:
+    /// - `{"error":"Rate limited","results":[]}`.
+    ///
+    /// Output:
+    /// - `Parse` containing the trimmed server message.
+    ///
+    /// Details:
+    /// - None.
+    fn error_text_without_type_is_rejected() {
+        let body = json!({"error": " Rate limited ", "results": []});
+        let error = rpc_results(&body, "AUR info", "packages [yay]").expect_err("error text");
+        assert!(
+            matches!(&error, ArchToolkitError::Parse(m) if m.ends_with("packages [yay] was rejected by the AUR RPC: Rate limited")),
+            "{error:?}"
+        );
     }
 }

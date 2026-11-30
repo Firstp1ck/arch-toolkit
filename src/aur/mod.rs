@@ -96,6 +96,8 @@ impl<'a> Aur<'a> {
     /// # Errors
     /// - Returns `Err(ArchToolkitError::Network)` if the HTTP request fails
     /// - Returns `Err(ArchToolkitError::InvalidInput)` if the URL is not from archlinux.org
+    /// - Returns `ArchToolkitError::Parse` when the AUR RPC answers with an error envelope (for
+    ///   example `Too many package results.`) or a body without a `results` array.
     pub async fn search(&self, query: &str) -> Result<Vec<AurPackage>> {
         search::search(self.client, query).await
     }
@@ -119,6 +121,8 @@ impl<'a> Aur<'a> {
     ///
     /// # Errors
     /// - Returns the same validation, network, and parsing errors as [`Aur::search`].
+    /// - Returns `ArchToolkitError::Parse` when the AUR RPC answers with an error envelope (for
+    ///   example `Too many package results.`) or a body without a `results` array.
     pub async fn search_with_limit(
         &self,
         query: &str,
@@ -144,6 +148,8 @@ impl<'a> Aur<'a> {
     /// # Errors
     /// - Returns `Err(ArchToolkitError::Network)` if the HTTP request fails
     /// - Returns `Err(ArchToolkitError::InvalidInput)` if the URL is not from archlinux.org
+    /// - Returns `ArchToolkitError::Parse` when the AUR RPC answers with an error envelope (for
+    ///   example `Too many package results.`) or a body without a `results` array.
     pub async fn info(&self, names: &[&str]) -> Result<Vec<AurPackageDetails>> {
         info::info(self.client, names).await
     }

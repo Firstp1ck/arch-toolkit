@@ -1,6 +1,6 @@
 //! AUR search functionality.
 
-use crate::aur::utils::{percent_encode, s};
+use crate::aur::utils::{percent_encode, rpc_results, s};
 use crate::aur::validation::validate_search_query;
 use crate::cache::cache_key_search;
 use crate::client::{
@@ -43,6 +43,8 @@ const MAX_AUR_SEARCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// - Returns `Err(ArchToolkitError::InvalidInput)` if the URL is not from archlinux.org
 /// - Returns `Err(ArchToolkitError::EmptyInput)` if query is empty and strict mode is enabled
 /// - Returns `Err(ArchToolkitError::InputTooLong)` if query exceeds maximum length
+/// - Returns `ArchToolkitError::Parse` when the AUR RPC answers with an error envelope (for
+///   example `Too many package results.`) or a body without a `results` array.
 pub async fn search(client: &ArchClient, query: &str) -> Result<Vec<AurPackage>> {
     // Validate input
     let validation_config = client.validation_config();
@@ -124,6 +126,8 @@ pub async fn search(client: &ArchClient, query: &str) -> Result<Vec<AurPackage>>
 ///
 /// # Errors
 /// - Returns the same errors as [`search`].
+/// - Returns `ArchToolkitError::Parse` when the AUR RPC answers with an error envelope (for
+///   example `Too many package results.`) or a body without a `results` array.
 pub async fn search_with_limit(
     client: &ArchClient,
     query: &str,
@@ -197,45 +201,44 @@ async fn perform_search_request(
 
     let json = read_bounded_search_json(response, query).await?;
 
+    let results = rpc_results(&json, "AUR search", &format!("query '{query}'"))?;
     let mut packages = Vec::new();
 
-    if let Some(results) = json.get("results").and_then(Value::as_array) {
-        for pkg in results {
-            let name = s(pkg, "Name");
-            if name.is_empty() {
-                continue;
-            }
-
-            let version = s(pkg, "Version");
-            let description = s(pkg, "Description");
-            let popularity = pkg.get("Popularity").and_then(Value::as_f64);
-
-            // Extract OutOfDate timestamp (i64 or null)
-            let out_of_date = pkg
-                .get("OutOfDate")
-                .and_then(Value::as_i64)
-                .and_then(|ts| u64::try_from(ts).ok())
-                .filter(|&ts| ts > 0);
-
-            // Extract Maintainer and determine if orphaned (empty or null means orphaned)
-            let maintainer_str = s(pkg, "Maintainer");
-            let maintainer = if maintainer_str.is_empty() {
-                None
-            } else {
-                Some(maintainer_str)
-            };
-            let orphaned = maintainer.is_none();
-
-            packages.push(AurPackage {
-                name,
-                version,
-                description,
-                popularity,
-                out_of_date,
-                orphaned,
-                maintainer,
-            });
+    for pkg in results {
+        let name = s(pkg, "Name");
+        if name.is_empty() {
+            continue;
         }
+
+        let version = s(pkg, "Version");
+        let description = s(pkg, "Description");
+        let popularity = pkg.get("Popularity").and_then(Value::as_f64);
+
+        // Extract OutOfDate timestamp (i64 or null)
+        let out_of_date = pkg
+            .get("OutOfDate")
+            .and_then(Value::as_i64)
+            .and_then(|ts| u64::try_from(ts).ok())
+            .filter(|&ts| ts > 0);
+
+        // Extract Maintainer and determine if orphaned (empty or null means orphaned)
+        let maintainer_str = s(pkg, "Maintainer");
+        let maintainer = if maintainer_str.is_empty() {
+            None
+        } else {
+            Some(maintainer_str)
+        };
+        let orphaned = maintainer.is_none();
+
+        packages.push(AurPackage {
+            name,
+            version,
+            description,
+            popularity,
+            out_of_date,
+            orphaned,
+            maintainer,
+        });
     }
 
     debug!(count = packages.len(), "AUR search completed");
@@ -385,6 +388,115 @@ mod tests {
                 ..
             } if actual_length > MAX_AUR_SEARCH_RESPONSE_BYTES
         ));
+    }
+
+    /// What: Serve one AUR RPC body on a local server and run the search request path.
+    ///
+    /// Inputs:
+    /// - `body`: Raw response body.
+    ///
+    /// Output:
+    /// - The result of `perform_search_request` for query `python`.
+    ///
+    /// Details:
+    /// - Uses wiremock only; no live AUR endpoint.
+    async fn search_with_body(body: &str) -> Result<Vec<AurPackage>> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rpc/v5/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        perform_search_request(
+            &Client::new(),
+            &format!("{}/rpc/v5/search", server.uri()),
+            "python",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    /// What: SOL-12: an error envelope with an empty `results` array is an error.
+    ///
+    /// Inputs:
+    /// - aurweb v5 `type: "error"` body for "Too many package results.".
+    ///
+    /// Output:
+    /// - `Err(Parse)` naming the server message and the query.
+    ///
+    /// Details:
+    /// - 0.3.0 returned `Ok([])`, shown downstream as "no results".
+    async fn search_rejects_error_envelope_with_empty_results() {
+        let result = search_with_body(
+            r#"{"version":5,"type":"error","resultcount":0,"results":[],"error":"Too many package results."}"#,
+        )
+        .await;
+        let Err(ArchToolkitError::Parse(message)) = result else {
+            panic!("expected Parse, got {result:?}");
+        };
+        assert!(message.contains("Too many package results."), "{message}");
+        assert!(message.contains("python"), "{message}");
+    }
+
+    #[tokio::test]
+    /// What: SOL-12: an error envelope without `results` is an error.
+    ///
+    /// Inputs:
+    /// - `{"version":5,"type":"error","error":"Query arg too small."}`.
+    ///
+    /// Output:
+    /// - `Err(Parse)` naming the server message.
+    ///
+    /// Details:
+    /// - None.
+    async fn search_rejects_error_envelope_without_results() {
+        let result =
+            search_with_body(r#"{"version":5,"type":"error","error":"Query arg too small."}"#)
+                .await;
+        let Err(ArchToolkitError::Parse(message)) = result else {
+            panic!("expected Parse, got {result:?}");
+        };
+        assert!(message.contains("Query arg too small."), "{message}");
+    }
+
+    #[tokio::test]
+    /// What: SOL-12: a body without a `results` array is an error.
+    ///
+    /// Inputs:
+    /// - `{}` and a body whose `results` is a string.
+    ///
+    /// Output:
+    /// - `Err(Parse)` mentioning an invalid AUR RPC response.
+    ///
+    /// Details:
+    /// - None.
+    async fn search_rejects_body_without_results_array() {
+        for body in ["{}", r#"{"version":5,"type":"search","results":"oops"}"#] {
+            let result = search_with_body(body).await;
+            let Err(ArchToolkitError::Parse(message)) = result else {
+                panic!("expected Parse for {body}, got {result:?}");
+            };
+            assert!(message.contains("invalid AUR RPC response"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    /// What: Regression: a real empty search result stays `Ok([])`.
+    ///
+    /// Inputs:
+    /// - `{"version":5,"type":"search","resultcount":0,"results":[]}`.
+    ///
+    /// Output:
+    /// - `Ok(vec![])`.
+    ///
+    /// Details:
+    /// - None.
+    async fn search_keeps_empty_search_result_ok() {
+        let packages =
+            search_with_body(r#"{"version":5,"type":"search","resultcount":0,"results":[]}"#)
+                .await
+                .expect("empty search result");
+        assert_eq!(packages.len(), 0);
     }
 
     #[test]

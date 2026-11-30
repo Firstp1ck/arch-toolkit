@@ -28,6 +28,10 @@ pub trait AurApi: Send + Sync {
     /// Details:
     /// - Searches the AUR for packages matching the query
     /// - Returns empty vector if no results found (not an error)
+    ///
+    /// # Errors
+    /// - Returns `ArchToolkitError::Parse` when the AUR RPC answers with an error envelope (for
+    ///   example `Too many package results.`) or a body without a `results` array.
     async fn search(&self, query: &str) -> Result<Vec<AurPackage>>;
 
     /// What: Fetch detailed information for one or more AUR packages.
@@ -41,6 +45,10 @@ pub trait AurApi: Send + Sync {
     /// Details:
     /// - Fetches comprehensive information for the specified packages
     /// - Returns empty vector if no packages found (not an error)
+    ///
+    /// # Errors
+    /// - Returns `ArchToolkitError::Parse` when the AUR RPC answers with an error envelope (for
+    ///   example `Too many package results.`) or a body without a `results` array.
     async fn info(&self, names: &[&str]) -> Result<Vec<AurPackageDetails>>;
 
     /// What: Fetch AUR package comments.

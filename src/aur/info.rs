@@ -1,6 +1,6 @@
 //! AUR package info/details functionality.
 
-use crate::aur::utils::{arrs, s, u64_of};
+use crate::aur::utils::{arrs, rpc_results, s, u64_of};
 use crate::aur::validation::validate_package_names;
 use crate::cache::cache_key_info;
 use crate::client::{
@@ -39,6 +39,8 @@ const MAX_AUR_INFO_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 /// - Returns `Err(ArchToolkitError::EmptyInput)` if names slice is empty and strict mode is enabled
 /// - Returns `Err(ArchToolkitError::InvalidPackageName)` if any package name is invalid
 /// - Returns `Err(ArchToolkitError::InputTooLong)` if any package name exceeds maximum length
+/// - Returns `ArchToolkitError::Parse` when the AUR RPC answers with an error envelope (for
+///   example `Too many package results.`) or a body without a `results` array.
 pub async fn info(client: &ArchClient, names: &[&str]) -> Result<Vec<AurPackageDetails>> {
     // Validate input
     let validation_config = client.validation_config();
@@ -162,82 +164,85 @@ async fn perform_info_request(
         ArchToolkitError::Parse(format!("failed to parse {resource_label} JSON: {error}"))
     })?;
 
+    let results = rpc_results(
+        &json,
+        "AUR info",
+        &format!("packages [{}]", package_names.join(", ")),
+    )?;
     let mut packages = Vec::new();
 
-    if let Some(results) = json.get("results").and_then(Value::as_array) {
-        for pkg in results {
-            let name = s(pkg, "Name");
-            if name.is_empty() {
-                continue;
-            }
-
-            let version = s(pkg, "Version");
-            let description = s(pkg, "Description");
-            let url = s(pkg, "URL");
-
-            // Extract arrays
-            let licenses = arrs(pkg, &["License", "Licenses"]);
-            let groups = arrs(pkg, &["Groups", "Group"]);
-            let provides = arrs(pkg, &["Provides"]);
-            let depends = arrs(pkg, &["Depends"]);
-            let make_depends = arrs(pkg, &["MakeDepends"]);
-            let opt_depends = arrs(pkg, &["OptDepends"]);
-            let conflicts = arrs(pkg, &["Conflicts"]);
-            let replaces = arrs(pkg, &["Replaces"]);
-
-            // Extract maintainer
-            let maintainer_str = s(pkg, "Maintainer");
-            let maintainer = if maintainer_str.is_empty() {
-                None
-            } else {
-                Some(maintainer_str)
-            };
-
-            // Extract timestamps
-            let first_submitted = pkg
-                .get("FirstSubmitted")
-                .and_then(Value::as_i64)
-                .filter(|&ts| ts > 0);
-            let last_modified = pkg
-                .get("LastModified")
-                .and_then(Value::as_i64)
-                .filter(|&ts| ts > 0);
-
-            // Extract popularity and votes
-            let popularity = pkg.get("Popularity").and_then(Value::as_f64);
-            let num_votes = u64_of(pkg, &["NumVotes", "Votes"]);
-
-            // Extract out-of-date timestamp
-            let out_of_date = pkg
-                .get("OutOfDate")
-                .and_then(Value::as_i64)
-                .and_then(|ts| u64::try_from(ts).ok())
-                .filter(|&ts| ts > 0);
-
-            let orphaned = maintainer.is_none();
-
-            packages.push(AurPackageDetails {
-                name,
-                version,
-                description,
-                url,
-                licenses,
-                groups,
-                provides,
-                depends,
-                make_depends,
-                opt_depends,
-                conflicts,
-                replaces,
-                maintainer,
-                first_submitted,
-                last_modified,
-                popularity,
-                num_votes,
-                out_of_date,
-                orphaned,
-            });
+    for pkg in results {
+        let name = s(pkg, "Name");
+        if name.is_empty() {
+            continue;
         }
+
+        let version = s(pkg, "Version");
+        let description = s(pkg, "Description");
+        let url = s(pkg, "URL");
+
+        // Extract arrays
+        let licenses = arrs(pkg, &["License", "Licenses"]);
+        let groups = arrs(pkg, &["Groups", "Group"]);
+        let provides = arrs(pkg, &["Provides"]);
+        let depends = arrs(pkg, &["Depends"]);
+        let make_depends = arrs(pkg, &["MakeDepends"]);
+        let opt_depends = arrs(pkg, &["OptDepends"]);
+        let conflicts = arrs(pkg, &["Conflicts"]);
+        let replaces = arrs(pkg, &["Replaces"]);
+
+        // Extract maintainer
+        let maintainer_str = s(pkg, "Maintainer");
+        let maintainer = if maintainer_str.is_empty() {
+            None
+        } else {
+            Some(maintainer_str)
+        };
+
+        // Extract timestamps
+        let first_submitted = pkg
+            .get("FirstSubmitted")
+            .and_then(Value::as_i64)
+            .filter(|&ts| ts > 0);
+        let last_modified = pkg
+            .get("LastModified")
+            .and_then(Value::as_i64)
+            .filter(|&ts| ts > 0);
+
+        // Extract popularity and votes
+        let popularity = pkg.get("Popularity").and_then(Value::as_f64);
+        let num_votes = u64_of(pkg, &["NumVotes", "Votes"]);
+
+        // Extract out-of-date timestamp
+        let out_of_date = pkg
+            .get("OutOfDate")
+            .and_then(Value::as_i64)
+            .and_then(|ts| u64::try_from(ts).ok())
+            .filter(|&ts| ts > 0);
+
+        let orphaned = maintainer.is_none();
+
+        packages.push(AurPackageDetails {
+            name,
+            version,
+            description,
+            url,
+            licenses,
+            groups,
+            provides,
+            depends,
+            make_depends,
+            opt_depends,
+            conflicts,
+            replaces,
+            maintainer,
+            first_submitted,
+            last_modified,
+            popularity,
+            num_votes,
+            out_of_date,
+            orphaned,
+        });
     }
 
     debug!(found = packages.len(), "AUR info fetch completed");
@@ -413,6 +418,71 @@ mod tests {
         assert_eq!(packages.len(), 1);
         assert_eq!(packages[0].name, "yay");
         assert_eq!(packages[0].depends, ["git"]);
+    }
+
+    /// What: Serve one AUR RPC body on a local server and run the info request path.
+    ///
+    /// Inputs:
+    /// - `body`: Raw response body.
+    ///
+    /// Output:
+    /// - The result of `perform_info_request` for package `yay`.
+    ///
+    /// Details:
+    /// - Uses wiremock only; no live AUR endpoint.
+    async fn info_with_body(body: &str) -> Result<Vec<AurPackageDetails>> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        perform_info_request(&Client::new(), &format!("{}/info", server.uri()), &["yay"]).await
+    }
+
+    #[tokio::test]
+    /// What: SOL-12: an info error envelope is an error.
+    ///
+    /// Inputs:
+    /// - aurweb v5 `type: "error"` body "Incorrect by field specified.".
+    ///
+    /// Output:
+    /// - `Err(Parse)` naming the server message and `yay`.
+    ///
+    /// Details:
+    /// - 0.3.0 returned `Ok([])`.
+    async fn info_rejects_error_envelope() {
+        let result = info_with_body(
+            r#"{"version":5,"type":"error","resultcount":0,"results":[],"error":"Incorrect by field specified."}"#,
+        )
+        .await;
+        let Err(ArchToolkitError::Parse(message)) = result else {
+            panic!("expected Parse, got {result:?}");
+        };
+        assert!(
+            message.contains("Incorrect by field specified."),
+            "{message}"
+        );
+        assert!(message.contains("yay"), "{message}");
+    }
+
+    #[tokio::test]
+    /// What: Regression: a real empty multiinfo result stays `Ok([])`.
+    ///
+    /// Inputs:
+    /// - `{"version":5,"type":"multiinfo","resultcount":0,"results":[]}`.
+    ///
+    /// Output:
+    /// - `Ok(vec![])`.
+    ///
+    /// Details:
+    /// - None.
+    async fn info_keeps_empty_multiinfo_ok() {
+        let packages =
+            info_with_body(r#"{"version":5,"type":"multiinfo","resultcount":0,"results":[]}"#)
+                .await
+                .expect("empty info result");
+        assert_eq!(packages.len(), 0);
     }
 
     #[test]
