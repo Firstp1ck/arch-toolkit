@@ -15,6 +15,7 @@
 # - Preview never edits files, commits, tags, pushes, creates releases, or publishes.
 # - Version/changelog preparation is intentionally separate and reviewable before this script.
 # - Release mode never deletes or recreates an existing local or remote tag.
+# - Preview needs `cargo-audit` and `cargo-semver-checks`, plus network access for the advisory DB and the crates.io baseline.
 
 set -g ROOT (realpath (dirname (status filename))/../..)
 set -g MODE preview
@@ -40,6 +41,17 @@ function run_gate
     or return (fail "$label failed")
 end
 
+function require_cargo_subcommand
+    # What: Fail early with an install hint when a cargo plugin gate is unavailable.
+    set -l name $argv[1]
+    cargo $name --version >/dev/null 2>&1
+    or return (fail "cargo $name is not installed; install it with: cargo install --locked cargo-$name")
+end
+
+function manifest_rust_version
+    string match -r '^rust-version = "([^" ]+)"' < "$ROOT/Cargo.toml" | string replace -r '^rust-version = "' '' | string replace '"' '' | head -n 1
+end
+
 function manifest_version
     string match -r '^version = "([^" ]+)"' < "$ROOT/Cargo.toml" | string replace -r '^version = "' '' | string replace '"' '' | head -n 1
 end
@@ -48,6 +60,7 @@ function verify_local
     cd "$ROOT"; or return 1
     run_gate "format" cargo fmt --all -- --check; or return 1
     run_gate "clippy" cargo clippy --all-targets --all-features -- -D warnings; or return 1
+    run_gate "rustdoc (-D warnings)" env RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps; or return 1
     run_gate "check" cargo check; or return 1
     run_gate "default tests" cargo test -- --test-threads=1; or return 1
     run_gate "all-feature tests" cargo test --all-features -- --test-threads=1; or return 1
@@ -59,7 +72,22 @@ function verify_local
         run_gate "feature isolation: $features" cargo check --no-default-features --features "$features"; or return 1
     end
     run_gate "minimal feature isolation" cargo check --no-default-features; or return 1
-    run_gate "documentation" cargo doc --all-features --no-deps; or return 1
+
+    set -l msrv (manifest_rust_version)
+    test -n "$msrv"; or return (fail "rust-version missing from Cargo.toml")
+    run_gate "MSRV $msrv all features" cargo +$msrv check --locked --all-features; or return 1
+    run_gate "MSRV $msrv default features" cargo +$msrv check --locked; or return 1
+    run_gate "MSRV $msrv Pacsea projection" cargo +$msrv check --locked --no-default-features --features aur,deps,index,install,news,sandbox; or return 1
+
+    require_cargo_subcommand audit; or return 1
+    run_gate "RustSec audit" cargo audit --deny warnings; or return 1
+
+    require_cargo_subcommand semver-checks; or return 1
+    # --release-type minor: a 0.x minor bump would otherwise allow breaking changes;
+    # change this only for a planned breaking release.
+    run_gate "semver (default features)" cargo semver-checks check-release --release-type minor --default-features; or return 1
+    run_gate "semver (all features)" cargo semver-checks check-release --release-type minor --all-features; or return 1
+    run_gate "semver (Pacsea projection)" cargo semver-checks check-release --release-type minor --only-explicit-features --features aur,deps,index,install,news,sandbox; or return 1
     run_gate "package contents" cargo package --list --allow-dirty; or return 1
     run_gate "publish dry-run" cargo publish --dry-run --allow-dirty; or return 1
 end

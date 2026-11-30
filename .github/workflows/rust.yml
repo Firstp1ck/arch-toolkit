@@ -11,18 +11,36 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  quality:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+          cargo clippy --version
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --all-features --no-deps
+      - name: Complexity analyzer contract
+        run: bash dev/scripts/complexity_selftest.sh
+      - name: Complexity threshold
+        run: bash dev/scripts/complexity_report.sh --quiet
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
       - name: Check default features
         run: cargo check
       - name: Test default features
@@ -31,10 +49,6 @@ jobs:
         run: cargo test --all-features -- --test-threads=1
       - name: Test all features in parallel
         run: cargo test --all-features
-      - name: Complexity analyzer contract
-        run: bash dev/scripts/complexity_selftest.sh
-      - name: Complexity threshold
-        run: bash dev/scripts/complexity_report.sh --quiet
 
   feature-matrix:
     runs-on: ubuntu-latest
@@ -57,7 +71,8 @@ jobs:
           - aur,deps,index,install,news,sandbox
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Test feature set
         shell: bash
@@ -82,7 +97,49 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.91
+      - name: Install MSRV toolchain from Cargo.toml rust-version
+        id: msrv
+        run: |
+          msrv="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+          test -n "$msrv"
+          rustup toolchain install "$msrv" --profile minimal
+          echo "version=$msrv" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
-      - name: Check declared MSRV
-        run: cargo check --all-features
+      - name: MSRV all features
+        run: cargo +${{ steps.msrv.outputs.version }} check --locked --all-features
+      - name: MSRV default features
+        run: cargo +${{ steps.msrv.outputs.version }} check --locked
+      - name: MSRV Pacsea projection
+        run: cargo +${{ steps.msrv.outputs.version }} check --locked --no-default-features --features aur,deps,index,install,news,sandbox
+
+  semver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks@0.51.0
+      # --release-type minor: 0.4.0 must be non-breaking against the published 0.3.0 (D6),
+      # although a 0.3 -> 0.4 bump would otherwise permit breaking changes.
+      - name: Semver (default features)
+        run: cargo semver-checks check-release --release-type minor --default-features
+      - name: Semver (all features)
+        run: cargo semver-checks check-release --release-type minor --all-features
+      - name: Semver (Pacsea projection)
+        run: cargo semver-checks check-release --release-type minor --only-explicit-features --features aur,deps,index,install,news,sandbox
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.22.1
+      # Ignored advisories and their reasons live in .cargo/audit.toml.
+      - name: RustSec audit
+        run: cargo audit --deny warnings
