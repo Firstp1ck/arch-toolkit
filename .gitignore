@@ -27,3 +27,6 @@ dev/PR/
 
 .DS_Store
 /.pi-subagents/
+
+# Agent handoff files
+handoffs/
