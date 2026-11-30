@@ -624,9 +624,15 @@ fn retry_delay_ms(
 ///
 /// Details:
 /// - Never shortens the policy delay and never skips a retry.
+/// - The cooldown is rounded up to whole milliseconds, so the sleep is never shorter than
+///   the remaining response-anchored cooldown.
 #[cfg(feature = "aur")]
 fn retry_sleep_ms(policy_ms: u64, cooldown: Duration) -> u64 {
-    policy_ms.max(u64::try_from(cooldown.as_millis()).unwrap_or(u64::MAX))
+    let has_fraction = !cooldown.subsec_nanos().is_multiple_of(1_000_000);
+    let cooldown_ms = cooldown
+        .as_millis()
+        .saturating_add(u128::from(has_fraction));
+    policy_ms.max(u64::try_from(cooldown_ms).unwrap_or(u64::MAX))
 }
 
 /// What: Decide whether an operation error may be retried.
@@ -2391,6 +2397,42 @@ mod tests {
         assert_eq!(retry_sleep_ms(4000, Duration::from_secs(1)), 4000);
         assert_eq!(retry_sleep_ms(1000, Duration::from_mins(1)), 60_000);
         assert_eq!(retry_sleep_ms(0, Duration::MAX), u64::MAX);
+    }
+
+    #[test]
+    /// What: `retry_sleep_ms` never sleeps less than a fractional cooldown (W06-I1-1).
+    ///
+    /// Inputs:
+    /// - Cooldowns with sub-millisecond remainders and small policy delays.
+    ///
+    /// Output:
+    /// - The selected sleep, as a `Duration`, is at least the cooldown; whole milliseconds
+    ///   are unchanged and the policy delay still wins when larger.
+    ///
+    /// Details:
+    /// - Truncating `as_millis()` turned 999.999999 ms into 999 ms, so a retry could start
+    ///   before the response-anchored deadline.
+    fn retry_sleep_ms_rounds_fractional_cooldown_up() {
+        for (policy_ms, cooldown) in [
+            (10, Duration::from_nanos(999_999_999)),
+            (0, Duration::from_nanos(1)),
+            (1000, Duration::from_nanos(2_500_000_001)),
+            (0, Duration::from_micros(1500)),
+        ] {
+            let selected = Duration::from_millis(retry_sleep_ms(policy_ms, cooldown));
+            assert!(
+                selected >= cooldown,
+                "sleep {selected:?} shorter than cooldown {cooldown:?}"
+            );
+        }
+        assert_eq!(retry_sleep_ms(10, Duration::from_nanos(999_999_999)), 1000);
+        assert_eq!(retry_sleep_ms(0, Duration::from_micros(1500)), 2);
+        assert_eq!(
+            retry_sleep_ms(5000, Duration::from_nanos(1_000_000_001)),
+            5000
+        );
+        assert_eq!(retry_sleep_ms(0, Duration::from_millis(7)), 7);
+        assert_eq!(retry_sleep_ms(0, Duration::ZERO), 0);
     }
 
     #[test]
