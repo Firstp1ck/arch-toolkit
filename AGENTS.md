@@ -85,6 +85,22 @@ For all new code (functions, methods, structs, enums):
 - Use `--dry-run` in tests that would modify the system
 - Tests must be run with `--test-threads=1` to avoid race conditions
 
+## Public API Stability (Library Crate)
+This crate is published on crates.io and consumed by Pacsea and other downstream projects. Treat every `pub` item reachable from the crate root (including `prelude` re-exports, public struct fields, enum variants, trait methods, feature flags, and `serde` formats of public types) as a contract.
+
+- **Never break a current public API.** Do not remove, rename, or change the signature, return type, trait bounds, field set, variant set, or observable behavior of any public item. This applies under every feature flag.
+- **Add, don't change.** When behavior must change, add a new item (e.g. `fetch_x_with_limits`, a builder method, a new `*Options` struct) and keep the old one working, ideally by delegating to the new implementation.
+- **Deprecate the old API once the replacement exists.** Mark it with `#[deprecated(since = "<next version>", note = "use `path::to::new_api` instead; <short reason>")]`. The `note` must name the replacement so the warning is actionable.
+- **Downstream users must be warned at build time.** `#[deprecated]` makes rustc emit a warning in every crate that uses the item when it is compiled; this is the required notification mechanism. It fires for calls through the original path, through `lib.rs`/`prelude` re-exports and through glob imports, and `#[allow(deprecated)]` inside this crate does not suppress it downstream. Do not hide it: never add `#[allow(deprecated)]` in public macros or inline/generic code that expands in the caller. Inside this crate, use `#[allow(deprecated)]` only on the narrow internal call sites, tests and examples that must keep exercising the old API (they warn and fail `clippy -D warnings` otherwise).
+- **Doctests do not warn on deprecated items**, even with `RUSTDOCFLAGS=-D warnings`. When deprecating, update every rustdoc example that uses the old item.
+- **Deprecated struct fields are silent for callers that use `..Default::default()`.** When deprecating a field, also deprecate or document the constructor path, and describe the change in `CHANGELOG.md`; do not rely on the warning alone.
+- **Expect deprecations to fail strict downstream lints.** Pacsea runs `cargo clippy ... -- -D warnings`, so a deprecation becomes an error there once Pacsea bumps its pinned version. Ship the replacement in the same release as the deprecation, and put a one-line migration hint (old call → new call) in `CHANGELOG.md`.
+- **Re-exports:** deprecate the original item and keep its re-exports until removal. A named `pub use` of a deprecated item warns inside this crate and fails `clippy -D warnings`, so put `#[allow(deprecated)]` on that `pub use` line only; downstream callers are still warned.
+- **Removal happens only in a major (or 0.x minor) release** after at least one release in which the item was deprecated, and is listed under a "Removed" heading in `CHANGELOG.md`.
+- **New public types:** use `#[non_exhaustive]` on structs and enums that are likely to grow, and provide constructors or builders so adding fields later is not breaking.
+- **Record every deprecation** in `CHANGELOG.md` under "Deprecated" with the replacement, and in the PR file under `dev/PR/`.
+- **Verify before finishing:** for any change touching public items, run `cargo semver-checks check-release` when available (install with `cargo install cargo-semver-checks`), and check the change compiles for every feature combination you touched (`--no-default-features`, each feature alone, `--all-features`). If semver-checks reports a major change, rework the change into an additive one plus deprecation.
+
 ## Code Style Conventions
 - **Language**: Rust (edition 2024)
 - **Naming**: Clear, descriptive names. Favor clarity over brevity.
