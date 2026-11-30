@@ -38,17 +38,39 @@ const DEGRADED_LATENCY_THRESHOLD: Duration = Duration::from_secs(2);
 /// - Never returns an error - always returns `Ok(HealthStatus)` with appropriate status
 /// - Network errors are represented as `ServiceStatus::Unreachable` or `ServiceStatus::Timeout`
 pub async fn check_health(client: &Client, timeout: Option<Duration>) -> Result<HealthStatus> {
+    check_health_at(
+        client,
+        HEALTH_CHECK_URL,
+        timeout.unwrap_or(DEFAULT_HEALTH_CHECK_TIMEOUT),
+        DEGRADED_LATENCY_THRESHOLD,
+    )
+    .await
+}
+
+/// What: Perform a health check against an explicit endpoint.
+///
+/// Inputs:
+/// - `client`: HTTP client to use for the request.
+/// - `url`: Health endpoint (the AUR RPC info URL in production).
+/// - `timeout`: Per-request timeout.
+/// - `degraded_after`: Latency above which a valid response is `Degraded`.
+///
+/// Output:
+/// - `Result<HealthStatus>`; always `Ok`, as for [`check_health`].
+///
+/// Details:
+/// - Test seam: lets tests use a loopback server and a short degraded threshold.
+async fn check_health_at(
+    client: &Client,
+    url: &str,
+    timeout: Duration,
+    degraded_after: Duration,
+) -> Result<HealthStatus> {
     let start = Instant::now();
     let checked_at = start;
 
-    let timeout_duration = timeout.unwrap_or(DEFAULT_HEALTH_CHECK_TIMEOUT);
-
     // Create a request with health-check-specific timeout
-    let result = client
-        .get(HEALTH_CHECK_URL)
-        .timeout(timeout_duration)
-        .send()
-        .await;
+    let result = client.get(url).timeout(timeout).send().await;
 
     let latency = start.elapsed();
 
@@ -87,7 +109,7 @@ pub async fn check_health(client: &Client, timeout: Option<Duration>) -> Result<
                     }
 
                     // Determine status based on latency
-                    let status = if latency > DEGRADED_LATENCY_THRESHOLD {
+                    let status = if latency > degraded_after {
                         ServiceStatus::Degraded
                     } else {
                         ServiceStatus::Healthy
