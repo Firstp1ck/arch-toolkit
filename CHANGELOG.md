@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `OfficialIndex::from_packages`, which builds an index whose name lookup keeps the first package for each name.
 - `index::try_refresh_installed_cache`, `try_refresh_explicit_cache` and their `_async` twins: return `Err` when pacman fails and leave the caller's cache untouched.
 - `index::try_spawn_index_refresh`, which returns `Err(IndexError::NoRuntime)` outside a Tokio runtime instead of panicking, and `IndexRefreshHandle::wait_detailed` with typed cancellation and task errors.
+- `deps::parse_srcinfo_deps_for(srcinfo, pkgname, arch)` returns the dependencies of one split-package output for one architecture, using makepkg's override rules. `deps::parse_pkgbuild_deps_for(pkgbuild, arch)` also reads `<field>_<arch>` arrays. `deps::host_architecture()` gives the pacman architecture name of the build host. `PackageDependencies` holds the four lists; `into_parts()` returns the old tuple shape. Migration (optional): `parse_srcinfo_deps(text)` → `parse_srcinfo_deps_for(text, pkgname, deps::host_architecture()).map(PackageDependencies::into_parts)`.
 
 ### Changed
 
@@ -55,6 +56,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependency graph range merging compares bounds with alpm semantics, so equal spellings (`1.001`, `1.1`) and requirements without pkgrel (`=1.0` with `>1.0-1`) no longer give order-dependent or false incompatibilities.
 - Official package details include the epoch in `version` (`2:1.0-1`).
 - AUR search and info now return `ArchToolkitError::Parse` with the server's message when the AUR RPC answers with an error envelope (for example `Too many package results.` or `Query arg too small.`) or with a body that has no `results` array. They used to return an empty result, which with caching enabled was also cached. Real empty results are still `Ok` with an empty list.
+- PKGBUILD dependency and conflict arrays: comments, quotes, escapes and `)` inside quoted descriptions no longer end a multi-line array early or drop entries, and multi-line `conflicts=` keeps its first line. The text is still never executed.
+- `sandbox::analyze_srcinfo` reports only the named split-package output's dependencies for the host architecture, following makepkg: a field set in the output replaces the pkgbase value, and `makedepends`/`checkdepends` always come from pkgbase. `.SRCINFO` files without a matching `pkgname` section give the same result as before.
+- `sandbox::analyze_pkgbuild` includes `depends_<arch>`-style arrays for the host architecture.
+- `pacman -Si` dependency and conflict parsing no longer drops real packages such as `which`, `at` and `r`; tokens are checked against pacman's package-name rules, and `.so` entries are still skipped. Only a line that starts with `Depends On`/`Conflicts With` is read as that field, so a `Description` mentioning those words no longer is.
+- Dependency graph: optional dependencies resolve the package instead of its description; split outputs no longer inherit overridden pkgbase dependencies; other architectures' dependencies are ignored; large `.SRCINFO` files no longer take quadratic time.
 
 ### Security
 
@@ -63,6 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Mirrorlist generation and mirror discovery now reject mirror URLs containing control or whitespace characters, a query, a fragment or user credentials. Previously one crafted row could inject `pacman.conf` directives such as `SigLevel = Never` or a new repository section. Accepted URLs are emitted unchanged.
 - Package and repository names are now passed to pacman, paru and yay after `--`, and names starting with `-` are never passed to them. Previously a name such as `--help` was parsed as an option, so `is_installed("--help")` and `is_package_installed_or_provided("--help", ..)` returned `true` and `fetch_official_index_for_repos(&["--help"])` returned an empty index.
 - `check_mirror_health` rejects probe paths containing backslashes or dot segments (including percent-encoded `%2e%2e`) and checks that every probe URL stays on the mirror's scheme, host, port and base path.
+- `sandbox::analyze_pkgbuild_security` now flags command substitution inside double quotes that contain an apostrophe (for example `pkgdesc="it's $(curl …)"`), which was hidden before.
 
 ## [0.3.0] - 2026-08-08
 
