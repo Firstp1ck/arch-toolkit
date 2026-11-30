@@ -21,7 +21,7 @@ use crate::types::dependency::{
     Dependency, DependencyConstraintRange, DependencyGraphConfig, DependencyGraphResolution,
     DependencySource, DependencyStatus, PackageRef, PackageSource, ResolverConfig,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::process::{Command, Stdio};
 
@@ -1037,7 +1037,8 @@ fn requirements_compatible<'a>(requirements: impl IntoIterator<Item = &'a str>) 
 /// - `requirements`: `(version_req, parent)` pairs collected during resolution.
 ///
 /// Output:
-/// - `Some(">=2 (r1), <2 (r2)")` when no version satisfies all of them; `None` otherwise.
+/// - `Some((">=2 (r1), <2 (r2)", ["bar>=2", "bar<2"]))` when no version satisfies all of
+///   them, with the well-formed specs for a `pacman -T` check; `None` otherwise.
 ///
 /// Details:
 /// - Malformed requirements are skipped (debug log) so garbage cannot create a conflict.
@@ -1045,7 +1046,10 @@ fn requirements_compatible<'a>(requirements: impl IntoIterator<Item = &'a str>) 
 ///   input order.
 /// - The full fold being empty is not enough: a release-less provide (`bar=1.0`) satisfies
 ///   `>=1.0-2` and `<=1.0-1` at once, so the release-less projection must be empty too.
-fn incompatible_requirement_list(name: &str, requirements: &[(String, String)]) -> Option<String> {
+fn incompatible_requirement_list(
+    name: &str,
+    requirements: &[(String, String)],
+) -> Option<(String, Vec<String>)> {
     let mut usable: Vec<&(String, String)> = requirements
         .iter()
         .filter(|(requirement, parent)| {
@@ -1078,13 +1082,18 @@ fn incompatible_requirement_list(name: &str, requirements: &[(String, String)]) 
     if requirements_compatible(projected.iter().map(String::as_str)) {
         return None;
     }
-    Some(
-        usable
-            .iter()
-            .map(|(requirement, parent)| format!("{requirement} ({parent})"))
-            .collect::<Vec<_>>()
-            .join(", "),
-    )
+    let list = usable
+        .iter()
+        .map(|(requirement, parent)| format!("{requirement} ({parent})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let specs = distinct
+        .iter()
+        .map(|requirement| format!("{name}{requirement}"))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Some((list, specs))
 }
 
 /// What: Mark dependencies whose requirements from different parents contradict each other.
@@ -1100,15 +1109,40 @@ fn incompatible_requirement_list(name: &str, requirements: &[(String, String)]) 
 ///
 /// Details:
 /// - `BTreeMap` iteration keeps `conflicts` deterministic. `version_req` stays as merged.
+/// - Different installed packages can provide different versions of one virtual dependency
+///   (`java-runtime=17` and `java-runtime=27`), so contradictions are confirmed with one
+///   batched `pacman -T`: when pacman satisfies every spec, the dependency is not a
+///   conflict. Without an answer (no pacman, failure) the contradiction stands.
 fn mark_incompatible_requirements(
     deps: &mut HashMap<String, Dependency>,
     requirements: &BTreeMap<String, Vec<(String, String)>>,
     conflicts: &mut Vec<String>,
 ) {
-    for (name, pairs) in requirements {
-        let Some(list) = incompatible_requirement_list(name, pairs) else {
+    let candidates: Vec<(&String, String, Vec<String>)> = requirements
+        .iter()
+        .filter_map(|(name, pairs)| {
+            incompatible_requirement_list(name, pairs).map(|(list, specs)| (name, list, specs))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let all_specs: Vec<String> = candidates
+        .iter()
+        .flat_map(|(_, _, specs)| specs.iter().cloned())
+        .collect();
+    let deptest = run_deptest(&all_specs);
+    for (name, list, specs) in candidates {
+        if specs
+            .iter()
+            .all(|spec| deptest.satisfied(spec) == Some(true))
+        {
+            tracing::debug!(
+                dependency = name.as_str(),
+                "installed providers satisfy every version requirement"
+            );
             continue;
-        };
+        }
         let Some(entry) = deps.get_mut(name) else {
             continue;
         };
@@ -1657,7 +1691,10 @@ mod tests {
     fn ast14_incompatible_list_is_order_independent() {
         let forward = requirement_pairs(&[(">=2", "r1"), ("<2", "r2")]);
         let reverse = requirement_pairs(&[("<2", "r2"), (">=2", "r1")]);
-        let expected = Some(">=2 (r1), <2 (r2)".to_string());
+        let expected = Some((
+            ">=2 (r1), <2 (r2)".to_string(),
+            vec!["bar<2".to_string(), "bar>=2".to_string()],
+        ));
         assert_eq!(incompatible_requirement_list("bar", &forward), expected);
         assert_eq!(incompatible_requirement_list("bar", &reverse), expected);
     }
@@ -1689,8 +1726,20 @@ mod tests {
     /// - Status `Conflict`, `conflicts == ["bar"]`.
     ///
     /// Details:
-    /// - None.
+    /// - Fake `pacman -T` reports both specs unsatisfied, so the contradiction stands; one
+    ///   batched call is made.
+    #[cfg(unix)]
     fn ast14_mark_incompatible_requirements_sets_conflict() {
+        let tools = crate::test_support::FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[(
+                "-T bar<2 bar>=2",
+                crate::test_support::FakeReply::new(127, "bar<2\nbar>=2\n", ""),
+            )],
+            &crate::test_support::FakeReply::fail(1, "unexpected\n"),
+        );
+        let _path_guard = tools.isolate_path();
         let mut deps = HashMap::new();
         deps.insert(
             "bar".to_string(),
@@ -1712,6 +1761,7 @@ mod tests {
         );
         let mut conflicts = vec!["bar".to_string()];
         mark_incompatible_requirements(&mut deps, &requirements, &mut conflicts);
+        assert_eq!(tools.invocation_count("pacman"), 1);
         assert_eq!(conflicts, vec!["bar".to_string()]);
         assert_eq!(
             deps.get("bar").map(|dep| dep.status.clone()),

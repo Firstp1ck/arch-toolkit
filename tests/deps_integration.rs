@@ -1912,4 +1912,37 @@ exit 1
             }
         }
     }
+
+    #[test]
+    /// What: W02-I1-1: requirements met by different installed providers are not a conflict.
+    ///
+    /// Inputs:
+    /// - `bar=17` and `bar=27` from two parents under every parent assignment and both root
+    ///   orders; `pacman -T` confirms `bar` and both specs, then only `bar` and `bar=17`.
+    ///
+    /// Output:
+    /// - All confirmed: no conflict, `bar` `Installed`. One unconfirmed: the contradiction
+    ///   stays a conflict.
+    ///
+    /// Details:
+    /// - Mirrors `java-runtime=17`/`java-runtime=27` with `jdk17-openjdk` and `jdk-openjdk`
+    ///   installed together; host `pacman -T -- java-runtime=17 java-runtime=27` exits 0.
+    fn ast14_distinct_providers_satisfy_disjoint_requirements() {
+        for assignment in permutations(&["bar=17", "bar=27"]) {
+            let label = format!("{assignment:?}");
+            let resolutions = resolve_requirements(&assignment, &["bar", "bar=17", "bar=27"]);
+            assert_bar_conflict(&resolutions, false, &label);
+            for resolution in &resolutions {
+                assert!(
+                    matches!(bar_status(resolution), DependencyStatus::Installed { .. }),
+                    "{label}: {resolution:?}"
+                );
+            }
+            assert_bar_conflict(
+                &resolve_requirements(&assignment, &["bar", "bar=17"]),
+                true,
+                &label,
+            );
+        }
+    }
 }

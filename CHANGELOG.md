@@ -40,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Installed-or-provided checks use `pacman -T`, so virtual dependencies are recognized through `provides` and file names such as `true` no longer count as installed. Provided dependencies without a version constraint are now reported as satisfied in sandbox analysis.
 - `determine_status` no longer reports `Installed` when a version requirement could not be checked, enforces pkgrel in requirements such as `>=1.2-2`, and no longer reports a provider's version (`pacman -Q rust` printing `rustup ...`) as the dependency's installed version.
 - Dependency resolution checks versioned conflicts (`foo<1`) against the installed version instead of treating them as unconditional.
-- Dependency resolution reports contradictory requirements from different packages (`bar>=2` and `bar<2`) as a conflict, independent of input order.
+- Dependency resolution reports contradictory requirements from different packages (`bar>=2` and `bar<2`) as a conflict, independent of input order. Requirements that installed packages already satisfy, such as `java-runtime=17` and `java-runtime=27` with two JDKs installed, are not a conflict.
 - Dependency graph range merging compares bounds with alpm semantics, so equal spellings (`1.001`, `1.1`) and requirements without pkgrel (`=1.0` with `>1.0-1`) no longer give order-dependent or false incompatibilities.
 - Official package details include the epoch in `version` (`2:1.0-1`).
 
