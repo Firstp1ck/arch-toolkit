@@ -42,7 +42,7 @@ fn main() {
     let test_cases = vec![
         ("1.2.3", "1.2.4", Ordering::Less),
         ("2.0.0", "1.9.9", Ordering::Greater),
-        ("1.0", "1.0.0", Ordering::Equal),
+        ("1.0", "1.0.0", Ordering::Less),
         ("1.2.3", "1.2.3", Ordering::Equal),
         ("10.0.0", "9.99.99", Ordering::Greater),
         ("0.1.0", "0.0.9", Ordering::Greater),
@@ -67,13 +67,13 @@ fn main() {
     // Example 2: Version Comparison with Pkgrel Suffixes
     // ========================================================================
     println!("┌─ Example 2: Version Comparison with Pkgrel Suffixes ───────────┐");
-    println!("│ Pkgrel suffixes (e.g., -1, -2) are normalized for comparison│");
+    println!("│ Pkgrel compared only when both sides have one                │");
     println!("└──────────────────────────────────────────────────────────────┘");
 
     let pkgrel_cases = vec![
-        ("1.2.3-1", "1.2.3-2", Ordering::Equal), // Pkgrel is normalized, so versions are equal
-        ("1.2.3-10", "1.2.3-2", Ordering::Equal), // Pkgrel is normalized, so versions are equal
-        ("1.2.3-1", "1.2.3", Ordering::Equal),   // Pkgrel is normalized
+        ("1.2.3-1", "1.2.3-2", Ordering::Less), // pkgrel compared only when both sides have one
+        ("1.2.3-10", "1.2.3-2", Ordering::Greater), // pkgrel compared only when both sides have one
+        ("1.2.3-1", "1.2.3", Ordering::Equal),  // pkgrel compared only when both sides have one
         ("2.0.0-1", "1.9.9-5", Ordering::Greater), // Base versions differ
     ];
 
@@ -105,7 +105,7 @@ fn main() {
         ("1.2.3alpha", "1.2.3beta", Ordering::Less), // Lexicographic
         ("1.2.3alpha", "1.2.3beta", Ordering::Less),
         ("1.2.3rc1", "1.2.3rc2", Ordering::Less),
-        ("1.2.3", "1.2.3-1", Ordering::Equal), // Pkgrel is normalized, so versions are equal
+        ("1.2.3", "1.2.3-1", Ordering::Equal), // pkgrel compared only when both sides have one
     ];
 
     for (a, b, expected) in text_suffix_cases {
@@ -143,7 +143,7 @@ fn main() {
         ("1.6", "<=1.5", false),
         ("2.0.0", ">=1.0.0", true),
         ("0.9.0", ">=1.0.0", false),
-        ("1.2.3-1", ">=1.2.3", true), // Pkgrel normalized
+        ("1.2.3-1", ">=1.2.3", true), // pkgrel compared only when both sides have one
         ("1.2.2", ">=1.2.3", false),  // Note: this is a string comparison edge case
     ];
 
@@ -248,9 +248,9 @@ fn main() {
     println!("└──────────────────────────────────────────────────────────────┘");
 
     let edge_cases = vec![
-        ("1", "1.0", Ordering::Equal),            // Missing segments
-        ("1.0", "1.0.0.0", Ordering::Equal),      // Extra segments
-        ("1.2.3-10", "1.2.3-2", Ordering::Equal), // Pkgrel is normalized
+        ("1", "1.0", Ordering::Less),       // A missing segment sorts lower
+        ("1.0", "1.0.0.0", Ordering::Less), // Extra segments sort higher
+        ("1.2.3-10", "1.2.3-2", Ordering::Greater), // pkgrel compared only when both sides have one
     ];
 
     for (a, b, expected) in edge_cases {

@@ -2,7 +2,7 @@
 //!
 //! This module provides epoch/pkgver/pkgrel comparison for dependency
 //! requirement checking and version analysis. It matches libalpm's conditional
-//! pkgrel behavior while preserving the resolver's existing pkgver segmentation.
+//! pkgrel behavior using a port of libalpm's `rpmvercmp`.
 
 use std::cmp::Ordering;
 
@@ -67,52 +67,158 @@ fn normalize_version(version: &str) -> String {
     split_pkgrel(without_epoch).0.to_string()
 }
 
-/// What: Compare two pkgver-like strings by Arch-compatible numeric and text segments.
+/// What: Split a version into libalpm's epoch, version and release parts.
 ///
 /// Inputs:
-/// - `left`: Left pkgver or pkgrel string.
-/// - `right`: Right pkgver or pkgrel string.
+/// - `version`: Full or partial version text (`[epoch:]pkgver[-pkgrel]`).
 ///
 /// Output:
-/// - Returns lexical/numeric ordering for the first different segment.
+/// - `(epoch, version, release)`; epoch defaults to `"0"`, release is `None` without a `-`.
 ///
 /// Details:
-/// - Missing segments are zero and an empty text suffix sorts after a non-empty suffix, matching
-///   the existing resolver's prerelease behavior.
-fn compare_version_components(left: &str, right: &str) -> Ordering {
-    let left_parts = left.split(['.', '-']).collect::<Vec<_>>();
-    let right_parts = right.split(['.', '-']).collect::<Vec<_>>();
-    for index in 0..left_parts.len().max(right_parts.len()) {
-        let left_segment = left_parts.get(index).copied().unwrap_or("0");
-        let right_segment = right_parts.get(index).copied().unwrap_or("0");
-        let left_end = left_segment
-            .char_indices()
-            .find(|(_, character)| !character.is_ascii_digit())
-            .map_or(left_segment.len(), |(index, _)| index);
-        let right_end = right_segment
-            .char_indices()
-            .find(|(_, character)| !character.is_ascii_digit())
-            .map_or(right_segment.len(), |(index, _)| index);
-        let (left_number, left_suffix) = (&left_segment[..left_end], &left_segment[left_end..]);
-        let (right_number, right_suffix) =
-            (&right_segment[..right_end], &right_segment[right_end..]);
-        let ordering = match (left_number.parse::<u64>(), right_number.parse::<u64>()) {
-            (Ok(left_number), Ok(right_number)) => left_number.cmp(&right_number),
-            (Ok(_), Err(_)) => Ordering::Less,
-            (Err(_), Ok(_)) => Ordering::Greater,
-            (Err(_), Err(_)) => left_segment.cmp(right_segment),
+/// - Port of libalpm `parseEVR`: only a colon directly after a (possibly empty) run of ASCII
+///   digits separates the epoch, so `a:1.0` has epoch `0` and version `a:1.0`.
+/// - The release is the text after the last `-` (`1-2-3` → version `1-2`, release `3`); a
+///   trailing `-` yields an empty release.
+/// - The epoch stays text and is compared with [`rpmvercmp`], so huge epochs cannot overflow.
+pub(super) fn parse_evr(version: &str) -> (&str, &str, Option<&str>) {
+    let digits = version.bytes().take_while(u8::is_ascii_digit).count();
+    let (epoch, rest) = if version.as_bytes().get(digits) == Some(&b':') {
+        let epoch = &version[..digits];
+        (
+            if epoch.is_empty() { "0" } else { epoch },
+            &version[digits + 1..],
+        )
+    } else {
+        ("0", version)
+    };
+    match rest.rsplit_once('-') {
+        Some((pkgver, release)) => (epoch, pkgver, Some(release)),
+        None => (epoch, rest, None),
+    }
+}
+
+/// What: Compare two equally typed version segments.
+///
+/// Inputs:
+/// - `left`: Left segment bytes (all digits or all letters).
+/// - `right`: Right segment bytes of the same class.
+/// - `numeric`: Whether both segments are digit runs.
+///
+/// Output:
+/// - Ordering of the two segments.
+///
+/// Details:
+/// - Numeric runs ignore leading zeros, then the longer run wins, then bytes compare; no integer
+///   parsing, so arbitrarily long numbers cannot overflow. Alpha runs compare bytewise.
+fn compare_segment(left: &[u8], right: &[u8], numeric: bool) -> Ordering {
+    if !numeric {
+        return left.cmp(right);
+    }
+    let strip =
+        |segment: &[u8]| -> usize { segment.iter().take_while(|byte| **byte == b'0').count() };
+    let left = &left[strip(left)..];
+    let right = &right[strip(right)..];
+    left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+}
+
+/// What: Decide the order once one side ran out of segments (`rpmvercmp`'s final showdown).
+///
+/// Inputs:
+/// - `rest_left`: Unconsumed bytes of the left version.
+/// - `rest_right`: Unconsumed bytes of the right version.
+///
+/// Output:
+/// - Ordering between the two versions.
+///
+/// Details:
+/// - Both empty → equal. A remaining alpha segment sorts lower (`1.0rc < 1.0`), any other
+///   remainder sorts higher (`1.0.1 > 1.0`, `1.0+ > 1.0`).
+fn final_showdown(rest_left: &[u8], rest_right: &[u8]) -> Ordering {
+    let left_next = rest_left.first();
+    let right_next = rest_right.first();
+    if left_next.is_none() && right_next.is_none() {
+        return Ordering::Equal;
+    }
+    let left_less = (left_next.is_none() && !right_next.is_some_and(u8::is_ascii_alphabetic))
+        || left_next.is_some_and(u8::is_ascii_alphabetic);
+    if left_less {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    }
+}
+
+/// What: Length of the leading run of bytes matching `class`.
+///
+/// Inputs:
+/// - `bytes`: Bytes to scan.
+/// - `class`: Byte predicate.
+///
+/// Output:
+/// - Number of leading bytes for which `class` holds.
+///
+/// Details:
+/// - Helper for [`rpmvercmp`].
+fn run_length(bytes: &[u8], class: fn(&u8) -> bool) -> usize {
+    bytes.iter().take_while(|byte| class(byte)).count()
+}
+
+/// What: Compare two version fragments like libalpm `rpmvercmp`.
+///
+/// Inputs:
+/// - `a`: Left fragment (epoch, pkgver or pkgrel) as bytes.
+/// - `b`: Right fragment as bytes.
+///
+/// Output:
+/// - Ordering of the two fragments.
+///
+/// Details:
+/// - Splits both sides into alternating digit and letter runs separated by non-alphanumeric
+///   bytes (ASCII classes; bytes `>= 0x80` are separators, as in pacman's C locale).
+/// - A longer separator wins (`1..0 > 1.0`); a numeric run beats an alpha run; see
+///   [`compare_segment`] and [`final_showdown`] for the remaining rules.
+pub(super) fn rpmvercmp(a: &[u8], b: &[u8]) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    let (mut left, mut right) = (a, b);
+    // Like the C loop, re-check exhaustion before skipping separators: `1.0` vs `1.0.a` must
+    // reach the final showdown with `.a` still unconsumed.
+    while !left.is_empty() && !right.is_empty() {
+        let left_sep = run_length(left, |byte| !byte.is_ascii_alphanumeric());
+        let right_sep = run_length(right, |byte| !byte.is_ascii_alphanumeric());
+        left = &left[left_sep..];
+        right = &right[right_sep..];
+        if left.is_empty() || right.is_empty() {
+            break;
+        }
+        if left_sep != right_sep {
+            return left_sep.cmp(&right_sep);
+        }
+        let numeric = left[0].is_ascii_digit();
+        let class: fn(&u8) -> bool = if numeric {
+            u8::is_ascii_digit
+        } else {
+            u8::is_ascii_alphabetic
         };
+        let left_run = run_length(left, class);
+        let right_run = run_length(right, class);
+        if right_run == 0 {
+            return if numeric {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            };
+        }
+        let ordering = compare_segment(&left[..left_run], &right[..right_run], numeric);
         if ordering != Ordering::Equal {
             return ordering;
         }
-        match (left_suffix.is_empty(), right_suffix.is_empty()) {
-            (true, false) => return Ordering::Greater,
-            (false, true) => return Ordering::Less,
-            (false, false) if left_suffix != right_suffix => return left_suffix.cmp(right_suffix),
-            _ => {}
-        }
+        left = &left[left_run..];
+        right = &right[right_run..];
     }
-    Ordering::Equal
+    final_showdown(left, right)
 }
 
 /// What: Compare two Arch package versions including epoch, pkgver, and pkgrel.
@@ -125,8 +231,9 @@ fn compare_version_components(left: &str, right: &str) -> Ordering {
 /// - Returns `Ordering::Less`, `Ordering::Equal`, or `Ordering::Greater`.
 ///
 /// Details:
-/// - Numeric epoch takes precedence, followed by pkgver. Numeric pkgrel is compared only when
-///   both operands declare one, matching libalpm/pacman dependency semantics.
+/// - Port of libalpm `alpm_pkg_vercmp`: epoch, then version, then pkgrel only when both have
+///   one; segments compared like `rpmvercmp`, separators collapse but their length counts;
+///   numeric beats alpha; leading zeros ignored.
 ///
 /// # Example
 ///
@@ -139,22 +246,19 @@ fn compare_version_components(left: &str, right: &str) -> Ordering {
 /// ```
 #[must_use]
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
-    let (a_epoch, a_without_epoch) = split_epoch(a);
-    let (b_epoch, b_without_epoch) = split_epoch(b);
-    let epoch_ordering = a_epoch.cmp(&b_epoch);
-    if epoch_ordering != Ordering::Equal {
-        return epoch_ordering;
+    if a == b {
+        return Ordering::Equal;
     }
-    let (a_pkgver, a_pkgrel) = split_pkgrel(a_without_epoch);
-    let (b_pkgver, b_pkgrel) = split_pkgrel(b_without_epoch);
-    let pkgver_ordering = compare_version_components(a_pkgver, b_pkgver);
-    if pkgver_ordering != Ordering::Equal {
-        return pkgver_ordering;
-    }
-    match (a_pkgrel, b_pkgrel) {
-        (Some(a_pkgrel), Some(b_pkgrel)) => compare_version_components(a_pkgrel, b_pkgrel),
-        _ => Ordering::Equal,
-    }
+    let (a_epoch, a_version, a_release) = parse_evr(a);
+    let (b_epoch, b_version, b_release) = parse_evr(b);
+    rpmvercmp(a_epoch.as_bytes(), b_epoch.as_bytes())
+        .then_with(|| rpmvercmp(a_version.as_bytes(), b_version.as_bytes()))
+        .then_with(|| match (a_release, b_release) {
+            (Some(a_release), Some(b_release)) => {
+                rpmvercmp(a_release.as_bytes(), b_release.as_bytes())
+            }
+            _ => Ordering::Equal,
+        })
 }
 
 /// What: Check if a version satisfies a version requirement.
@@ -170,8 +274,10 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
 ///
 /// Details:
 /// - Supports operators: `>=`, `<=`, `=`, `>`, `<`.
-/// - Uses `compare_versions()` for proper version comparison (not string comparison).
+/// - Uses the libalpm comparator [`compare_versions`] (not string comparison).
 /// - Matches libalpm by comparing pkgrel only when both operands declare one.
+/// - An empty version after the operator compares against `""` like alpm, so `>=` holds for
+///   every version and `<` holds for none.
 /// - Empty or invalid requirement strings default to `true` (no constraint).
 ///
 /// # Example
@@ -319,10 +425,10 @@ mod tests {
 
     #[test]
     fn test_compare_versions_missing_segments() {
-        // Missing segments treated as "0"
-        assert_eq!(compare_versions("1.0", "1.0.0"), Ordering::Equal);
-        assert_eq!(compare_versions("1.2", "1.2.0"), Ordering::Equal);
-        assert_eq!(compare_versions("1", "1.0.0"), Ordering::Equal);
+        // vercmp: a missing segment sorts lower (`vercmp 1.0 1.0.0` = -1, table in plan 7.1).
+        assert_eq!(compare_versions("1.0", "1.0.0"), Ordering::Less);
+        assert_eq!(compare_versions("1.2", "1.2.0"), Ordering::Less);
+        assert_eq!(compare_versions("1", "1.0.0"), Ordering::Less);
         assert_eq!(compare_versions("1.2", "1.2.1"), Ordering::Less);
     }
 
@@ -387,7 +493,8 @@ mod tests {
     fn test_compare_versions_edge_cases() {
         // Edge cases
         assert_eq!(compare_versions("", ""), Ordering::Equal);
-        assert_eq!(compare_versions("0", "0.0.0"), Ordering::Equal);
+        // vercmp `0 0.0.0` = -1 (table in plan 7.1).
+        assert_eq!(compare_versions("0", "0.0.0"), Ordering::Less);
         assert_eq!(compare_versions("10.0.0", "9.9.9"), Ordering::Greater);
         assert_eq!(compare_versions("1.10.0", "1.9.9"), Ordering::Greater);
     }
@@ -414,7 +521,8 @@ mod tests {
         assert!(version_satisfies("1.5", "=1.5"));
         assert!(!version_satisfies("1.6", "=1.5"));
         assert!(!version_satisfies("1.4", "=1.5"));
-        assert!(version_satisfies("1.5.0", "=1.5"));
+        // vercmp `1.5.0 1.5` = 1, so `1.5.0` does not satisfy `=1.5`.
+        assert!(!version_satisfies("1.5.0", "=1.5"));
     }
 
     #[test]
@@ -465,6 +573,237 @@ mod tests {
         assert!(version_satisfies("1.2.3", "<=1.2.3-1"));
         assert!(version_satisfies("1.2.3-10", ">=1.2.3"));
         assert!(!version_satisfies("1.2.3-5", "=1.2.3-1"));
+    }
+
+    /// Reference answers recorded 2026-11-30 with `vercmp` from pacman 7.1.0.r9.g54d9411-4
+    /// (plan wave 2, section 7.1). Expected values come from the host tool, not this port.
+    const VERCMP_TABLE: &[(&str, &str, Ordering)] = &[
+        ("1.0", "1.0.0", Ordering::Less),
+        ("1.0rc2", "1.0rc10", Ordering::Less),
+        ("1_a", "1.a", Ordering::Equal),
+        ("1.0-1.1", "1.0", Ordering::Equal),
+        ("1.a", "1.1", Ordering::Less),
+        ("1.0a", "1.0", Ordering::Less),
+        ("2.0rc1", "2.0", Ordering::Less),
+        ("1.2-1", "1.2-2", Ordering::Less),
+        ("1.2", "1.2-2", Ordering::Equal),
+        ("1:1.0", "2.0", Ordering::Greater),
+        ("1:1.0-1", "1.0-99", Ordering::Greater),
+        ("2:1.0-1", "1:99.0-9", Ordering::Greater),
+        ("0:1.0", "1.0", Ordering::Equal),
+        ("1.2.3", "1.2.3alpha", Ordering::Greater),
+        ("1.2.3alpha", "1.2.3beta", Ordering::Less),
+        ("1.2.3-10", "1.2.4-1", Ordering::Less),
+        ("10.0.0", "9.9.9", Ordering::Greater),
+        ("1.10.0", "1.9.9", Ordering::Greater),
+        ("0", "0.0.0", Ordering::Less),
+        ("1", "1.0.0", Ordering::Less),
+        ("1.2", "1.2.0", Ordering::Less),
+        ("1.0~rc1", "1.0", Ordering::Greater),
+        ("1.001", "1.1", Ordering::Equal),
+        ("1.0.0001", "1.0.1", Ordering::Equal),
+        ("00001", "1", Ordering::Equal),
+        ("1.0+git", "1.0", Ordering::Greater),
+        ("1..0", "1.0", Ordering::Greater),
+        ("1.0.", "1.0", Ordering::Greater),
+        ("1.0alpha", "1.0.a", Ordering::Less),
+        ("1.0-1", "1.0-1.1", Ordering::Less),
+        ("1.0", "1.0-1", Ordering::Equal),
+        ("r100.abc", "r99.def", Ordering::Greater),
+        ("1:1.0", "1:1.0-1", Ordering::Equal),
+        (":1.0", "1.0", Ordering::Equal),
+        ("a:1.0", "1.0", Ordering::Less),
+        ("1.0-rc1", "1.0", Ordering::Equal),
+        ("x.1", "1.1", Ordering::Less),
+        ("1.0_1", "1.0.1", Ordering::Equal),
+        ("2.0", "1:1.0", Ordering::Less),
+        ("", "", Ordering::Equal),
+        ("", "1", Ordering::Less),
+        ("1", "", Ordering::Greater),
+        ("1.0.a", "1.0", Ordering::Greater),
+        ("1.0rc", "1.0", Ordering::Less),
+        ("1.0.rc", "1.0", Ordering::Greater),
+        ("1.0", "1.0rc1", Ordering::Greater),
+        ("1.0+", "1.0", Ordering::Greater),
+        ("1:", "1", Ordering::Greater),
+        ("1:1.0-", "1:1.0", Ordering::Equal),
+        ("1.0-", "1.0-1", Ordering::Less),
+        ("-1", "1", Ordering::Less),
+        ("1-2-3", "1-2-4", Ordering::Less),
+        ("1-2-3", "1-3-3", Ordering::Less),
+        ("1.2-2", "1.2", Ordering::Equal),
+        ("1:2", "1:10", Ordering::Less),
+        ("01:1", "1:1", Ordering::Equal),
+        ("1.0-1", "1.0-01", Ordering::Equal),
+        ("1.0-1.5", "1.0-1.10", Ordering::Less),
+        ("1ä0", "1.0", Ordering::Greater),
+        ("1.0ä", "1.0", Ordering::Greater),
+        ("99999999999999999999:1", "1:1", Ordering::Greater),
+        (
+            "123456789012345678901234567890",
+            "123456789012345678901234567891",
+            Ordering::Less,
+        ),
+        ("1.2.3-1", "1.2.3-2", Ordering::Less),
+        ("1.2.3-10", "1.2.3-2", Ordering::Greater),
+        ("1", "1.0", Ordering::Less),
+        ("1.0", "1.0.0.0", Ordering::Less),
+        ("0.1.0", "0.0.9", Ordering::Greater),
+        ("10.0.0", "9.99.99", Ordering::Greater),
+    ];
+
+    /// What: Verify `compare_versions` matches the recorded `vercmp` table in both directions.
+    ///
+    /// Inputs:
+    /// - `VERCMP_TABLE` pairs recorded from host `vercmp`.
+    ///
+    /// Output:
+    /// - Each pair and its reverse give the `vercmp` answer.
+    ///
+    /// Details:
+    /// - Pure port of the review repro `ast03_compare_versions_vs_host_vercmp`.
+    #[test]
+    fn ast03_compare_versions_matches_vercmp_table() {
+        for (left, right, expected) in VERCMP_TABLE {
+            assert_eq!(
+                compare_versions(left, right),
+                *expected,
+                "compare_versions({left:?}, {right:?})"
+            );
+            assert_eq!(
+                compare_versions(right, left),
+                expected.reverse(),
+                "compare_versions({right:?}, {left:?})"
+            );
+        }
+    }
+
+    /// What: Verify requirement operators use the alpm comparator.
+    ///
+    /// Inputs:
+    /// - Fixed versions and requirements whose answers come from `vercmp` and `pacman -T`.
+    ///
+    /// Output:
+    /// - Each operator returns the alpm answer.
+    ///
+    /// Details:
+    /// - An empty version after the operator compares against `""` (`pacman -T 'pacman>='` exits 0).
+    #[test]
+    fn ast03_version_satisfies_operators() {
+        assert!(!version_satisfies("1.0rc2", ">=1.0rc10"));
+        assert!(!version_satisfies("1.0rc2", ">1.0rc10"));
+        assert!(version_satisfies("1.0rc2", "<1.0rc10"));
+        assert!(version_satisfies("1.0rc2", "<=1.0rc10"));
+        assert!(!version_satisfies("1.0rc2", "=1.0rc10"));
+        assert!(version_satisfies("1.2-1", "=1.2"));
+        assert!(version_satisfies("1.2-1", ">=1.2"));
+        assert!(!version_satisfies("1.2-1", "<1.2"));
+        assert!(!version_satisfies("1.2-1", ">=1.2-2"));
+        assert!(version_satisfies("1.0", ">="));
+        assert!(!version_satisfies("1.0", "<"));
+    }
+
+    /// What: Verify very long numeric segments and epochs do not overflow.
+    ///
+    /// Inputs:
+    /// - A 30-digit pkgver pair and a 20-digit epoch from the `vercmp` table.
+    ///
+    /// Output:
+    /// - Orderings match `vercmp`.
+    ///
+    /// Details:
+    /// - 0.3.0 parsed segments as `u64`, so the 20-digit epoch silently became 0.
+    #[test]
+    fn ast03_no_overflow_on_long_numbers() {
+        assert_eq!(
+            compare_versions(
+                "123456789012345678901234567890",
+                "123456789012345678901234567891"
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_versions("99999999999999999999:1", "1:1"),
+            Ordering::Greater
+        );
+    }
+
+    /// What: Differential check of `compare_versions` against the host `vercmp`.
+    ///
+    /// Inputs:
+    /// - `ATK_VERCMP_PAIRS`: optional path to a tab-separated `a<TAB>b<TAB>vercmp` file
+    ///   (the planning corpus `pairs_exp.txt`); otherwise a seeded random corpus checked
+    ///   against `/usr/bin/vercmp`.
+    ///
+    /// Output:
+    /// - Panics listing the first mismatches; prints the number of checked pairs.
+    ///
+    /// Details:
+    /// - `#[ignore]`d because it depends on host tools or files; run with
+    ///   `cargo test --lib deps::version -- --ignored`.
+    #[test]
+    #[ignore = "needs host vercmp or ATK_VERCMP_PAIRS"]
+    fn ast03_matches_host_vercmp_random() {
+        let pairs: Vec<(String, String, i32)> = if let Ok(path) = std::env::var("ATK_VERCMP_PAIRS")
+        {
+            std::fs::read_to_string(path)
+                .expect("read ATK_VERCMP_PAIRS")
+                .lines()
+                .filter_map(|line| {
+                    let mut fields = line.split('\t');
+                    let left = fields.next()?.to_string();
+                    let right = fields.next()?.to_string();
+                    let expected = fields.next()?.trim().parse().ok()?;
+                    Some((left, right, expected))
+                })
+                .collect()
+        } else {
+            let alphabet = [
+                "0", "1", "2", "3", "9", "a", "b", "z", ".", "_", "-", ":", "+", "~", "ä", "rc",
+                "alpha", "beta", "00", "10",
+            ];
+            let mut state: u64 = 0x5eed_2026_1130;
+            let mut next = move || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                usize::try_from(state >> 33).unwrap_or(0)
+            };
+            let word = |next: &mut dyn FnMut() -> usize| {
+                (0..next() % 6)
+                    .map(|_| alphabet[next() % alphabet.len()])
+                    .collect::<String>()
+            };
+            (0..2000)
+                .map(|_| {
+                    let left = word(&mut next);
+                    let right = word(&mut next);
+                    let output = std::process::Command::new("/usr/bin/vercmp")
+                        .args([&left, &right])
+                        .output()
+                        .expect("run /usr/bin/vercmp");
+                    let expected = String::from_utf8_lossy(&output.stdout)
+                        .trim()
+                        .parse()
+                        .expect("vercmp prints an integer");
+                    (left, right, expected)
+                })
+                .collect()
+        };
+        let mismatches: Vec<_> = pairs
+            .iter()
+            .filter(|(left, right, expected)| {
+                let actual = match compare_versions(left, right) {
+                    Ordering::Less => -1,
+                    Ordering::Equal => 0,
+                    Ordering::Greater => 1,
+                };
+                actual != expected.signum()
+            })
+            .take(20)
+            .collect();
+        println!("checked={} mismatches={}", pairs.len(), mismatches.len());
+        assert!(mismatches.is_empty(), "mismatches: {mismatches:?}");
     }
 
     #[test]

@@ -203,7 +203,7 @@ conflicts = conflicting-pkg
         compare_versions("1.2.3", "1.2.3alpha")
     );
     println!(
-        "  compare_versions(\"1.2.3-1\", \"1.2.3-2\"): {:?} (pkgrel normalized)",
+        "  compare_versions(\"1.2.3-1\", \"1.2.3-2\"): {:?} (pkgrel compared)",
         compare_versions("1.2.3-1", "1.2.3-2")
     );
     println!(
