@@ -3,6 +3,7 @@
 //! This module provides functions to determine where a dependency package comes from
 //! (official repository, AUR, or local) and to identify critical system packages.
 
+use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
 use crate::types::dependency::DependencySource;
 use std::collections::HashSet;
 use std::hash::BuildHasher;
@@ -41,10 +42,14 @@ pub fn determine_dependency_source<S: BuildHasher>(
     installed: &HashSet<String, S>,
 ) -> (DependencySource, bool) {
     if !installed.contains(name) {
+        if is_option_like(name) {
+            tracing::debug!("Skipping pacman -Si {}: operand starts with '-'", name);
+            return (DependencySource::Aur, false);
+        }
         // Not installed - check if it exists in official repos first
         // Only default to AUR if it's not found in official repos
         let output = Command::new("pacman")
-            .args(["-Si", name])
+            .args(["-Si", END_OF_OPTIONS, name])
             .env("LC_ALL", "C")
             .env("LANG", "C")
             .stdin(Stdio::null())
@@ -93,17 +98,22 @@ pub fn determine_dependency_source<S: BuildHasher>(
     }
 
     // Package is installed - check which repository it came from
-    let output = Command::new("pacman")
-        .args(["-Qi", name])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+    if is_option_like(name) {
+        tracing::debug!("Skipping pacman -Qi {}: operand starts with '-'", name);
+    }
+    let output = (!is_option_like(name)).then(|| {
+        Command::new("pacman")
+            .args(["-Qi", END_OF_OPTIONS, name])
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+    });
 
     match output {
-        Ok(output) if output.status.success() => {
+        Some(Ok(output)) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout);
             // Look for "Repository" field in pacman -Qi output
             for line in text.lines() {

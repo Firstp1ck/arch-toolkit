@@ -4,6 +4,7 @@
 //! that depend on packages being removed. It uses breadth-first search (BFS) traversal
 //! with `pacman -Qi` queries to build a complete dependency graph.
 
+use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
 use crate::deps::query::get_installed_packages;
 use crate::error::{ArchToolkitError, Result};
 use crate::types::dependency::{
@@ -546,9 +547,15 @@ fn convert_entry(name: String, entry: AggregatedEntry) -> Dependency {
 /// - Parses key-value fields such as repository, groups, and required-by lists for downstream processing.
 /// - Sets `LC_ALL=C` and `LANG=C` for consistent locale-independent output.
 fn fetch_pkg_info(name: &str) -> Result<PkgInfo> {
+    if is_option_like(name) {
+        tracing::debug!("Skipping pacman -Qi {}: operand starts with '-'", name);
+        return Err(ArchToolkitError::Parse(format!(
+            "pacman -Qi {name} skipped: operand starts with '-'"
+        )));
+    }
     tracing::debug!("Running: pacman -Qi {}", name);
     let output = Command::new("pacman")
-        .args(["-Qi", name])
+        .args(["-Qi", END_OF_OPTIONS, name])
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .stdin(Stdio::null())

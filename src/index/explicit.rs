@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::process::{Command, Stdio};
 
+use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
 use crate::error::{ArchToolkitError, Result};
 use crate::types::index::InstalledPackagesMode;
 
@@ -184,10 +185,15 @@ pub fn is_explicit(
         return cache_ref.contains(name);
     }
 
+    if is_option_like(name) {
+        tracing::debug!("Skipping pacman -Qe {}: operand starts with '-'", name);
+        return false;
+    }
+
     // Query pacman directly if no cache
     let args: &[&str] = match mode {
-        InstalledPackagesMode::LeafOnly => &["-Qet", name],
-        InstalledPackagesMode::AllExplicit => &["-Qe", name],
+        InstalledPackagesMode::LeafOnly => &["-Qet", END_OF_OPTIONS, name],
+        InstalledPackagesMode::AllExplicit => &["-Qe", END_OF_OPTIONS, name],
     };
 
     tracing::debug!("Running: pacman {:?}", args);

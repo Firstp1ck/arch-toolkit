@@ -645,4 +645,161 @@ mod tests {
 
         assert_eq!(name_versions(&index), expected_sl_pairs());
     }
+
+    /// No recorded invocations.
+    #[cfg(unix)]
+    const NO_CALLS: [Vec<String>; 0] = [];
+
+    /// What: Fake `pacman` that parses options before `--` like the real tool.
+    ///
+    /// Inputs:
+    /// - `replies`: Canned replies (matched with standalone `--` removed).
+    ///
+    /// Output:
+    /// - Fake tool directory; unknown operands exit 1 with "not found".
+    ///
+    /// Details:
+    /// - `-h`/`--help` before `--` prints usage and exits 0 (host evidence, wave-1 plan 6.2).
+    #[cfg(unix)]
+    fn getopt_pacman(replies: &[(&str, FakeReply)]) -> FakeTools {
+        let tools = FakeTools::new();
+        tools.canned_getopt(
+            "pacman",
+            replies,
+            &FakeReply::fail(1, "error: package 'X' was not found\n"),
+        );
+        tools
+    }
+
+    /// What: Owned argv lists for comparison with [`FakeTools::invocations`].
+    ///
+    /// Inputs:
+    /// - `calls`: Expected argument lists.
+    ///
+    /// Output:
+    /// - Same lists as `Vec<Vec<String>>`.
+    ///
+    /// Details:
+    /// - None.
+    #[cfg(unix)]
+    fn argv(calls: &[&[&str]]) -> Vec<Vec<String>> {
+        calls
+            .iter()
+            .map(|call| call.iter().map(ToString::to_string).collect())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: SON-08 reproduction: an option-like name is not installed and spawns nothing.
+    ///
+    /// Inputs:
+    /// - `is_installed("--help", None)` with a getopt-emulating fake pacman.
+    ///
+    /// Output:
+    /// - `false`; no pacman call.
+    ///
+    /// Details:
+    /// - 0.3.0 ran `pacman -Q --help`, which prints usage and exits 0, so it answered `true`.
+    fn son08_is_installed_option_like_name_is_false_without_subprocess() {
+        let tools = getopt_pacman(&[]);
+        let _path_guard = tools.isolate_path();
+
+        assert!(!is_installed("--help", None));
+        assert_eq!(tools.invocations("pacman"), NO_CALLS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: `is_installed` passes `--` before the package name.
+    ///
+    /// Inputs:
+    /// - Fake pacman knowing `foo`.
+    ///
+    /// Output:
+    /// - `true`; argv `["-Q", "--", "foo"]`.
+    ///
+    /// Details:
+    /// - None.
+    fn son08_is_installed_passes_end_of_options() {
+        let tools = getopt_pacman(&[("-Q foo", FakeReply::ok("foo 1.0-1\n"))]);
+        let _path_guard = tools.isolate_path();
+
+        assert!(is_installed("foo", None));
+        assert_eq!(tools.invocations("pacman"), argv(&[&["-Q", "--", "foo"]]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: `is_explicit` passes `--` in both modes and skips option-like names.
+    ///
+    /// Inputs:
+    /// - Fake pacman knowing `foo` for `-Qet` and `-Qe`; then `is_explicit("-h", ..)`.
+    ///
+    /// Output:
+    /// - `true` with argv `-Qet -- foo` / `-Qe -- foo`; `false` and no call for `-h`.
+    ///
+    /// Details:
+    /// - 0.3.0 ran `pacman -Qe -h` (usage, exit 0) and answered `true`.
+    fn son08_is_explicit_passes_end_of_options() {
+        let tools = getopt_pacman(&[
+            ("-Qet foo", FakeReply::ok("foo 1.0-1\n")),
+            ("-Qe foo", FakeReply::ok("foo 1.0-1\n")),
+        ]);
+        let _path_guard = tools.isolate_path();
+
+        assert!(is_explicit("foo", InstalledPackagesMode::LeafOnly, None));
+        assert!(is_explicit("foo", InstalledPackagesMode::AllExplicit, None));
+        assert!(!is_explicit("-h", InstalledPackagesMode::AllExplicit, None));
+        assert_eq!(
+            tools.invocations("pacman"),
+            argv(&[&["-Qet", "--", "foo"], &["-Qe", "--", "foo"]])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: SON-08 reproduction: an option-like repository name fails the index fetch.
+    ///
+    /// Inputs:
+    /// - `fetch_official_index_for_repos(&["--help"])` with a getopt-emulating fake.
+    ///
+    /// Output:
+    /// - `Err` naming `--help`; no pacman call.
+    ///
+    /// Details:
+    /// - 0.3.0 ran `pacman -Sl --help` (usage, exit 0) and returned an empty index.
+    fn son08_fetch_repos_option_like_repo_is_err() {
+        let tools = getopt_pacman(&[]);
+        let _path_guard = tools.isolate_path();
+
+        let err = arch_toolkit::index::fetch_official_index_for_repos(&["--help"])
+            .expect_err("option-like repository must fail");
+        assert!(err.to_string().contains("--help"), "{err}");
+        assert_eq!(tools.invocations("pacman"), NO_CALLS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: Regression: `pacman -Sl -- core` output still builds the index.
+    ///
+    /// Inputs:
+    /// - Fake pacman printing `core acl 2.4.0-1 [installed]` for `-Sl core`.
+    ///
+    /// Output:
+    /// - Index with `acl` in `core`; argv `["-Sl", "--", "core"]`.
+    ///
+    /// Details:
+    /// - Output parsing is unchanged by the added `--`.
+    fn son08_fetch_repos_passes_end_of_options() {
+        let tools = getopt_pacman(&[("-Sl core", FakeReply::ok("core acl 2.4.0-1 [installed]\n"))]);
+        let _path_guard = tools.isolate_path();
+
+        let index = arch_toolkit::index::fetch_official_index_for_repos(&["core"])
+            .expect("fake pacman fetch");
+        assert_eq!(index.pkgs.len(), 1);
+        assert_eq!(index.pkgs[0].name, "acl");
+        assert_eq!(index.pkgs[0].repo, "core");
+        assert_eq!(tools.invocations("pacman"), argv(&[&["-Sl", "--", "core"]]));
+    }
 }

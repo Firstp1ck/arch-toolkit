@@ -4,6 +4,7 @@
 //! upgradable packages, provided packages, and package versions. All functions gracefully
 //! degrade when pacman is unavailable, returning empty sets or None as appropriate.
 
+use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
 use crate::error::{ArchToolkitError, Result};
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
@@ -202,10 +203,14 @@ fn check_if_provided<S: BuildHasher>(
     name: &str,
     _installed: &HashSet<String, S>,
 ) -> Option<String> {
+    if is_option_like(name) {
+        tracing::debug!("Skipping pacman -Qqo {}: operand starts with '-'", name);
+        return None;
+    }
     // Use pacman -Qqo to check which package provides this name
     // This is efficient - pacman does the lookup internally
     let output = Command::new("pacman")
-        .args(["-Qqo", name])
+        .args(["-Qqo", END_OF_OPTIONS, name])
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .stdin(Stdio::null())
@@ -296,8 +301,14 @@ pub fn is_package_installed_or_provided<S: BuildHasher>(
 /// # Ok::<(), arch_toolkit::error::ArchToolkitError>(())
 /// ```
 pub fn get_installed_version(name: &str) -> Result<String> {
+    if is_option_like(name) {
+        tracing::debug!("Skipping pacman -Q {}: operand starts with '-'", name);
+        return Err(ArchToolkitError::PackageNotFound {
+            package: name.to_string(),
+        });
+    }
     let output = Command::new("pacman")
-        .args(["-Q", name])
+        .args(["-Q", END_OF_OPTIONS, name])
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .stdin(Stdio::null())
@@ -467,8 +478,12 @@ pub fn get_foreign_packages() -> HashSet<String> {
 /// ```
 #[must_use]
 pub fn get_available_version(name: &str) -> Option<String> {
+    if is_option_like(name) {
+        tracing::debug!("Skipping pacman -Si {}: operand starts with '-'", name);
+        return None;
+    }
     let output = Command::new("pacman")
-        .args(["-Si", name])
+        .args(["-Si", END_OF_OPTIONS, name])
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .stdin(Stdio::null())

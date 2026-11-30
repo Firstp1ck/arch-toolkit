@@ -166,6 +166,57 @@ impl FakeTools {
         replies: &[(&str, FakeReply)],
         fallback: &FakeReply,
     ) -> PathBuf {
+        self.canned_with_prelude(name, "", replies, fallback)
+    }
+
+    /// What: Like [`FakeTools::canned`], but options before `--` behave like real pacman/paru/yay.
+    ///
+    /// Inputs:
+    /// - `name`: Executable name (e.g. `pacman`).
+    /// - `replies`: `(args, reply)` pairs matched as in [`FakeTools::canned`].
+    /// - `fallback`: Reply for any other argument list.
+    ///
+    /// Output:
+    /// - Path of the created executable.
+    ///
+    /// Details:
+    /// - An `-h`, `--help` or `--version` argument before the first standalone `--` prints a
+    ///   usage line (`usage:  <name> <operation> [...]`) and exits 0, as the real tools do
+    ///   (`pacman -Q --help`). After `--` such arguments are ordinary operands.
+    /// - Use it to reproduce option injection through operands.
+    pub fn canned_getopt(
+        &self,
+        name: &str,
+        replies: &[(&str, FakeReply)],
+        fallback: &FakeReply,
+    ) -> PathBuf {
+        let prelude = format!(
+            "for a in \"$@\"; do\n  [[ \"$a\" == \"--\" ]] && break\n  case \"$a\" in -h|--help|--version) printf 'usage:  %s <operation> [...]\\n' {}; exit 0 ;; esac\ndone\n",
+            shell_quote(name)
+        );
+        self.canned_with_prelude(name, &prelude, replies, fallback)
+    }
+
+    /// What: Build a canned-reply tool with optional bash code before the reply table.
+    ///
+    /// Inputs:
+    /// - `name`: Executable name.
+    /// - `prelude`: Bash code run before matching (may `exit`).
+    /// - `replies`: `(args, reply)` pairs.
+    /// - `fallback`: Reply for any other argument list.
+    ///
+    /// Output:
+    /// - Path of the created executable.
+    ///
+    /// Details:
+    /// - Shared by [`FakeTools::canned`] and [`FakeTools::canned_getopt`].
+    fn canned_with_prelude(
+        &self,
+        name: &str,
+        prelude: &str,
+        replies: &[(&str, FakeReply)],
+        fallback: &FakeReply,
+    ) -> PathBuf {
         let mut cases = String::new();
         for (index, (args, reply)) in replies.iter().enumerate() {
             let stem = self.write_reply(name, &index.to_string(), reply);
@@ -173,7 +224,7 @@ impl FakeTools {
         }
         let fallback_stem = self.write_reply(name, "fallback", fallback);
         let body = format!(
-            "norm=()\nfor a in \"$@\"; do [[ \"$a\" == \"--\" ]] || norm+=(\"$a\"); done\ncase \"${{norm[*]}}\" in\n{cases}  *) {fallback_stem} ;;\nesac\n"
+            "{prelude}norm=()\nfor a in \"$@\"; do [[ \"$a\" == \"--\" ]] || norm+=(\"$a\"); done\ncase \"${{norm[*]}}\" in\n{cases}  *) {fallback_stem} ;;\nesac\n"
         );
         self.script(name, &body)
     }
@@ -419,6 +470,39 @@ mod tests {
         assert_eq!(
             tools.invocations("tool"),
             vec![Vec::<String>::new(), vec![String::new()]]
+        );
+    }
+
+    /// What: `canned_getopt` prints usage for options before `--` only.
+    ///
+    /// Inputs:
+    /// - Fake `tool` knowing `-Q foo`, run with `-Q --help`, `-Q -- --help` and `-Q -- foo`.
+    ///
+    /// Output:
+    /// - Usage and exit 0; fallback exit 1; canned reply.
+    ///
+    /// Details:
+    /// - Mirrors the host evidence `pacman -Q --help` (usage, 0) vs `pacman -Q -- --help` (1).
+    #[test]
+    fn canned_getopt_emulates_option_parsing() {
+        use super::FakeReply;
+        let tools = FakeTools::new();
+        let tool = tools.canned_getopt(
+            "tool",
+            &[("-Q foo", FakeReply::ok("foo 1.0-1\n"))],
+            &FakeReply::fail(1, "error: package not found\n"),
+        );
+        let run = |args: &[&str]| Command::new(&tool).args(args).output().expect("run fake");
+        let usage = run(&["-Q", "--help"]);
+        assert!(usage.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&usage.stdout),
+            "usage:  tool <operation> [...]\n"
+        );
+        assert_eq!(run(&["-Q", "--", "--help"]).status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8_lossy(&run(&["-Q", "--", "foo"]).stdout),
+            "foo 1.0-1\n"
         );
     }
 }

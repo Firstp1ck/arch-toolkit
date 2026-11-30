@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::process::{Command, Stdio};
 
+use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
 use crate::error::{ArchToolkitError, Result};
 
 /// What: Query pacman for all installed packages and optionally update a cache.
@@ -164,10 +165,15 @@ pub fn is_installed(name: &str, cache: Option<&HashSet<String>>) -> bool {
         return cache_ref.contains(name);
     }
 
+    if is_option_like(name) {
+        tracing::debug!("Skipping pacman -Q {}: operand starts with '-'", name);
+        return false;
+    }
+
     // Query pacman directly if no cache
     tracing::debug!("Running: pacman -Q {}", name);
     let output = Command::new("pacman")
-        .args(["-Q", name])
+        .args(["-Q", END_OF_OPTIONS, name])
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .stdin(Stdio::null())

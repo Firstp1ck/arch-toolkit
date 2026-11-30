@@ -2,6 +2,7 @@
 
 use std::process::{Command, Stdio};
 
+use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
 use crate::error::{ArchToolkitError, Result};
 use crate::types::index::{OfficialIndex, OfficialPackage};
 
@@ -329,9 +330,18 @@ fn fetch_via_pacman(repos: &[&str]) -> Result<OfficialIndex> {
     let mut pkgs = Vec::new();
 
     for repo in repos {
+        if is_option_like(repo) {
+            tracing::debug!(
+                "Skipping pacman -Sl {}: repository name starts with '-'",
+                repo
+            );
+            return Err(ArchToolkitError::Parse(format!(
+                "pacman -Sl {repo} skipped: repository name starts with '-'"
+            )));
+        }
         tracing::debug!("Running: pacman -Sl {}", repo);
         let output = Command::new("pacman")
-            .args(["-Sl", repo])
+            .args(["-Sl", END_OF_OPTIONS, repo])
             .env("LC_ALL", "C")
             .env("LANG", "C")
             .stdin(Stdio::null())

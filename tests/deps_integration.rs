@@ -6,6 +6,8 @@
 
 #![cfg(feature = "deps")]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -147,6 +149,8 @@ fn test_dependency_resolver_empty() -> Result<()> {
 #[test]
 #[ignore = "Requires pacman to be available"]
 fn test_dependency_resolver_real_package() -> Result<()> {
+    #[cfg(unix)]
+    let _host = common::fake_tools::ToolPathGuard::host();
     let resolver = DependencyResolver::new();
     let packages = vec![PackageRef {
         name: "pacman".to_string(),
@@ -171,6 +175,8 @@ fn test_dependency_resolver_real_package() -> Result<()> {
 #[test]
 #[ignore = "Requires pacman to be available"]
 fn test_dependency_resolver_multiple_packages() -> Result<()> {
+    #[cfg(unix)]
+    let _host = common::fake_tools::ToolPathGuard::host();
     let resolver = DependencyResolver::new();
     let packages = vec![
         PackageRef {
@@ -508,6 +514,8 @@ fn test_reverse_dependency_analyzer_empty() -> Result<()> {
 #[test]
 #[ignore = "Requires pacman to be available and package to be installed"]
 fn test_reverse_dependency_analyzer_real_package() -> Result<()> {
+    #[cfg(unix)]
+    let _host = common::fake_tools::ToolPathGuard::host();
     let analyzer = ReverseDependencyAnalyzer::new();
     let packages = vec![PackageRef {
         name: "glibc".to_string(),
@@ -529,6 +537,8 @@ fn test_reverse_dependency_analyzer_real_package() -> Result<()> {
 #[test]
 #[ignore = "Requires pacman to be available"]
 fn test_reverse_dependency_analyzer_uninstalled_package() -> Result<()> {
+    #[cfg(unix)]
+    let _host = common::fake_tools::ToolPathGuard::host();
     let analyzer = ReverseDependencyAnalyzer::new();
     let packages = vec![PackageRef {
         name: "nonexistent-package-xyz123".to_string(),
@@ -550,6 +560,8 @@ fn test_reverse_dependency_analyzer_uninstalled_package() -> Result<()> {
 #[test]
 #[ignore = "Requires pacman to be available and packages to be installed"]
 fn test_reverse_dependency_analyzer_multiple_packages() -> Result<()> {
+    #[cfg(unix)]
+    let _host = common::fake_tools::ToolPathGuard::host();
     let analyzer = ReverseDependencyAnalyzer::new();
     let packages = vec![
         PackageRef {
@@ -585,6 +597,8 @@ fn test_reverse_dependency_analyzer_multiple_packages() -> Result<()> {
 #[test]
 #[ignore = "Requires pacman to be available"]
 fn test_get_installed_packages_integration() -> Result<()> {
+    #[cfg(unix)]
+    let _host = common::fake_tools::ToolPathGuard::host();
     let packages = get_installed_packages()?;
     // Should have at least some packages on a real system
     println!("Found {} installed packages", packages.len());
@@ -597,6 +611,8 @@ fn test_get_installed_packages_integration() -> Result<()> {
 #[test]
 #[ignore = "Requires pacman to be available"]
 fn test_get_upgradable_packages_integration() -> Result<()> {
+    #[cfg(unix)]
+    let _host = common::fake_tools::ToolPathGuard::host();
     let packages = get_upgradable_packages()?;
     // May be empty if system is up to date
     println!("Found {} upgradable packages", packages.len());
@@ -664,5 +680,485 @@ mod aur_tests {
         let result: arch_toolkit::error::Result<String> =
             fetch_srcinfo(&client, "nonexistent-package-xyz123").await;
         assert!(result.is_err());
+    }
+}
+
+/// Hermetic fake-tool tests for operand passing (AST-17).
+#[cfg(unix)]
+mod operand_tests {
+    use super::common::fake_tools::{FakeReply, FakeTools};
+    use arch_toolkit::deps::{
+        DependencyResolver, batch_fetch_official_deps, determine_dependency_source,
+        fetch_package_conflicts, get_available_version, get_installed_required_by,
+        get_installed_version, has_installed_required_by, is_package_installed_or_provided,
+    };
+    use arch_toolkit::error::ArchToolkitError;
+    use arch_toolkit::{DependencySource, PackageRef, PackageSource};
+    use std::collections::{HashMap, HashSet};
+
+    /// No recorded invocations.
+    #[cfg(unix)]
+    const NO_CALLS: [Vec<String>; 0] = [];
+
+    /// What: Fake tool that parses options before `--` like the real one.
+    ///
+    /// Inputs:
+    /// - `tools`: Fake-tool directory to add the tool to.
+    /// - `name`: Tool name (`pacman`, `paru`, `yay`).
+    /// - `replies`: Canned replies (matched with standalone `--` removed).
+    ///
+    /// Output:
+    /// - None; the tool is written into `tools`.
+    ///
+    /// Details:
+    /// - Unknown operands exit 1 with "not found"; `--help` before `--` prints usage, exit 0.
+    fn getopt_tool(tools: &FakeTools, name: &str, replies: &[(&str, FakeReply)]) {
+        tools.canned_getopt(
+            name,
+            replies,
+            &FakeReply::fail(1, "error: package 'X' was not found\n"),
+        );
+    }
+
+    /// What: Calls of `name` whose argv contains `operand`.
+    ///
+    /// Inputs:
+    /// - `tools`: Fake-tool directory.
+    /// - `name`: Tool name.
+    /// - `operand`: Argument to look for.
+    ///
+    /// Output:
+    /// - Matching raw argv lists.
+    ///
+    /// Details:
+    /// - None.
+    fn calls_with(tools: &FakeTools, name: &str, operand: &str) -> Vec<Vec<String>> {
+        tools
+            .invocations(name)
+            .into_iter()
+            .filter(|args| args.iter().any(|a| a == operand))
+            .collect()
+    }
+
+    /// What: Owned argv for comparisons.
+    ///
+    /// Inputs:
+    /// - `args`: Expected arguments.
+    ///
+    /// Output:
+    /// - `Vec<String>`.
+    ///
+    /// Details:
+    /// - None.
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(ToString::to_string).collect()
+    }
+
+    /// What: `pacman -Si`/`-Qi` block for one package.
+    ///
+    /// Inputs:
+    /// - `name`: Package name.
+    /// - `repo`: Repository field.
+    /// - `depends`: `Depends On` value.
+    ///
+    /// Output:
+    /// - Info block ending in a blank line.
+    ///
+    /// Details:
+    /// - Field layout as printed by pacman 7 with `LC_ALL=C`.
+    fn info_block(name: &str, repo: &str, depends: &str) -> String {
+        format!(
+            "Repository      : {repo}\nName            : {name}\nVersion         : 1.0-1\nDepends On      : {depends}\nConflicts With  : None\nRequired By     : None\n\n"
+        )
+    }
+
+    #[test]
+    /// What: AST-17 reproduction: an option-like name is neither installed nor provided.
+    ///
+    /// Inputs:
+    /// - `is_package_installed_or_provided("--help", ∅, ∅)` with a getopt-emulating pacman.
+    ///
+    /// Output:
+    /// - `false`; no `-Qqo` call.
+    ///
+    /// Details:
+    /// - 0.3.0 ran `pacman -Qqo --help` (usage, exit 0) and answered `true`.
+    fn ast17_installed_or_provided_option_like_is_false() {
+        let tools = FakeTools::new();
+        getopt_tool(&tools, "pacman", &[]);
+        let _path_guard = tools.isolate_path();
+        let empty = HashSet::new();
+
+        assert!(!is_package_installed_or_provided("--help", &empty, &empty));
+        assert_eq!(tools.invocations("pacman"), NO_CALLS);
+    }
+
+    #[test]
+    /// What: `-Qqo` receives `--` before the provided name.
+    ///
+    /// Inputs:
+    /// - Fake pacman answering `-Qqo libfoo.so` with `libfoo`.
+    ///
+    /// Output:
+    /// - `true`; argv `["-Qqo", "--", "libfoo.so"]`.
+    ///
+    /// Details:
+    /// - None.
+    fn ast17_installed_or_provided_passes_end_of_options() {
+        let tools = FakeTools::new();
+        getopt_tool(
+            &tools,
+            "pacman",
+            &[("-Qqo libfoo.so", FakeReply::ok("libfoo\n"))],
+        );
+        let _path_guard = tools.isolate_path();
+        let empty = HashSet::new();
+
+        assert!(is_package_installed_or_provided(
+            "libfoo.so",
+            &empty,
+            &empty
+        ));
+        assert_eq!(
+            tools.invocations("pacman"),
+            vec![argv(&["-Qqo", "--", "libfoo.so"])]
+        );
+    }
+
+    #[test]
+    /// What: AST-17 reproduction: option-like names are "not found" for `get_installed_version`.
+    ///
+    /// Inputs:
+    /// - `get_installed_version("--help")`, then `"foo"` with fake output `foo 1.2-1`.
+    ///
+    /// Output:
+    /// - `PackageNotFound`; then `Ok("1.2")` with argv `["-Q", "--", "foo"]`.
+    ///
+    /// Details:
+    /// - 0.3.0 parsed pacman's usage line and returned `Ok("pacman {")`-style garbage.
+    /// - Regression: the current pkgrel stripping is kept (wave 2 changes it).
+    fn ast17_get_installed_version_option_like_is_not_found() {
+        let tools = FakeTools::new();
+        getopt_tool(
+            &tools,
+            "pacman",
+            &[("-Q foo", FakeReply::ok("foo 1.2-1\n"))],
+        );
+        let _path_guard = tools.isolate_path();
+
+        let err = get_installed_version("--help").expect_err("option-like name");
+        assert!(
+            matches!(err, ArchToolkitError::PackageNotFound { ref package } if package == "--help"),
+            "{err:?}"
+        );
+        assert_eq!(get_installed_version("foo").expect("foo installed"), "1.2");
+        assert_eq!(
+            tools.invocations("pacman"),
+            vec![argv(&["-Q", "--", "foo"])]
+        );
+    }
+
+    #[test]
+    /// What: `get_available_version` skips option-like names and passes `--`.
+    ///
+    /// Inputs:
+    /// - `get_available_version("--help")`, `"-x"`, then `"foo"`.
+    ///
+    /// Output:
+    /// - `None`, `None`, `Some("1.0")`; only argv `["-Si", "--", "foo"]` recorded.
+    ///
+    /// Details:
+    /// - 0.3.0 ran `pacman -Si --help`, which exits 0 with usage text.
+    fn ast17_get_available_version_passes_end_of_options() {
+        let tools = FakeTools::new();
+        getopt_tool(
+            &tools,
+            "pacman",
+            &[(
+                "-Si foo",
+                FakeReply::ok(&info_block("foo", "extra", "None")),
+            )],
+        );
+        let _path_guard = tools.isolate_path();
+
+        assert_eq!(get_available_version("--help"), None);
+        assert_eq!(get_available_version("-x"), None);
+        assert_eq!(get_available_version("foo").as_deref(), Some("1.0"));
+        assert_eq!(
+            tools.invocations("pacman"),
+            vec![argv(&["-Si", "--", "foo"])]
+        );
+    }
+
+    #[test]
+    /// What: `determine_dependency_source` spawns nothing for option-like names.
+    ///
+    /// Inputs:
+    /// - `"--help"` not installed; `foo` installed with `-Qi` repository `extra`.
+    ///
+    /// Output:
+    /// - `(Aur, false)` with no call; `(Official { extra }, false)` with argv `-Qi -- foo`.
+    ///
+    /// Details:
+    /// - None.
+    fn ast17_dependency_source_option_like_has_no_subprocess() {
+        let tools = FakeTools::new();
+        getopt_tool(
+            &tools,
+            "pacman",
+            &[(
+                "-Qi foo",
+                FakeReply::ok(&info_block("foo", "extra", "None")),
+            )],
+        );
+        let _path_guard = tools.isolate_path();
+
+        let not_installed: HashSet<String> = HashSet::new();
+        assert_eq!(
+            determine_dependency_source("--help", &not_installed),
+            (DependencySource::Aur, false)
+        );
+        assert_eq!(tools.invocations("pacman"), NO_CALLS);
+
+        let installed: HashSet<String> = HashSet::from(["foo".to_string()]);
+        assert_eq!(
+            determine_dependency_source("foo", &installed),
+            (
+                DependencySource::Official {
+                    repo: "extra".to_string()
+                },
+                false
+            )
+        );
+        assert_eq!(
+            tools.invocations("pacman"),
+            vec![argv(&["-Qi", "--", "foo"])]
+        );
+    }
+
+    #[test]
+    /// What: Required-by wrappers skip `-Qi` for option-like names and pass `--` otherwise.
+    ///
+    /// Inputs:
+    /// - Fake pacman: `-Qq` lists `root` and `lib`; `-Qi lib` reports `Required By: root`.
+    ///
+    /// Output:
+    /// - `--help`: `false` / empty, no `-Qi` call; `lib`: `true` / `["root"]`, argv `-Qi -- lib`.
+    ///
+    /// Details:
+    /// - The operand-free `-Qq` calls made by the wrappers are expected and answered.
+    fn ast17_required_by_option_like() {
+        let tools = FakeTools::new();
+        getopt_tool(
+            &tools,
+            "pacman",
+            &[
+                ("-Qq", FakeReply::ok("root\nlib\n")),
+                (
+                    "-Qi lib",
+                    FakeReply::ok(
+                        "Name            : lib\nVersion         : 1.0-1\nRequired By     : root\n\n",
+                    ),
+                ),
+            ],
+        );
+        let _path_guard = tools.isolate_path();
+
+        assert!(!has_installed_required_by("--help"));
+        assert_eq!(get_installed_required_by("--help"), Vec::<String>::new());
+        assert!(
+            !tools
+                .invocations("pacman")
+                .iter()
+                .any(|args| args.first().map(String::as_str) == Some("-Qi")),
+            "{:?}",
+            tools.invocations("pacman")
+        );
+
+        assert!(has_installed_required_by("lib"));
+        assert_eq!(get_installed_required_by("lib"), vec!["root".to_string()]);
+        assert!(
+            tools
+                .invocations("pacman")
+                .contains(&argv(&["-Qi", "--", "lib"]))
+        );
+    }
+
+    #[test]
+    /// What: `batch_fetch_official_deps` drops option-like names from each chunk.
+    ///
+    /// Inputs:
+    /// - `["r1", "--help", "r2"]` with fake `-Si r1 r2`; then `["--help"]` alone.
+    ///
+    /// Output:
+    /// - Entries for `r1` and `r2` with argv `-Si -- r1 r2`; empty map and no call for `--help`.
+    ///
+    /// Details:
+    /// - With `--` a single unknown name fails the batch (`pacman -Si -- glibc --help` exits 1).
+    fn ast17_batch_official_deps_filters_option_like() {
+        let tools = FakeTools::new();
+        let both = format!(
+            "{}{}",
+            info_block("r1", "extra", "glibc"),
+            info_block("r2", "extra", "bash")
+        );
+        getopt_tool(&tools, "pacman", &[("-Si r1 r2", FakeReply::ok(&both))]);
+        let _path_guard = tools.isolate_path();
+
+        assert_eq!(batch_fetch_official_deps(&["--help"]), HashMap::new());
+        assert_eq!(tools.invocations("pacman"), NO_CALLS);
+
+        let deps = batch_fetch_official_deps(&["r1", "--help", "r2"]);
+        assert_eq!(deps.get("r1"), Some(&vec!["glibc".to_string()]));
+        assert_eq!(deps.get("r2"), Some(&vec!["bash".to_string()]));
+        assert_eq!(
+            tools.invocations("pacman"),
+            vec![argv(&["-Si", "--", "r1", "r2"])]
+        );
+    }
+
+    #[test]
+    /// What: Conflict queries pass `--` for local, official and AUR sources.
+    ///
+    /// Inputs:
+    /// - Fake pacman, paru and yay with no conflicts for `x`; then `"-x"` for each source.
+    ///
+    /// Output:
+    /// - argv `-Qi -- x`, `-Si -- x`, `paru -Si -- x`, `yay -Si -- x`; no `-Si`/`-Qi` for `-x`.
+    ///
+    /// Details:
+    /// - `--version` probes from helper detection are ignored.
+    fn ast17_conflicts_pass_end_of_options() {
+        let tools = FakeTools::new();
+        let block = info_block("x", "extra", "None");
+        for tool in ["pacman", "paru", "yay"] {
+            getopt_tool(
+                &tools,
+                tool,
+                &[
+                    ("-Qi x", FakeReply::ok(&block)),
+                    ("-Si x", FakeReply::ok(&block)),
+                ],
+            );
+        }
+        let _path_guard = tools.isolate_path();
+        let local = PackageSource::Official {
+            repo: "local".into(),
+            arch: "x86_64".into(),
+        };
+        let extra = PackageSource::Official {
+            repo: "extra".into(),
+            arch: "x86_64".into(),
+        };
+
+        for source in [&local, &extra, &PackageSource::Aur] {
+            assert_eq!(fetch_package_conflicts("-x", source), Vec::<String>::new());
+        }
+        for tool in ["pacman", "paru", "yay"] {
+            assert_eq!(calls_with(&tools, tool, "-x"), NO_CALLS, "{tool}");
+        }
+
+        assert_eq!(fetch_package_conflicts("x", &local), Vec::<String>::new());
+        assert_eq!(fetch_package_conflicts("x", &extra), Vec::<String>::new());
+        assert_eq!(
+            fetch_package_conflicts("x", &PackageSource::Aur),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            calls_with(&tools, "pacman", "x"),
+            vec![argv(&["-Qi", "--", "x"]), argv(&["-Si", "--", "x"])]
+        );
+        for helper in ["paru", "yay"] {
+            assert_eq!(
+                calls_with(&tools, helper, "x"),
+                vec![argv(&["-Si", "--", "x"])],
+                "{helper}"
+            );
+        }
+    }
+
+    #[test]
+    /// What: `DependencyResolver::resolve` passes `--` on every operand-taking query.
+    ///
+    /// Inputs:
+    /// - Packages `loc` (local), `off` (extra) and `aurpkg` (AUR, fake paru); fake pacman
+    ///   also answers the operand-free `-Qq`, `-Qu`, `-Q`, `-Qqm` calls.
+    ///
+    /// Output:
+    /// - pacman argv `-Qi -- loc` and `-Si -- off`; paru argv `-Si -- aurpkg`.
+    ///
+    /// Details:
+    /// - None.
+    fn ast17_resolver_passes_end_of_options() -> arch_toolkit::error::Result<()> {
+        let tools = FakeTools::new();
+        getopt_tool(
+            &tools,
+            "pacman",
+            &[
+                ("-Qq", FakeReply::ok("loc\n")),
+                ("-Qu", FakeReply::ok("")),
+                ("-Q", FakeReply::ok("loc 1.0-1\n")),
+                ("-Qqm", FakeReply::ok("")),
+                (
+                    "-Qi loc",
+                    FakeReply::ok(&info_block("loc", "local", "glibc")),
+                ),
+                (
+                    "-Si off",
+                    FakeReply::ok(&info_block("off", "extra", "bash")),
+                ),
+            ],
+        );
+        getopt_tool(
+            &tools,
+            "paru",
+            &[(
+                "-Si aurpkg",
+                FakeReply::ok(&info_block("aurpkg", "aur", "zlib")),
+            )],
+        );
+        let _path_guard = tools.isolate_path();
+        let package = |name: &str, source: PackageSource| PackageRef {
+            name: name.to_string(),
+            version: "1.0".to_string(),
+            source,
+        };
+
+        DependencyResolver::new().resolve(&[
+            package(
+                "loc",
+                PackageSource::Official {
+                    repo: "local".into(),
+                    arch: "x86_64".into(),
+                },
+            ),
+            package(
+                "off",
+                PackageSource::Official {
+                    repo: "extra".into(),
+                    arch: "x86_64".into(),
+                },
+            ),
+            package("aurpkg", PackageSource::Aur),
+        ])?;
+
+        let pacman = tools.invocations("pacman");
+        assert!(pacman.contains(&argv(&["-Qi", "--", "loc"])), "{pacman:?}");
+        assert!(pacman.contains(&argv(&["-Si", "--", "off"])), "{pacman:?}");
+        let paru = tools.invocations("paru");
+        assert!(paru.contains(&argv(&["-Si", "--", "aurpkg"])), "{paru:?}");
+        for call in pacman.iter().chain(paru.iter()) {
+            if let Some(position) = call
+                .iter()
+                .position(|a| a == "loc" || a == "off" || a == "aurpkg")
+            {
+                assert_eq!(
+                    call.get(position.wrapping_sub(1)).map(String::as_str),
+                    Some("--"),
+                    "{call:?}"
+                );
+            }
+        }
+        Ok(())
     }
 }

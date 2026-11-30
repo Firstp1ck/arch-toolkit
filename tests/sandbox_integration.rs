@@ -1,7 +1,11 @@
 //! Integration tests for the sandbox module.
 
+mod common;
+
 #[cfg(feature = "sandbox")]
 mod tests {
+    #[cfg(unix)]
+    use super::common::fake_tools::{FakeReply, FakeTools, ToolPathGuard};
     use arch_toolkit::sandbox::{analyze_pkgbuild, analyze_srcinfo};
     use std::collections::HashSet;
 
@@ -36,6 +40,8 @@ optdepends=('cups: printing support'
     /// Details:
     /// - Missing optdepends must appear in their category but not block readiness.
     fn pkgbuild_preflight_workflow() {
+        #[cfg(unix)]
+        let _host = ToolPathGuard::host();
         let (installed, provided) = host();
         let info = analyze_pkgbuild("demo", PKGBUILD, &installed, &provided);
 
@@ -70,6 +76,8 @@ optdepends=('cups: printing support'
     /// Details:
     /// - Both entry points share the same analysis core.
     fn srcinfo_matches_pkgbuild() {
+        #[cfg(unix)]
+        let _host = ToolPathGuard::host();
         let srcinfo = "pkgbase = demo\n\
                        \tdepends = glibc\n\
                        \tdepends = gcc-libs\n\
@@ -104,6 +112,8 @@ optdepends=('cups: printing support'
     /// - Pacsea persists sandbox results between sessions; the types must
     ///   remain serde-compatible.
     fn results_roundtrip_json() {
+        #[cfg(unix)]
+        let _host = ToolPathGuard::host();
         let (installed, provided) = host();
         let info = analyze_pkgbuild("demo", PKGBUILD, &installed, &provided);
         let json = serde_json::to_string(&info).expect("serialize");
@@ -176,5 +186,50 @@ echo 'eval $payload is intentionally shown as documentation'
             arch_toolkit::sandbox::analyze_pkgbuild_security("benign-fixture", benign_pkgbuild);
 
         assert!(report.findings.is_empty(), "{:#?}", report.findings);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: AST-17 reproduction: a `.SRCINFO` dependency named `--help` is not installed.
+    ///
+    /// Inputs:
+    /// - `.SRCINFO` with `depends = --help`; getopt-emulating fake pacman; empty host sets.
+    ///
+    /// Output:
+    /// - The `--help` delta has `is_installed == false`; no pacman call carries `--help`.
+    ///
+    /// Details:
+    /// - 0.3.0 ran `pacman -Qqo --help` (usage, exit 0) and reported it installed.
+    fn ast17_srcinfo_option_like_depend_is_not_installed() {
+        let tools = FakeTools::new();
+        tools.canned_getopt(
+            "pacman",
+            &[("-Q", FakeReply::ok("")), ("-Qqm", FakeReply::ok(""))],
+            &FakeReply::fail(1, "error: package 'X' was not found\n"),
+        );
+        let _path_guard = tools.isolate_path();
+        let empty = HashSet::new();
+
+        let info = analyze_srcinfo(
+            "demo",
+            "pkgbase = demo\n\tdepends = --help\n",
+            &empty,
+            &empty,
+        );
+
+        let delta = info
+            .depends
+            .iter()
+            .find(|d| d.name == "--help")
+            .expect("--help delta present");
+        assert!(!delta.is_installed);
+        assert!(
+            !tools
+                .invocations("pacman")
+                .iter()
+                .any(|args| args.iter().any(|a| a == "--help")),
+            "{:?}",
+            tools.invocations("pacman")
+        );
     }
 }

@@ -3,6 +3,7 @@
 //! This module provides functions to resolve dependencies for packages, determine
 //! dependency status, and handle batch operations for efficient dependency resolution.
 
+use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
 use crate::deps::graph::{DependencyMetadataProvider, resolve_dependency_graph};
 use crate::deps::parse::{parse_dep_spec, parse_pacman_si_conflicts, parse_pacman_si_deps};
 use crate::deps::pkgbuild::parse_pkgbuild_deps;
@@ -154,8 +155,22 @@ pub fn batch_fetch_official_deps(names: &[&str]) -> HashMap<String, Vec<String>>
     let mut result_map = HashMap::new();
 
     for chunk in names.chunks(BATCH_SIZE) {
-        let mut args = vec!["-Si"];
-        args.extend(chunk.iter().copied());
+        let operands: Vec<&str> = chunk
+            .iter()
+            .copied()
+            .filter(|name| {
+                let skip = is_option_like(name);
+                if skip {
+                    tracing::debug!("Skipping pacman -Si {}: operand starts with '-'", name);
+                }
+                !skip
+            })
+            .collect();
+        if operands.is_empty() {
+            continue;
+        }
+        let mut args = vec!["-Si", END_OF_OPTIONS];
+        args.extend(operands);
         match Command::new("pacman")
             .args(&args)
             .env("LC_ALL", "C")
@@ -347,9 +362,13 @@ fn resolve_local_package_deps<S: BuildHasher>(
     provided: &HashSet<String, S>,
     upgradable: &HashSet<String, S>,
 ) -> Result<Vec<Dependency>> {
+    if is_option_like(name) {
+        tracing::debug!("Skipping pacman -Qi {}: operand starts with '-'", name);
+        return Ok(Vec::new());
+    }
     tracing::debug!("Running: pacman -Qi {} (local package)", name);
     let output = Command::new("pacman")
-        .args(["-Qi", name])
+        .args(["-Qi", END_OF_OPTIONS, name])
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .stdin(Stdio::null())
@@ -407,9 +426,15 @@ fn resolve_official_package_deps<S: BuildHasher>(
     provided: &HashSet<String, S>,
     upgradable: &HashSet<String, S>,
 ) -> Result<Vec<Dependency>> {
+    if is_option_like(name) {
+        tracing::debug!("Skipping pacman -Si {}: operand starts with '-'", name);
+        return Err(crate::error::ArchToolkitError::Parse(format!(
+            "pacman -Si failed for {name}: operand starts with '-'"
+        )));
+    }
     tracing::debug!("Running: pacman -Si {} (repo: {})", name, repo);
     let output = Command::new("pacman")
-        .args(["-Si", name])
+        .args(["-Si", END_OF_OPTIONS, name])
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .stdin(Stdio::null())
@@ -469,9 +494,13 @@ fn try_helper_resolution<S: BuildHasher>(
     provided: &HashSet<String, S>,
     upgradable: &HashSet<String, S>,
 ) -> Option<Vec<Dependency>> {
+    if is_option_like(name) {
+        tracing::debug!("Skipping {} -Si {}: operand starts with '-'", helper, name);
+        return None;
+    }
     tracing::debug!("Trying {} -Si {} for dependency resolution", helper, name);
     let output = Command::new(helper)
-        .args(["-Si", name])
+        .args(["-Si", END_OF_OPTIONS, name])
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .stdin(Stdio::null())
@@ -744,13 +773,20 @@ fn resolve_package_deps<S: BuildHasher>(
 /// println!("Found {} conflicts", conflicts.len());
 /// ```
 pub fn fetch_package_conflicts(name: &str, source: &PackageSource) -> Vec<String> {
+    if is_option_like(name) {
+        tracing::debug!(
+            "Skipping conflict query for {}: operand starts with '-'",
+            name
+        );
+        return Vec::new();
+    }
     match source {
         PackageSource::Official { repo, .. } => {
             // Handle local packages specially - use pacman -Qi instead of -Si
             if repo == "local" {
                 tracing::debug!("Running: pacman -Qi {} (local package, conflicts)", name);
                 if let Ok(output) = Command::new("pacman")
-                    .args(["-Qi", name])
+                    .args(["-Qi", END_OF_OPTIONS, name])
                     .env("LC_ALL", "C")
                     .env("LANG", "C")
                     .stdin(Stdio::null())
@@ -768,7 +804,7 @@ pub fn fetch_package_conflicts(name: &str, source: &PackageSource) -> Vec<String
             // Use pacman -Si to get conflicts
             tracing::debug!("Running: pacman -Si {} (conflicts)", name);
             if let Ok(output) = Command::new("pacman")
-                .args(["-Si", name])
+                .args(["-Si", END_OF_OPTIONS, name])
                 .env("LC_ALL", "C")
                 .env("LANG", "C")
                 .stdin(Stdio::null())
@@ -789,7 +825,7 @@ pub fn fetch_package_conflicts(name: &str, source: &PackageSource) -> Vec<String
             if has_paru {
                 tracing::debug!("Trying paru -Si {} for conflicts", name);
                 if let Ok(output) = Command::new("paru")
-                    .args(["-Si", name])
+                    .args(["-Si", END_OF_OPTIONS, name])
                     .env("LC_ALL", "C")
                     .env("LANG", "C")
                     .stdin(Stdio::null())
@@ -809,7 +845,7 @@ pub fn fetch_package_conflicts(name: &str, source: &PackageSource) -> Vec<String
             if has_yay {
                 tracing::debug!("Trying yay -Si {} for conflicts", name);
                 if let Ok(output) = Command::new("yay")
-                    .args(["-Si", name])
+                    .args(["-Si", END_OF_OPTIONS, name])
                     .env("LC_ALL", "C")
                     .env("LANG", "C")
                     .stdin(Stdio::null())

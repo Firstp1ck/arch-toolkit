@@ -161,6 +161,9 @@ mod env;
 #[cfg(feature = "aur")]
 mod http;
 
+#[cfg(any(feature = "deps", feature = "index"))]
+mod cli_operands;
+
 #[cfg(feature = "deps")]
 pub mod deps;
 
