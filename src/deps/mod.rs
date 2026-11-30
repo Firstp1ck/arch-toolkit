@@ -179,7 +179,10 @@ mod source;
 mod srcinfo;
 mod version;
 
-pub(crate) use deptest::{DepTest, run_deptest};
+// Only the sandbox analyzer keeps a `DepTest` across lookups; deps-only builds would warn.
+#[cfg(feature = "sandbox")]
+pub(crate) use deptest::DepTest;
+pub(crate) use deptest::run_deptest;
 
 // Re-export parsing functions
 pub use graph::DependencyMetadataProvider;
