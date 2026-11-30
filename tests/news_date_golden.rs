@@ -221,6 +221,27 @@ mod tests {
         ("01 Jan -9999 00:00:00", "-9999-01-01"),
     ];
 
+    /// Boundary rows (OPEN-3, "accept"): `(input, output)` of the jiff implementation,
+    /// in `FEED_DATE_OUT_OF_RANGE_CHRONO` order.
+    const FEED_DATE_OUT_OF_RANGE_JIFF: &[(&str, &str)] = &[
+        ("9999-12-31", "9999-12-31"),
+        ("9999-12-31T23:59:59Z", "9999-12-31"),
+        ("9999-12-31T00:00:00", "9999-12-31"),
+        ("31 Dec 9999 00:00:00 +0000", "31 Dec 9999"),
+        ("Fri, 31 Dec 9999", "9999-12-31"),
+        ("21 Aug 99999 00:00:00 +0000", "21 Aug 99999"),
+        ("-10000-01-01", "-10000-01-01"),
+        ("-10000-01-01T00:00:00", "-10000-01-01T00:00:00"),
+        ("10000-01-01", "10000-01-01"),
+        ("10000-01-01T00:00:00Z", "10000-01-01T00:00:00Z"),
+        ("+10000-01-01T00:00:00", "+10000-01-01T00:00:00"),
+        ("21 Aug 10000", "21 Aug 10000"),
+        ("21 Aug 10000 12:00:00", "21 Aug 10000"),
+        ("31 Dec 9999 23:59:59 -2359", "31 Dec 9999 23:59:59 -2359"),
+        ("-9999-01-01T00:00:00Z", "-9999-01-01T00:00:00Z"),
+        ("01 Jan -9999 00:00:00", "-9999-01-01"),
+    ];
+
     /// What: Collect every row whose output differs from its expected value.
     ///
     /// Inputs:
@@ -259,18 +280,31 @@ mod tests {
     }
 
     #[test]
-    /// What: Boundary dates (years near or past ±9999) keep their chrono output.
+    /// What: Boundary dates follow the OPEN-3 "accept the narrowing" decision.
     ///
     /// Inputs:
-    /// - `FEED_DATE_OUT_OF_RANGE_CHRONO`.
+    /// - `FEED_DATE_OUT_OF_RANGE_CHRONO` (0.3.0 values, unchanged since capture)
+    ///   and `FEED_DATE_OUT_OF_RANGE_JIFF` (same inputs, same order).
     ///
     /// Output:
-    /// - No mismatches on the chrono implementation.
+    /// - Output equals the jiff column for every row.
     ///
     /// Details:
-    /// - Baseline for the OPEN-3 decision; the jiff port records its own values separately.
-    fn out_of_range_dates_chrono_baseline() {
-        let mismatches = mismatches(FEED_DATE_OUT_OF_RANGE_CHRONO);
+    /// - Rows whose two columns differ are the documented "Changed" set: years
+    ///   outside −9999..=9999, and RFC 2822 instants after `9999-12-30T22:00:00Z`,
+    ///   now fall back to string stripping.
+    fn out_of_range_dates_changed() {
+        assert_eq!(
+            FEED_DATE_OUT_OF_RANGE_CHRONO.len(),
+            FEED_DATE_OUT_OF_RANGE_JIFF.len()
+        );
+        for (chrono_row, jiff_row) in FEED_DATE_OUT_OF_RANGE_CHRONO
+            .iter()
+            .zip(FEED_DATE_OUT_OF_RANGE_JIFF)
+        {
+            assert_eq!(chrono_row.0, jiff_row.0, "tables out of order");
+        }
+        let mismatches = mismatches(FEED_DATE_OUT_OF_RANGE_JIFF);
         assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 

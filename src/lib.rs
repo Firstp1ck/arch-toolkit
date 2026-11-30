@@ -161,6 +161,9 @@ mod env;
 #[cfg(any(feature = "aur", feature = "news"))]
 pub mod http;
 
+#[cfg(any(feature = "aur", feature = "news"))]
+mod date_format;
+
 #[cfg(any(feature = "deps", feature = "index"))]
 mod cli_operands;
 

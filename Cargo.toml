@@ -21,11 +21,11 @@ include = [
 
 [features]
 default = ["aur"]
-aur = ["dep:reqwest", "dep:tokio", "dep:scraper", "dep:chrono", "dep:rand", "dep:lru", "dep:async-trait"]
+aur = ["dep:reqwest", "dep:tokio", "dep:scraper", "dep:jiff", "dep:rand", "dep:lru", "dep:async-trait"]
 deps = ["dep:rustix"]  # rustix: process-group kill for the subprocess runner (Unix)
 index = ["dep:tokio", "dep:reqwest", "dep:rustix"]  # Async refresh and caller-client mirror discovery
 install = ["deps"]  # Installation command building (uses deps types)
-news = ["dep:reqwest", "dep:tokio", "dep:chrono"]  # Arch news RSS and security advisories
+news = ["dep:reqwest", "dep:tokio", "dep:jiff"]  # Arch news RSS and security advisories
 sandbox = ["deps"]  # Build-preflight dependency analysis (uses deps parsers)
 fuzzy-search = ["dep:fuzzy-matcher"]  # Optional fuzzy matching for search
 cache-disk = ["dep:dirs"]
@@ -44,8 +44,8 @@ tokio = { version = "1", features = ["rt", "time"], optional = true }
 # HTML parsing (for aur comments)
 scraper = { version = "0.25", optional = true }
 
-# Date handling (for aur comments)
-chrono = { version = "0.4", optional = true }
+# Date handling (aur comment dates, news feed dates)
+jiff = { version = "1.0.3", optional = true }
 
 # Random number generation (for rate limiting jitter)
 rand = { version = "0.9", optional = true }

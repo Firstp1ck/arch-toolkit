@@ -204,17 +204,17 @@ async fn main() -> Result<()> {
         }
 
         if let Some(submitted) = pkg.first_submitted {
-            let date = chrono::DateTime::from_timestamp(submitted, 0).map_or_else(
-                || "unknown".to_string(),
-                |dt| dt.format("%Y-%m-%d").to_string(),
+            let date = jiff::Timestamp::from_second(submitted).map_or_else(
+                |_| "unknown".to_string(),
+                |ts| ts.strftime("%Y-%m-%d").to_string(),
             );
             println!("     First Submitted: {date}");
         }
 
         if let Some(modified) = pkg.last_modified {
-            let date = chrono::DateTime::from_timestamp(modified, 0).map_or_else(
-                || "unknown".to_string(),
-                |dt| dt.format("%Y-%m-%d").to_string(),
+            let date = jiff::Timestamp::from_second(modified).map_or_else(
+                |_| "unknown".to_string(),
+                |ts| ts.strftime("%Y-%m-%d").to_string(),
             );
             println!("     Last Modified: {date}");
         }

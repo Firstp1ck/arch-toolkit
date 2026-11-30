@@ -6,13 +6,15 @@ use crate::client::{
     ArchClient, extract_retry_after, is_archlinux_url, note_archlinux_request_start,
     rate_limit_archlinux, record_archlinux_response, retry_archlinux_with_policy,
 };
+use crate::date_format::{ascii_whitespace, format_ymd, signed_year_has_gap};
 use crate::error::{ArchToolkitError, Result};
 use crate::types::AurComment;
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
+use jiff::{Timestamp, civil, tz::TimeZone};
 use reqwest::Client as ReqwestClient;
 use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue};
 use scraper::{ElementRef, Html, Selector};
 use std::collections::{HashMap, HashSet};
+use std::io;
 use tracing::debug;
 
 /// Maximum accepted AUR comments response body size in bytes.
@@ -24,6 +26,63 @@ struct CommentExtractionContext<'a> {
     date_selector: &'a Selector,
     /// Package name for URL construction
     pkgname: &'a str,
+    /// Local time zone for comment dates, read once per page
+    local_zone: &'a LocalZone,
+}
+
+/// Local time zone used to display AUR comment dates.
+struct LocalZone {
+    /// Zone from `TZ`, else `/etc/localtime`, else UTC
+    zone: TimeZone,
+    /// Raw `TZ` value, used for the short-name label rule
+    tz_env: Option<String>,
+}
+
+impl LocalZone {
+    /// What: Read the local time zone the way chrono's `Local` did.
+    ///
+    /// Inputs:
+    /// - None (reads `TZ` and `/etc/localtime`).
+    ///
+    /// Output:
+    /// - The resolved zone and the raw `TZ` value.
+    ///
+    /// Details:
+    /// - chrono fell back to `/etc/localtime` for an invalid `TZ`; jiff's
+    ///   `TimeZone::system()` falls back to UTC, so `resolve_zone` restores
+    ///   the chrono order.
+    fn from_environment() -> Self {
+        Self {
+            zone: resolve_zone(TimeZone::try_system(), || std::fs::read("/etc/localtime")),
+            tz_env: std::env::var("TZ").ok(),
+        }
+    }
+}
+
+/// What: Pick the local zone: system zone, else `/etc/localtime`, else UTC.
+///
+/// Inputs:
+/// - `system`: Result of `TimeZone::try_system()`.
+/// - `read_localtime`: Reads the `TZif` bytes of `/etc/localtime`.
+///
+/// Output:
+/// - The first zone that could be built.
+///
+/// Details:
+/// - A seam so tests can force the fallback with a fixture instead of the host zone.
+fn resolve_zone(
+    system: std::result::Result<TimeZone, jiff::Error>,
+    read_localtime: impl FnOnce() -> io::Result<Vec<u8>>,
+) -> TimeZone {
+    let system_error = match system {
+        Ok(zone) => return zone,
+        Err(error) => error,
+    };
+    debug!(error = %system_error, "system time zone unavailable, trying /etc/localtime");
+    read_localtime()
+        .ok()
+        .and_then(|bytes| TimeZone::tzif("Local", &bytes).ok())
+        .unwrap_or(TimeZone::UTC)
 }
 
 /// What: Fetch AUR package comments by scraping the AUR package page.
@@ -398,9 +457,11 @@ fn parse_comments_html(html_text: &str, pkgname: &str) -> Result<Vec<AurComment>
     let selectors = compile_comment_selectors(pkgname)?;
     let index = index_comment_page(&document, &selectors);
     let pinning_enabled = index.has_pinned_heading && index.has_latest_heading;
+    let local_zone = LocalZone::from_environment();
     let context = CommentExtractionContext {
         date_selector: &selectors.date,
         pkgname,
+        local_zone: &local_zone,
     };
 
     let mut seen_comment_ids = HashSet::new();
@@ -506,7 +567,7 @@ fn extract_comment_from_header(
     }
 
     // Convert UTC date to local timezone for display
-    let local_date = convert_utc_to_local_date(&date_text);
+    let local_date = convert_utc_to_local_date(&date_text, context.local_zone);
 
     let stable_id = comment_id.map(str::to_string).or_else(|| date_url.clone());
     Some(AurComment {
@@ -574,99 +635,108 @@ fn sort_comments_by_date(comments: &mut [AurComment]) {
 ///
 /// Inputs:
 /// - `utc_date_str`: UTC date string from AUR page (e.g., "2025-05-15 03:55 (UTC)").
+/// - `local`: Local time zone to convert into.
 ///
 /// Output:
-/// - Local timezone date string formatted as "YYYY-MM-DD HH:MM (TZ)" where TZ is local timezone abbreviation.
-/// - Returns original string if parsing fails.
+/// - Local date string formatted as "YYYY-MM-DD HH:MM (TZ)" where TZ is the
+///   `TZ` short name or a `UTC±H[:MM]` offset (see `timezone_label`).
+/// - Returns the trimmed original string if parsing fails.
 ///
 /// Details:
-/// - Parses UTC date from AUR format
-/// - Converts to local timezone using system timezone
-/// - Formats with local timezone abbreviation
-fn convert_utc_to_local_date(utc_date_str: &str) -> String {
+/// - Parses the date/time before the last `(` as UTC, as chrono 0.4.42 did;
+///   the comment-date golden tests pin the output.
+fn convert_utc_to_local_date(utc_date_str: &str, local: &LocalZone) -> String {
     let utc_date_str = utc_date_str.trim();
-
-    // AUR format: "YYYY-MM-DD HH:MM (UTC)" or "YYYY-MM-DD HH:MM (CEST)" etc.
-    // Try to parse the date/time part before the timezone
-    if let Some(tz_start) = utc_date_str.rfind('(') {
-        let date_time_part = utc_date_str[..tz_start].trim();
-
-        // Try parsing "YYYY-MM-DD HH:MM" format as UTC
-        if let Ok(naive_dt) = NaiveDateTime::parse_from_str(date_time_part, "%Y-%m-%d %H:%M") {
-            // Treat as UTC and convert to local timezone
-            let utc_dt = naive_dt.and_utc();
-            let local_dt = utc_dt.with_timezone(&Local);
-
-            // Format with local timezone
-            let formatted = local_dt.format("%Y-%m-%d %H:%M");
-
-            // Get timezone abbreviation
-            let tz_abbr = get_timezone_abbreviation(&local_dt);
-
-            return format!("{formatted} ({tz_abbr})");
-        }
-    }
-
-    // If parsing fails, return original string
-    utc_date_str.to_string()
+    to_local_date(utc_date_str, local).unwrap_or_else(|| utc_date_str.to_string())
 }
 
-/// What: Get timezone abbreviation (CEST, CET, PST, etc.) for a local datetime.
+/// What: Parse an AUR `YYYY-MM-DD HH:MM (TZ)` date and format it in a local zone.
 ///
 /// Inputs:
-/// - `local_dt`: Local datetime to get timezone for.
+/// - `utc_date_str`: Trimmed AUR date text.
+/// - `local`: Local time zone to convert into.
 ///
 /// Output:
-/// - Timezone abbreviation string (e.g., "CEST", "CET", "UTC+2").
+/// - `Some` local date string, `None` when the text does not parse or the
+///   instant is outside jiff's range.
 ///
 /// Details:
-/// - First tries chrono's %Z format specifier
-/// - Falls back to TZ environment variable parsing
-/// - Finally falls back to UTC offset format
-fn get_timezone_abbreviation(local_dt: &DateTime<Local>) -> String {
-    // Try chrono's %Z format specifier first
-    let tz_from_format = local_dt.format("%Z").to_string();
-
-    // Check if %Z gave us a valid abbreviation (3-6 chars, alphabetic)
-    if !tz_from_format.is_empty()
-        && tz_from_format.len() >= 3
-        && tz_from_format.len() <= 6
-        && tz_from_format.chars().all(char::is_alphabetic)
-        && !tz_from_format.starts_with("UTC")
-    {
-        return tz_from_format;
+/// - Unicode whitespace is mapped to ASCII spaces and signed years followed by
+///   whitespace are rejected, both to match chrono 0.4.42.
+fn to_local_date(utc_date_str: &str, local: &LocalZone) -> Option<String> {
+    let ascii = ascii_whitespace(utc_date_str);
+    let tz_start = ascii.rfind('(')?;
+    let date_time_part = ascii[..tz_start].trim();
+    if signed_year_has_gap(date_time_part) {
+        return None;
     }
+    let utc = civil::DateTime::strptime("%Y-%m-%d %H:%M", date_time_part)
+        .ok()?
+        .to_zoned_datetime(TimeZone::UTC)
+        .ok()?;
+    let zoned = utc.timestamp().to_zoned_datetime(local.zone.clone());
+    Some(format!(
+        "{} {:02}:{:02} ({})",
+        format_ymd(zoned.date()),
+        zoned.hour(),
+        zoned.minute(),
+        timezone_label(zoned.offset().seconds(), local.tz_env.as_deref())
+    ))
+}
 
-    // Try to get timezone from TZ environment variable
-    if let Ok(tz_env) = std::env::var("TZ") {
-        // Extract timezone abbreviation from TZ variable
-        if let Some(tz_name) = tz_env.rsplit('/').next() {
-            // Check if it looks like a timezone abbreviation (3-6 uppercase letters)
-            if tz_name.len() >= 3
-                && tz_name.len() <= 6
-                && tz_name.chars().all(|c| c.is_uppercase() || c == '-')
-            {
-                // Extract just the abbreviation part (before any offset)
-                let abbr = tz_name.split('-').next().unwrap_or(tz_name);
-                if abbr.len() >= 3 && abbr.chars().all(char::is_alphabetic) {
-                    return abbr.to_string();
-                }
-            }
+/// What: Label for the local zone shown after a comment date.
+///
+/// Inputs:
+/// - `offset_seconds`: UTC offset of the converted date in seconds.
+/// - `tz_env`: Raw `TZ` value, if set.
+///
+/// Output:
+/// - The `TZ` short name when `TZ` (after the last `/`) is 3-6 uppercase
+///   letters or `-` with an alphabetic prefix of at least 3 (e.g. `CET`,
+///   `ROK`); otherwise `UTC`, `UTC+2` or `UTC-3:30` from the offset.
+///
+/// Details:
+/// - Real abbreviations such as `CEST` are never produced: chrono 0.4.42's
+///   `%Z` printed the numeric offset, so 0.3.0 only ever used these two rules.
+fn timezone_label(offset_seconds: i32, tz_env: Option<&str>) -> String {
+    if let Some(tz_name) = tz_env.and_then(|tz| tz.rsplit('/').next())
+        && tz_name.len() >= 3
+        && tz_name.len() <= 6
+        && tz_name.chars().all(|c| c.is_uppercase() || c == '-')
+    {
+        let abbr = tz_name.split('-').next().unwrap_or(tz_name);
+        if abbr.len() >= 3 && abbr.chars().all(char::is_alphabetic) {
+            return abbr.to_string();
         }
     }
 
-    // Fallback: Use UTC offset format
-    let offset_secs = local_dt.offset().local_minus_utc();
-    let hours = offset_secs / 3600;
-    let minutes = (offset_secs.abs() % 3600) / 60;
-
-    if offset_secs == 0 {
+    let hours = offset_seconds / 3600;
+    let minutes = (offset_seconds.abs() % 3600) / 60;
+    if offset_seconds == 0 {
         "UTC".to_string()
     } else if minutes == 0 {
         format!("UTC{hours:+}")
     } else {
         format!("UTC{hours:+}:{minutes:02}")
     }
+}
+
+/// Unix epoch as a civil date-time, for UTC second counts beyond `Timestamp`'s range.
+const UNIX_EPOCH: civil::DateTime = civil::date(1970, 1, 1).at(0, 0, 0, 0);
+
+/// What: Seconds since the Unix epoch of a civil date-time read as UTC.
+///
+/// Inputs:
+/// - `dt`: Civil date-time.
+///
+/// Output:
+/// - Signed seconds.
+///
+/// Details:
+/// - Uses civil arithmetic, not `Timestamp`, because `Timestamp` ends before
+///   `9999-12-31 23:59 UTC`, which chrono still accepted.
+fn utc_seconds(dt: civil::DateTime) -> i64 {
+    dt.duration_since(UNIX_EPOCH).as_secs()
 }
 
 /// What: Parse a date string to Unix timestamp.
@@ -679,7 +749,12 @@ fn get_timezone_abbreviation(local_dt: &DateTime<Local>) -> String {
 ///
 /// Details:
 /// - Attempts to parse common AUR date formats
-/// - AUR uses format: "YYYY-MM-DD HH:MM (TZ)" where TZ is timezone abbreviation
+/// - AUR uses format: "YYYY-MM-DD HH:MM (TZ)"; the zone text is ignored and
+///   the time read as UTC
+/// - Also accepts `YYYY-MM-DD HH:MM:SS`, `YYYY-MM-DDTHH:MM:SS`,
+///   `YYYY-MM-DDTHH:MM:SS±HH[:]MM` (not `Z`), `YYYY-MM-DD` and Unix seconds
+///   between 2000 and 2100
+/// - Mirrors chrono 0.4.42 acceptance; the comment-date golden tests pin it
 /// - Returns None if parsing fails (will use string comparison for sorting)
 fn parse_date_to_timestamp(date_str: &str) -> Option<i64> {
     let date_str = date_str.trim();
@@ -688,44 +763,36 @@ fn parse_date_to_timestamp(date_str: &str) -> Option<i64> {
     if date_str.is_empty() {
         return None;
     }
+    let ascii = ascii_whitespace(date_str);
+    let year_ok = !signed_year_has_gap(date_str);
 
     // AUR format: "YYYY-MM-DD HH:MM (UTC)" or "YYYY-MM-DD HH:MM (CEST)" etc.
-    // Try to parse the date/time part before the timezone
-    if let Some(tz_start) = date_str.rfind('(') {
-        let date_time_part = date_str[..tz_start].trim();
-
-        // Try parsing "YYYY-MM-DD HH:MM" format
-        if let Ok(dt) = NaiveDateTime::parse_from_str(date_time_part, "%Y-%m-%d %H:%M") {
-            // AUR dates are in UTC, so we can treat them as UTC
-            return Some(dt.and_utc().timestamp());
-        }
-
-        // Try with seconds: "YYYY-MM-DD HH:MM:SS"
-        if let Ok(dt) = NaiveDateTime::parse_from_str(date_time_part, "%Y-%m-%d %H:%M:%S") {
-            return Some(dt.and_utc().timestamp());
+    if year_ok && let Some(tz_start) = ascii.rfind('(') {
+        let date_time_part = ascii[..tz_start].trim();
+        for format in ["%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"] {
+            if let Ok(dt) = civil::DateTime::strptime(format, date_time_part) {
+                return Some(utc_seconds(dt));
+            }
         }
     }
 
-    // Try ISO 8601-like format: "YYYY-MM-DD HH:MM:SS"
-    if let Ok(dt) = NaiveDateTime::parse_from_str(date_str, "%Y-%m-%d %H:%M:%S") {
-        return Some(dt.and_utc().timestamp());
-    }
+    if year_ok {
+        // ISO 8601-like without zone, with space or T separator
+        for format in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
+            if let Ok(dt) = civil::DateTime::strptime(format, &*ascii) {
+                return Some(utc_seconds(dt));
+            }
+        }
 
-    // Try ISO 8601 format: "YYYY-MM-DDTHH:MM:SS" (with T separator)
-    if let Ok(dt) = NaiveDateTime::parse_from_str(date_str, "%Y-%m-%dT%H:%M:%S") {
-        return Some(dt.and_utc().timestamp());
-    }
+        // ISO 8601 with numeric offset: "YYYY-MM-DDTHH:MM:SS+HH:MM" or "+HHMM"
+        if let Some(ts) = parse_numeric_offset_timestamp(&ascii) {
+            return Some(ts);
+        }
 
-    // Try ISO 8601 with timezone: "YYYY-MM-DDTHH:MM:SSZ" or "YYYY-MM-DDTHH:MM:SS+HH:MM"
-    if let Ok(dt) = DateTime::parse_from_str(date_str, "%Y-%m-%dT%H:%M:%S%z") {
-        return Some(dt.timestamp());
-    }
-
-    // Try date-only format: "YYYY-MM-DD"
-    if let Ok(d) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
-        && let Some(dt) = d.and_hms_opt(0, 0, 0)
-    {
-        return Some(dt.and_utc().timestamp());
+        // Date-only format: "YYYY-MM-DD"
+        if let Ok(d) = civil::Date::strptime("%Y-%m-%d", &*ascii) {
+            return Some(utc_seconds(d.to_datetime(civil::Time::midnight())));
+        }
     }
 
     // Try Unix timestamp as string
@@ -737,6 +804,53 @@ fn parse_date_to_timestamp(date_str: &str) -> Option<i64> {
     }
 
     None
+}
+
+/// What: Parse `YYYY-MM-DDTHH:MM:SS` followed by a numeric UTC offset.
+///
+/// Inputs:
+/// - `s`: Trimmed date text with Unicode whitespace mapped to ASCII spaces.
+///
+/// Output:
+/// - `Some(unix_seconds)` when chrono 0.4.42's `%Y-%m-%dT%H:%M:%S%z` accepted
+///   the text and the instant is in jiff's `Timestamp` range; `None` otherwise.
+///
+/// Details:
+/// - The offset is the text after the last `+`, `-` or U+2212: two hour digits
+///   (≤ 23), any run of `:` or whitespace, then exactly two minute digits
+///   (first ≤ 5). `Z` and offset seconds are rejected, as chrono did.
+/// - Whitespace before the sign is allowed.
+fn parse_numeric_offset_timestamp(s: &str) -> Option<i64> {
+    let s = s.replace('\u{2212}', "-");
+    let sign_at = s.rfind(['+', '-'])?;
+    let (head, offset) = s.split_at(sign_at);
+    let compact = compact_numeric_offset(offset)?;
+    let candidate = format!("{}{compact}", head.trim_end());
+    Timestamp::strptime("%Y-%m-%dT%H:%M:%S%z", &candidate)
+        .ok()
+        .map(Timestamp::as_second)
+}
+
+/// What: Rewrite a chrono-style `%z` offset as `±HHMM`.
+///
+/// Inputs:
+/// - `offset`: Text starting at the sign, e.g. `+02:00`, `+0200`, `+02 : 00`.
+///
+/// Output:
+/// - `Some("±HHMM")` when chrono 0.4.42 accepted the offset; `None` otherwise.
+///
+/// Details:
+/// - Hours ≤ 23 and the first minute digit ≤ 5; between hours and minutes any
+///   run of `:` or whitespace is allowed (chrono's colon-or-whitespace rule).
+fn compact_numeric_offset(offset: &str) -> Option<String> {
+    let (sign, rest) = offset.split_at(1);
+    let hours = rest.get(..2)?;
+    let minutes = rest[2..].trim_start_matches(|c: char| c == ':' || c.is_whitespace());
+    let hours_ok = hours.bytes().all(|c| c.is_ascii_digit()) && hours <= "23";
+    let minutes_ok = minutes.len() == 2
+        && minutes.bytes().all(|c| c.is_ascii_digit())
+        && minutes.as_bytes()[0] <= b'5';
+    (hours_ok && minutes_ok).then(|| format!("{sign}{hours}{minutes}"))
 }
 
 /// What: Convert HTML content to formatted text preserving markdown-like structures.
@@ -1593,8 +1707,9 @@ mod tests {
 
     use super::date_golden::{
         COMMENT_TIMESTAMP_GOLDEN, COMMENT_TIMESTAMP_OUT_OF_RANGE_CHRONO,
-        LOCAL_DATE_GOLDEN_HERMETIC, LOCAL_DATE_GOLDEN_TZDB, LOCAL_DATE_INPUTS,
-        LOCAL_DATE_OUT_OF_RANGE_CHRONO, LOCAL_DATE_OUT_OF_RANGE_INPUTS,
+        COMMENT_TIMESTAMP_OUT_OF_RANGE_JIFF, LOCAL_DATE_GOLDEN_HERMETIC, LOCAL_DATE_GOLDEN_TZDB,
+        LOCAL_DATE_INPUTS, LOCAL_DATE_OUT_OF_RANGE_CHRONO, LOCAL_DATE_OUT_OF_RANGE_INPUTS,
+        LOCAL_DATE_OUT_OF_RANGE_JIFF,
     };
 
     /// Environment variable that turns an ignored child test into a real run.
@@ -1614,7 +1729,7 @@ mod tests {
     /// - Single place the child tests call, so the golden tables do not depend
     ///   on the conversion function's signature.
     fn local_date_from_environment(input: &str) -> String {
-        convert_utc_to_local_date(input)
+        convert_utc_to_local_date(input, &LocalZone::from_environment())
     }
 
     /// What: Run one ignored child test of this binary with a given `TZ`.
@@ -1740,21 +1855,32 @@ mod tests {
     }
 
     #[test]
-    /// What: Boundary comment timestamps keep their chrono output.
+    /// What: Boundary comment timestamps follow the OPEN-3 "accept" decision.
     ///
     /// Inputs:
-    /// - `COMMENT_TIMESTAMP_OUT_OF_RANGE_CHRONO`.
+    /// - `COMMENT_TIMESTAMP_OUT_OF_RANGE_CHRONO` (0.3.0 values) and
+    ///   `COMMENT_TIMESTAMP_OUT_OF_RANGE_JIFF` (same inputs, same order).
     ///
     /// Output:
-    /// - No mismatches on the chrono implementation.
+    /// - Output equals the jiff column for every row.
     ///
     /// Details:
-    /// - Baseline for the OPEN-3 decision.
-    fn comment_timestamps_out_of_range_chrono_baseline() {
+    /// - Changed rows: numeric-offset instants outside jiff's `Timestamp` range
+    ///   and years outside −9999..=9999 now give `None`.
+    fn comment_timestamps_out_of_range_changed() {
+        assert_eq!(
+            COMMENT_TIMESTAMP_OUT_OF_RANGE_CHRONO.len(),
+            COMMENT_TIMESTAMP_OUT_OF_RANGE_JIFF.len()
+        );
         let mismatches: Vec<_> = COMMENT_TIMESTAMP_OUT_OF_RANGE_CHRONO
             .iter()
-            .filter(|(input, expected)| parse_date_to_timestamp(input) != *expected)
-            .map(|(input, expected)| (*input, *expected, parse_date_to_timestamp(input)))
+            .zip(COMMENT_TIMESTAMP_OUT_OF_RANGE_JIFF)
+            .filter(|((chrono_input, _), (input, expected))| {
+                chrono_input != input || parse_date_to_timestamp(input) != *expected
+            })
+            .map(|(chrono_row, (input, expected))| {
+                (*chrono_row, *expected, parse_date_to_timestamp(input))
+            })
             .collect();
         assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
@@ -1792,23 +1918,109 @@ mod tests {
     }
 
     #[test]
-    /// What: Boundary local dates keep their chrono output.
+    /// What: Boundary local dates follow the OPEN-3 "accept" decision.
     ///
     /// Inputs:
-    /// - `LOCAL_DATE_OUT_OF_RANGE_CHRONO` (hermetic zones).
+    /// - `LOCAL_DATE_OUT_OF_RANGE_CHRONO` (0.3.0 values) and
+    ///   `LOCAL_DATE_OUT_OF_RANGE_JIFF` (same zones and inputs, same order).
     ///
     /// Output:
-    /// - No mismatches on the chrono implementation.
+    /// - Output equals the jiff column in every hermetic zone.
     ///
     /// Details:
-    /// - Baseline for the OPEN-3 decision.
-    fn local_dates_out_of_range_chrono_baseline() {
+    /// - Changed rows: instants outside jiff's `Timestamp` range and years
+    ///   outside −9999..=9999 are now shown as written.
+    fn local_dates_out_of_range_changed() {
+        assert_eq!(
+            LOCAL_DATE_OUT_OF_RANGE_CHRONO.len(),
+            LOCAL_DATE_OUT_OF_RANGE_JIFF.len()
+        );
+        for (chrono_row, jiff_row) in LOCAL_DATE_OUT_OF_RANGE_CHRONO
+            .iter()
+            .zip(LOCAL_DATE_OUT_OF_RANGE_JIFF)
+        {
+            assert_eq!(chrono_row.0, jiff_row.0, "tables out of order");
+        }
         let mismatches = local_date_mismatches(
-            LOCAL_DATE_OUT_OF_RANGE_CHRONO,
+            LOCAL_DATE_OUT_OF_RANGE_JIFF,
             LOCAL_DATE_OUT_OF_RANGE_INPUTS,
             LOCAL_DATE_INPUTS.len(),
         );
         assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[test]
+    /// What: `timezone_label` keeps the 0.3.0 `TZ`-name and offset rules.
+    ///
+    /// Inputs:
+    /// - `(offset_seconds, TZ)` pairs covering both rules.
+    ///
+    /// Output:
+    /// - Short `TZ` names only for bare uppercase names, otherwise `UTC±H[:MM]`.
+    ///
+    /// Details:
+    /// - Values follow the rules as written in 0.3.0 (the `%Z` branch never fired).
+    fn timezone_label_matches_previous_rules() {
+        let cases = [
+            (0, None, "UTC"),
+            (7200, Some("Europe/Berlin"), "UTC+2"),
+            (-9000, None, "UTC-2:30"),
+            (20700, None, "UTC+5:45"),
+            (3600, Some("CET"), "CET"),
+            (-18000, Some("EST5EDT"), "UTC-5"),
+            (7200, Some("Etc/GMT-2"), "UTC+2"),
+            (32400, Some("ROK"), "ROK"),
+            (0, Some(""), "UTC"),
+        ];
+        for (offset, tz_env, expected) in cases {
+            assert_eq!(
+                timezone_label(offset, tz_env),
+                expected,
+                "{offset} {tz_env:?}"
+            );
+        }
+    }
+
+    #[test]
+    /// What: Without a usable system zone, `/etc/localtime` is used, then UTC.
+    ///
+    /// Inputs:
+    /// - A forced system-zone error plus the committed `Asia/Kolkata` `TZif`
+    ///   fixture, then a forced read error.
+    ///
+    /// Output:
+    /// - `2025-05-15 09:25 (UTC+5:30)` with the fixture
+    ///   (`TZ=Asia/Kolkata date -d '2025-05-15 03:55 UTC'`), the UTC date without it.
+    ///
+    /// Details:
+    /// - chrono fell back to `/etc/localtime` for an invalid `TZ`; jiff's
+    ///   `system()` would use UTC. Fails if the fallback is removed.
+    fn invalid_tz_falls_back_to_localtime_fixture() {
+        let kolkata: &[u8] = include_bytes!("../../tests/fixtures/tz/Asia_Kolkata.tzif");
+        let system_error = || TimeZone::get("Invalid/Zone").map(|_| TimeZone::UTC);
+        assert!(system_error().is_err());
+
+        let zone = resolve_zone(system_error(), || Ok(kolkata.to_vec()));
+        let local = LocalZone {
+            zone,
+            tz_env: Some("Invalid/Zone".to_string()),
+        };
+        assert_eq!(
+            convert_utc_to_local_date("2025-05-15 03:55 (UTC)", &local),
+            "2025-05-15 09:25 (UTC+5:30)"
+        );
+
+        let zone = resolve_zone(system_error(), || {
+            Err(io::Error::new(io::ErrorKind::NotFound, "no /etc/localtime"))
+        });
+        let local = LocalZone {
+            zone,
+            tz_env: Some("Invalid/Zone".to_string()),
+        };
+        assert_eq!(
+            convert_utc_to_local_date("2025-05-15 03:55 (UTC)", &local),
+            "2025-05-15 03:55 (UTC)"
+        );
     }
 
     #[test]
