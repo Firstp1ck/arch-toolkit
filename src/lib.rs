@@ -221,9 +221,12 @@ pub use types::dependency::{
 };
 
 #[cfg(feature = "index")]
+pub use error::IndexError;
+#[cfg(feature = "index")]
 pub use types::index::{
-    IndexQueryResult, InstalledPackagesMode, MirrorDiscoveryLimits, MirrorInfo, OfficialIndex,
-    OfficialPackage,
+    IndexFetchOptions, IndexFetchReport, IndexQueryResult, InstalledPackagesMode,
+    MirrorDiscoveryLimits, MirrorInfo, OfficialIndex, OfficialPackage, RepoFailureKind,
+    RepoFetchFailure,
 };
 
 #[cfg(feature = "install")]

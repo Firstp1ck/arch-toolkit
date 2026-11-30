@@ -156,9 +156,11 @@ mod query;
 mod refresh;
 
 // Re-export types from types module
+pub use crate::error::IndexError;
 pub use crate::types::index::{
-    IndexQueryResult, InstalledPackagesMode, MirrorDiscoveryLimits, MirrorInfo, OfficialIndex,
-    OfficialPackage,
+    IndexFetchOptions, IndexFetchReport, IndexQueryResult, InstalledPackagesMode,
+    MirrorDiscoveryLimits, MirrorInfo, OfficialIndex, OfficialPackage, RepoFailureKind,
+    RepoFetchFailure,
 };
 
 // Re-export installed functions

@@ -99,6 +99,290 @@ impl OfficialIndex {
         // Fallback to linear scan if HashMap is empty or index mismatch
         self.pkgs.iter().find(|p| p.name.eq_ignore_ascii_case(name))
     }
+
+    /// What: Build an index whose name map keeps the FIRST package for each lowercase name.
+    ///
+    /// Inputs:
+    /// - `pkgs`: packages in priority order (for example pacman.conf repository order).
+    ///
+    /// Output:
+    /// - An index holding `pkgs` unchanged, with `name_to_idx` pointing at the first
+    ///   package of each case-insensitive name.
+    ///
+    /// Details:
+    /// - Matches pacman, which resolves a name to the first repository in pacman.conf order.
+    /// - Does not reorder or deduplicate `pkgs`; packages sharing a name all stay searchable.
+    /// - [`OfficialIndex::rebuild_name_index`] keeps its legacy last-wins behavior, and
+    ///   `index::load_from_disk` uses it. After loading a saved index, rebuild it with
+    ///   `OfficialIndex::from_packages(loaded.pkgs)` to restore first-wins resolution.
+    #[must_use]
+    pub fn from_packages(pkgs: Vec<OfficialPackage>) -> Self {
+        let mut name_to_idx = HashMap::with_capacity(pkgs.len());
+        for (i, pkg) in pkgs.iter().enumerate() {
+            name_to_idx.entry(pkg.name.to_lowercase()).or_insert(i);
+        }
+        Self { pkgs, name_to_idx }
+    }
+}
+
+/// What: Options for [`crate::index::fetch_official_index_with`].
+///
+/// Inputs:
+/// - Built with [`IndexFetchOptions::new`] (or `Default`) and the builder methods.
+///
+/// Output:
+/// - Controls how per-repository failures are handled.
+///
+/// Details:
+/// - `#[non_exhaustive]` with a private field: the builder is the only construction path,
+///   so options can be added later without breaking callers.
+/// - Deliberately not `Copy`, so adding a non-`Copy` option later stays compatible.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IndexFetchOptions {
+    /// Stop at the first repository that fails instead of reporting it.
+    strict: bool,
+}
+
+impl IndexFetchOptions {
+    /// What: Create lenient default options.
+    ///
+    /// Inputs: none.
+    ///
+    /// Output:
+    /// - Options where per-repository failures are reported, not fatal.
+    ///
+    /// Details:
+    /// - Same as `IndexFetchOptions::default()`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { strict: false }
+    }
+
+    /// What: Enable or disable strict mode.
+    ///
+    /// Inputs:
+    /// - `strict`: `true` to stop at the first failing repository.
+    ///
+    /// Output:
+    /// - The updated options.
+    ///
+    /// Details:
+    /// - In strict mode the first failing repository ends the fetch with
+    ///   `IndexError::RepositoryFailed`.
+    #[must_use]
+    pub const fn strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+
+    /// What: Report whether strict mode is enabled.
+    ///
+    /// Inputs: none.
+    ///
+    /// Output:
+    /// - `true` when strict mode is enabled.
+    ///
+    /// Details:
+    /// - Defaults to `false`.
+    #[must_use]
+    pub const fn is_strict(&self) -> bool {
+        self.strict
+    }
+}
+
+/// What: Classify why one repository could not be listed.
+///
+/// Inputs:
+/// - Derived from the `pacman -Sl` exit status and stderr.
+///
+/// Output:
+/// - One of the reasons below.
+///
+/// Details:
+/// - pacman exits 1 for every error, so the kind is derived from stderr text and is
+///   informational; the lenient fetch treats all kinds the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RepoFailureKind {
+    /// pacman reported `error: repository "<name>" was not found.`
+    UnknownRepository,
+    /// The name starts with `-`; pacman was not run (no valid repository name does).
+    InvalidName,
+    /// pacman exited unsuccessfully for another reason.
+    CommandFailed,
+}
+
+impl std::fmt::Display for RepoFailureKind {
+    /// What: Describe the failure kind in words.
+    ///
+    /// Inputs:
+    /// - `f`: formatter.
+    ///
+    /// Output:
+    /// - A short human-readable reason.
+    ///
+    /// Details:
+    /// - Used by `RepoFetchFailure`'s `Display`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::UnknownRepository => "repository is not configured in pacman.conf",
+            Self::InvalidName => "repository name starts with '-'",
+            Self::CommandFailed => "pacman -Sl failed",
+        };
+        f.write_str(text)
+    }
+}
+
+/// What: Describe one repository that could not be listed.
+///
+/// Inputs:
+/// - Built by the index fetch (or by callers through [`RepoFetchFailure::new`]).
+///
+/// Output:
+/// - Repository name, classified reason, exit status and trimmed stderr.
+///
+/// Details:
+/// - `#[non_exhaustive]`: construct it with [`RepoFetchFailure::new`] outside the crate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RepoFetchFailure {
+    /// Repository name as passed by the caller.
+    pub repo: String,
+    /// Classified reason.
+    pub kind: RepoFailureKind,
+    /// pacman exit code; `None` when pacman was not run or was killed by a signal.
+    pub status: Option<i32>,
+    /// pacman's stderr, trimmed; empty for `InvalidName`.
+    pub stderr: String,
+}
+
+impl RepoFetchFailure {
+    /// What: Build a failure record (for adapters and downstream test fixtures).
+    ///
+    /// Inputs:
+    /// - `repo`: repository name as passed by the caller.
+    /// - `kind`: classified reason.
+    /// - `status`: pacman exit code; `None` when pacman did not run or was killed by a signal.
+    /// - `stderr`: raw stderr.
+    ///
+    /// Output:
+    /// - The record, with `stderr` trimmed (the same normalization the fetch applies).
+    ///
+    /// Details:
+    /// - The crate's fetch code constructs failures only through this function.
+    #[must_use]
+    pub fn new(repo: String, kind: RepoFailureKind, status: Option<i32>, stderr: String) -> Self {
+        let trimmed = stderr.trim();
+        let stderr = if trimmed.len() == stderr.len() {
+            stderr
+        } else {
+            trimmed.to_string()
+        };
+        Self {
+            repo,
+            kind,
+            status,
+            stderr,
+        }
+    }
+}
+
+impl std::fmt::Display for RepoFetchFailure {
+    /// What: Render `"{repo}: {kind}"` plus `" ({stderr})"` when stderr is non-empty.
+    ///
+    /// Inputs:
+    /// - `f`: formatter.
+    ///
+    /// Output:
+    /// - For example `multilib: repository is not configured in pacman.conf (error: ...)`.
+    ///
+    /// Details:
+    /// - Human-readable; match on fields instead of parsing it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.repo, self.kind)?;
+        if !self.stderr.is_empty() {
+            write!(f, " ({})", self.stderr)?;
+        }
+        Ok(())
+    }
+}
+
+/// What: Result of [`crate::index::fetch_official_index_with`].
+///
+/// Inputs:
+/// - Built by the fetch (or by callers through [`IndexFetchReport::new`]).
+///
+/// Output:
+/// - The index plus which repositories were listed and which failed.
+///
+/// Details:
+/// - `#[non_exhaustive]`: construct it with [`IndexFetchReport::new`] outside the crate.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct IndexFetchReport {
+    /// Packages in caller repository order, built with [`OfficialIndex::from_packages`].
+    pub index: OfficialIndex,
+    /// Repositories that were listed successfully, in query order.
+    pub fetched_repos: Vec<String>,
+    /// Repositories that failed, in query order.
+    pub failures: Vec<RepoFetchFailure>,
+}
+
+impl IndexFetchReport {
+    /// What: Build a report (for adapters and downstream test fixtures).
+    ///
+    /// Inputs:
+    /// - `index`: the built index.
+    /// - `fetched_repos`: successfully listed repositories, in query order.
+    /// - `failures`: failed repositories, in query order.
+    ///
+    /// Output:
+    /// - The report as given; no reordering or validation.
+    ///
+    /// Details:
+    /// - Invariant upheld by `fetch_official_index_with` (not enforced here): a repository
+    ///   appears in at most one of the two lists. The crate's fetch code uses this constructor.
+    #[must_use]
+    pub const fn new(
+        index: OfficialIndex,
+        fetched_repos: Vec<String>,
+        failures: Vec<RepoFetchFailure>,
+    ) -> Self {
+        Self {
+            index,
+            fetched_repos,
+            failures,
+        }
+    }
+
+    /// What: Report whether every repository was listed.
+    ///
+    /// Inputs: none.
+    ///
+    /// Output:
+    /// - `true` when no repository failed.
+    ///
+    /// Details:
+    /// - A complete report may still have an empty index if the repositories were empty.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.failures.is_empty()
+    }
+
+    /// What: Drop the per-repository details and keep the index.
+    ///
+    /// Inputs: none (consumes the report).
+    ///
+    /// Output:
+    /// - The fetched [`OfficialIndex`].
+    ///
+    /// Details:
+    /// - Callers should inspect `failures` first if partial results matter.
+    #[must_use]
+    pub fn into_index(self) -> OfficialIndex {
+        self.index
+    }
 }
 
 /// What: Search result with optional fuzzy matching score.
@@ -425,5 +709,139 @@ mod tests {
             serde_json::from_str(&json).expect("Should deserialize");
         assert_eq!(deserialized.fuzzy_score, Some(100));
         assert_eq!(deserialized.package.name, "test");
+    }
+
+    /// What: Build a package for `from_packages` tests.
+    ///
+    /// Inputs: `name`, `repo`, `version`.
+    ///
+    /// Output: an `OfficialPackage` with empty arch and description.
+    ///
+    /// Details: test helper.
+    fn pkg(name: &str, repo: &str, version: &str) -> OfficialPackage {
+        OfficialPackage {
+            name: name.to_string(),
+            repo: repo.to_string(),
+            arch: String::new(),
+            version: version.to_string(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    /// What: `from_packages` keeps the first package for a case-insensitive duplicate name.
+    ///
+    /// Inputs: `Dracut` in `endeavouros`, then `dracut` in `extra`.
+    ///
+    /// Output: lookup of `dracut` returns the `endeavouros` package; both stay in `pkgs`.
+    ///
+    /// Details: pacman resolves names to the first repository in pacman.conf order.
+    fn from_packages_keeps_first_duplicate() {
+        let index = OfficialIndex::from_packages(vec![
+            pkg("Dracut", "endeavouros", "113_eos-1"),
+            pkg("dracut", "extra", "112-1"),
+            pkg("vim", "extra", "9.1-1"),
+        ]);
+        assert_eq!(index.pkgs.len(), 3);
+        let found = index.find_package_by_name("dracut");
+        assert_eq!(found.map(|p| p.repo.as_str()), Some("endeavouros"));
+        assert_eq!(index.name_to_idx.get("dracut"), Some(&0));
+        assert_eq!(index.name_to_idx.get("vim"), Some(&2));
+    }
+
+    #[test]
+    /// What: Legacy `rebuild_name_index` still resolves duplicates last-wins.
+    ///
+    /// Inputs: the same duplicate pair as above.
+    ///
+    /// Output: lookup returns the `extra` package.
+    ///
+    /// Details: OPEN-2 legacy pin; changing it is observable.
+    fn rebuild_name_index_still_last_wins() {
+        let mut index = OfficialIndex {
+            pkgs: vec![
+                pkg("Dracut", "endeavouros", "113_eos-1"),
+                pkg("dracut", "extra", "112-1"),
+            ],
+            name_to_idx: HashMap::new(),
+        };
+        index.rebuild_name_index();
+        let found = index.find_package_by_name("dracut");
+        assert_eq!(found.map(|p| p.repo.as_str()), Some("extra"));
+    }
+
+    #[test]
+    /// What: `from_packages` on an empty list gives an empty index.
+    ///
+    /// Inputs: empty vector.
+    ///
+    /// Output: no packages and no names.
+    ///
+    /// Details: edge case.
+    fn from_packages_empty() {
+        let index = OfficialIndex::from_packages(Vec::new());
+        assert_eq!(index.pkgs, Vec::<OfficialPackage>::new());
+        assert!(index.name_to_idx.is_empty());
+        assert!(index.find_package_by_name("x").is_none());
+    }
+
+    #[test]
+    /// What: `RepoFetchFailure::new` trims stderr and `Display` follows the documented shape.
+    ///
+    /// Inputs: an unknown-repository failure with a trailing newline, and an invalid name.
+    ///
+    /// Output: trimmed stderr; `"{repo}: {kind} ({stderr})"` and `"{repo}: {kind}"`.
+    ///
+    /// Details: pins the example from the type's documentation.
+    fn repo_fetch_failure_new_and_display() {
+        let failure = RepoFetchFailure::new(
+            "multilib".to_string(),
+            RepoFailureKind::UnknownRepository,
+            Some(1),
+            "error: repository \"multilib\" was not found.\n".to_string(),
+        );
+        assert_eq!(
+            failure.stderr,
+            "error: repository \"multilib\" was not found."
+        );
+        assert_eq!(
+            failure.to_string(),
+            "multilib: repository is not configured in pacman.conf (error: repository \"multilib\" was not found.)"
+        );
+        let invalid = RepoFetchFailure::new(
+            "-x".to_string(),
+            RepoFailureKind::InvalidName,
+            None,
+            String::new(),
+        );
+        assert_eq!(invalid.to_string(), "-x: repository name starts with '-'");
+    }
+
+    #[test]
+    /// What: `IndexFetchOptions` builder and `IndexFetchReport` helpers.
+    ///
+    /// Inputs: default and strict options; a report with and without failures.
+    ///
+    /// Output: `is_strict` and `is_complete` reflect the inputs.
+    ///
+    /// Details: unit coverage of the small accessors.
+    fn options_and_report_accessors() {
+        assert!(!IndexFetchOptions::new().is_strict());
+        assert_eq!(IndexFetchOptions::new(), IndexFetchOptions::default());
+        assert!(IndexFetchOptions::new().strict(true).is_strict());
+        let complete = IndexFetchReport::new(OfficialIndex::default(), vec!["core".into()], vec![]);
+        assert!(complete.is_complete());
+        let partial = IndexFetchReport::new(
+            OfficialIndex::from_packages(vec![pkg("a", "core", "1")]),
+            vec!["core".into()],
+            vec![RepoFetchFailure::new(
+                "x".into(),
+                RepoFailureKind::CommandFailed,
+                Some(1),
+                String::new(),
+            )],
+        );
+        assert!(!partial.is_complete());
+        assert_eq!(partial.into_index().pkgs.len(), 1);
     }
 }
