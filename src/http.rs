@@ -1,5 +1,41 @@
-//! Shared private HTTP response-body safeguards.
+//! HTTP client crate re-export and crate-internal response-body safeguards.
+//!
+//! What: [`reqwest`] is the HTTP client crate arch-toolkit is built against,
+//! re-exported so callers can name `reqwest::Client` and `reqwest::Error` at the
+//! exact version arch-toolkit uses.
+//!
+//! Inputs: none; this module only re-exports a crate.
+//!
+//! Output: `arch_toolkit::http::reqwest`, available with the `aur` or `news` feature.
+//!
+//! Details:
+//! - Use it when building or inspecting values that cross the API boundary, for
+//!   example a `reqwest::Client` passed to a function that takes one,
+//!   without adding a separately versioned `reqwest` dependency.
+//! - The re-export follows arch-toolkit's `reqwest` requirement, so a `reqwest`
+//!   major bump here is a breaking change of this module.
+//! - It is deliberately not re-exported at the crate root or in the prelude: a root
+//!   `reqwest` would make `use arch_toolkit::*; use reqwest::Client;` ambiguous for
+//!   callers that depend on a different `reqwest` version.
+//!
+//! ```
+//! use arch_toolkit::http::reqwest;
+//! let _client = reqwest::Client::new();
+//! ```
+//!
+//! ```compile_fail,E0432
+//! // No crate-root re-export.
+//! use arch_toolkit::reqwest;
+//! ```
+//!
+//! ```compile_fail,E0432
+//! // No prelude re-export.
+//! use arch_toolkit::prelude::reqwest;
+//! ```
 
+pub use reqwest;
+
+#[cfg(feature = "aur")]
 use crate::error::{ArchToolkitError, Result};
 
 /// What: Read one HTTP response body with a strict streamed byte ceiling and UTF-8 validation.
@@ -17,7 +53,10 @@ use crate::error::{ArchToolkitError, Result};
 /// - Rejects an oversized declared length before allocating or polling the body.
 /// - Enforces the same ceiling on every streamed chunk when the length is absent or inaccurate.
 /// - Stops as soon as the next chunk would cross the ceiling and never logs body content.
-pub async fn read_bounded_response_text<F>(
+/// - Crate-internal and gated on `aur`, the feature of every caller (AUR, health, archweb
+///   fallback, `.SRCINFO` fetch), so no feature set compiles it as dead code.
+#[cfg(feature = "aur")]
+pub(crate) async fn read_bounded_response_text<F>(
     mut response: reqwest::Response,
     maximum_bytes: usize,
     resource_label: &str,
@@ -77,6 +116,7 @@ where
 ///
 /// Details:
 /// - The field identifies the response body rather than exposing an untrusted URL or content.
+#[cfg(feature = "aur")]
 fn response_too_large(
     resource_label: &str,
     maximum_bytes: usize,
@@ -89,7 +129,7 @@ fn response_too_large(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "aur"))]
 mod tests {
     use super::*;
     use std::io::{Read, Write};

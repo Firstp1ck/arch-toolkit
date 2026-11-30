@@ -158,8 +158,8 @@ pub mod health;
 #[cfg(feature = "aur")]
 mod env;
 
-#[cfg(feature = "aur")]
-mod http;
+#[cfg(any(feature = "aur", feature = "news"))]
+pub mod http;
 
 #[cfg(any(feature = "deps", feature = "index"))]
 mod cli_operands;
