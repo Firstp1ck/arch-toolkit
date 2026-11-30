@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `OfficialIndex::get`: name lookup that never scans on a miss and never returns a package with a different name when the name map is stale.
 - `index::save_to_disk_if_nonempty`: saves like `save_to_disk` but keeps the previous file when the index is empty (`Ok(false)`).
 - `CacheInvalidator::try_search`, `try_info`, `try_comments`, `try_pkgbuild`, `try_package` and `try_all` return disk-cache removal errors instead of ignoring them. The existing chainable methods are unchanged and remain best-effort. Migration (optional): `client.invalidate_cache().package("x")` → `client.invalidate_cache().try_package("x")?`.
+- Constructors and `with_*` builder methods for `OfficialPackage`, `AurPackage` and `SecurityAdvisory`, and `const fn` `InstallOptions::new`/`with_needed`/`with_noconfirm`/`with_aur_only` (usable in `const fn`). Build these types through them instead of struct literals: a later breaking release will mark them `#[non_exhaustive]`, and struct literals will stop compiling then. Migration hint: `InstallOptions { needed: x, noconfirm: true, aur_only: true }` → `InstallOptions::new().with_needed(x)`; `OfficialPackage { name, repo, .. }` → `OfficialPackage::new(name).with_repo(repo)…`; build `OfficialIndex` with `OfficialIndex::from_packages`.
+- `arch_toolkit::http::reqwest` re-exports the `reqwest` crate arch-toolkit is built with (features `aur`/`news`). It is not re-exported at the crate root or in the prelude. The new public `http` module can collide with a caller's own item named `http` that is also brought in by a second glob import.
 
 ### Changed
 
@@ -35,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Disk cache: each entry now records its full key and filenames use an injective `_XX` escape. Cache files written by 0.3.x are treated as misses once and replaced on the next write.
 - `CacheWrapper::invalidate` and `CacheWrapper::clear` now return `Err(CacheError::Io)` when a disk file cannot be removed, as their documentation already stated. Removing an entry that does not exist is still `Ok`.
 - AUR operations release the archlinux.org request permit as soon as the HTTP response is read, before parsing comment HTML and before cache writes.
+- `ArchClientBuilder::with_env`/`from_env` log a warning naming the variable when an `ARCH_TOOLKIT_*` value is set but cannot be parsed (or is not valid UTF-8). The value is still ignored, and it is not included in the log.
 
 ### Deprecated
 
