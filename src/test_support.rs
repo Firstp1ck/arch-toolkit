@@ -191,13 +191,14 @@ impl FakeTools {
     /// - The script runs under `/bin/bash` with its own `PATH=/usr/bin:/bin`, so it works
     ///   while the test `PATH` contains only the fake directory.
     /// - A prelude logs each call to `.invocations.log` (program name, then each argument
-    ///   after a `\x1f` separator). Arguments containing newlines are not supported.
+    ///   after a `\x1f` separator, one `printf` per argument so a call without arguments
+    ///   logs none). Arguments containing newlines are not supported.
     /// - Example body for timeout tests: `exec sleep 3600`.
     pub fn script(&self, name: &str, body: &str) -> PathBuf {
         let path = self.bin_dir().join(name);
         let log = shell_quote(&self.log_path().to_string_lossy());
         let content = format!(
-            "#!/bin/bash\nexport PATH=/usr/bin:/bin\n{{ printf '%s' \"${{0##*/}}\"; printf '\\x1f%s' \"$@\"; printf '\\n'; }} >> {log}\n{body}"
+            "#!/bin/bash\nexport PATH=/usr/bin:/bin\n{{ printf '%s' \"${{0##*/}}\"; for arg in \"$@\"; do printf '\\x1f%s' \"$arg\"; done; printf '\\n'; }} >> {log}\n{body}"
         );
         std::fs::write(&path, content).expect("write fake tool");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
@@ -385,4 +386,39 @@ impl Drop for ToolPathGuard {
 /// - None.
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FakeTools;
+    use std::process::Command;
+
+    /// What: The invocation log distinguishes zero arguments from one empty argument.
+    ///
+    /// Inputs:
+    /// - A fake `tool` run once with no arguments and once with a single `""`.
+    ///
+    /// Output:
+    /// - `invocations("tool")` is `[[], [""]]`.
+    ///
+    /// Details:
+    /// - Regression for W00-I1-1: `printf '\x1f%s' "$@"` runs once even when `$@` is empty.
+    /// - Runs the script by absolute path, so it needs no `PATH` change or lock.
+    #[test]
+    fn invocations_distinguish_no_args_from_empty_arg() {
+        let tools = FakeTools::new();
+        let tool = tools.script("tool", "exit 0");
+        let no_args = Command::new(&tool)
+            .status()
+            .expect("run fake without arguments");
+        let empty_arg = Command::new(&tool)
+            .arg("")
+            .status()
+            .expect("run fake with empty argument");
+        assert!(no_args.success() && empty_arg.success());
+        assert_eq!(
+            tools.invocations("tool"),
+            vec![Vec::<String>::new(), vec![String::new()]]
+        );
+    }
 }
