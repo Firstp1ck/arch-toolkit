@@ -264,6 +264,22 @@ pub fn is_package_installed_or_provided<S: BuildHasher>(
 /// # Ok::<(), arch_toolkit::error::ArchToolkitError>(())
 /// ```
 pub fn get_installed_full_version(name: &str) -> Result<String> {
+    query_installed_package(name).map(|(_, version)| version)
+}
+
+/// What: Run `pacman -Q -- name` and return the package line pacman printed.
+///
+/// Inputs:
+/// - `name`: Package or virtual name to query.
+///
+/// Output:
+/// - `Ok((package_name, full_version))` from the first output line.
+///
+/// Details:
+/// - pacman falls back to a satisfier, so `pacman -Q rust` may print `rustup 1.29.3-1`; the
+///   returned name lets callers tell a provider's line from the package itself.
+/// - Same guards and errors as [`get_installed_full_version`].
+pub(super) fn query_installed_package(name: &str) -> Result<(String, String)> {
     if is_option_like(name) {
         tracing::debug!("Skipping pacman -Q {}: operand starts with '-'", name);
         return Err(ArchToolkitError::PackageNotFound {
@@ -287,11 +303,8 @@ pub fn get_installed_full_version(name: &str) -> Result<String> {
     }
 
     let text = String::from_utf8_lossy(&output.stdout);
-    if let Some(line) = text.lines().next() {
-        // Format: "name version" or "name version-revision"
-        if let Some(space_pos) = line.find(' ') {
-            return Ok(line[space_pos + 1..].trim().to_string());
-        }
+    if let Some((package, version)) = text.lines().next().and_then(|line| line.split_once(' ')) {
+        return Ok((package.trim().to_string(), version.trim().to_string()));
     }
 
     Err(ArchToolkitError::Parse(format!(

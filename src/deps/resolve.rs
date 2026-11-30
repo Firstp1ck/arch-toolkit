@@ -9,7 +9,7 @@ use crate::deps::parse::{parse_dep_spec, parse_pacman_si_conflicts, parse_pacman
 use crate::deps::pkgbuild::parse_pkgbuild_deps;
 use crate::deps::query::{
     get_available_full_version, get_installed_full_version, get_installed_packages,
-    get_provided_packages, get_upgradable_packages,
+    get_provided_packages, get_upgradable_packages, query_installed_package,
 };
 use crate::deps::run_deptest;
 use crate::deps::source::{determine_dependency_source, is_system_package};
@@ -39,8 +39,9 @@ type PkgbuildCacheFn = dyn Fn(&str) -> Option<String> + Send + Sync;
 /// - Returns a `DependencyStatus` describing whether installation, upgrade, or no action is needed.
 ///
 /// Details:
-/// - Reads the full installed version (`[epoch:]pkgver-pkgrel`) with
-///   [`get_installed_full_version`](crate::deps::get_installed_full_version) and checks the
+/// - Reads the full installed version (`[epoch:]pkgver-pkgrel`) of the package named `name`
+///   (as [`get_installed_full_version`](crate::deps::get_installed_full_version) does, but a
+///   provider's line is ignored) and checks the
 ///   requirement with [`version_satisfies`](crate::deps::version_satisfies) (alpm rules).
 /// - Asks one batched `pacman -T` only for what local data cannot decide: presence of a name
 ///   that is neither in the caller sets nor installed under that name, and a requirement the
@@ -72,7 +73,11 @@ pub fn determine_status<S: BuildHasher>(
     upgradable: &HashSet<String, S>,
 ) -> DependencyStatus {
     let in_sets = installed.contains(name) || provided.contains(name);
-    let installed_version = get_installed_full_version(name).ok();
+    // pacman -Q falls back to a provider (`pacman -Q rust` → `rustup …`); a provider's
+    // version says nothing about the dependency's version, so only an exact-name line counts.
+    let installed_version = query_installed_package(name)
+        .ok()
+        .and_then(|(package, version)| (package == name).then_some(version));
     let spec = format!("{name}{version_req}");
     let locally_satisfied = version_req.is_empty()
         || installed_version

@@ -257,6 +257,48 @@ impl FakeTools {
         path
     }
 
+    /// What: Add a fake `pacman` modelling a host for `-Q` and `-T` queries.
+    ///
+    /// Inputs:
+    /// - `listing`: Exact `pacman -Q` output (`name version` lines, newline-terminated).
+    /// - `satisfied`: Specs `pacman -T` treats as satisfied; every other operand is echoed as
+    ///   unsatisfied (exit 127).
+    ///
+    /// Output:
+    /// - Path of the created executable.
+    ///
+    /// Details:
+    /// - `-Q` without operands prints `listing`; `-Q -- name` prints the matching line or
+    ///   fails like pacman ("was not found", exit 1); `-T` exits 0 when every operand is in
+    ///   `satisfied`. Any other call exits 1, so unexpected queries show up as failures.
+    pub fn pacman_host(&self, listing: &str, satisfied: &[&str]) -> PathBuf {
+        let body = format!(
+            r#"listing={listing}
+satisfied={satisfied}
+op="$1"; shift
+[[ "$1" == "--" ]] && shift
+case "$op" in
+  -Q)
+    if [[ $# -eq 0 ]]; then printf '%s' "$listing"; exit 0; fi
+    line=$(printf '%s' "$listing" | awk -v n="$1" '$1 == n {{ print; exit }}')
+    if [[ -n "$line" ]]; then printf '%s\n' "$line"; exit 0; fi
+    printf "error: package '%s' was not found\n" "$1" >&2; exit 1 ;;
+  -T)
+    rc=0
+    for spec in "$@"; do
+      if ! printf '%s' "$satisfied" | grep -qxF -- "$spec"; then printf '%s\n' "$spec"; rc=127; fi
+    done
+    exit $rc ;;
+esac
+printf 'error: unexpected fake pacman call\n' >&2
+exit 1
+"#,
+            listing = shell_quote(listing),
+            satisfied = shell_quote(&satisfied.join("\n")),
+        );
+        self.script("pacman", &body)
+    }
+
     /// What: Raw argument lists of every recorded call of `name`, in call order.
     ///
     /// Inputs:

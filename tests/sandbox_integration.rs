@@ -6,6 +6,24 @@ mod common;
 mod tests {
     #[cfg(unix)]
     use super::common::fake_tools::{FakeReply, FakeTools, ToolPathGuard};
+
+    /// What: Fake host with no installed packages and nothing satisfied by `pacman -T`.
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - The fake-tool directory and the `PATH` guard (keep both alive for the test).
+    ///
+    /// Details:
+    /// - Host packages cannot change results; the caller sets decide membership.
+    #[cfg(unix)]
+    fn empty_host() -> (FakeTools, ToolPathGuard) {
+        let tools = FakeTools::new();
+        tools.pacman_host("", &[]);
+        let guard = tools.isolate_path();
+        (tools, guard)
+    }
     use arch_toolkit::sandbox::{analyze_pkgbuild, analyze_srcinfo};
     use std::collections::HashSet;
 
@@ -41,7 +59,7 @@ optdepends=('cups: printing support'
     /// - Missing optdepends must appear in their category but not block readiness.
     fn pkgbuild_preflight_workflow() {
         #[cfg(unix)]
-        let _host = ToolPathGuard::host();
+        let (_tools, _path_guard) = empty_host();
         let (installed, provided) = host();
         let info = analyze_pkgbuild("demo", PKGBUILD, &installed, &provided);
 
@@ -77,7 +95,7 @@ optdepends=('cups: printing support'
     /// - Both entry points share the same analysis core.
     fn srcinfo_matches_pkgbuild() {
         #[cfg(unix)]
-        let _host = ToolPathGuard::host();
+        let (_tools, _path_guard) = empty_host();
         let srcinfo = "pkgbase = demo\n\
                        \tdepends = glibc\n\
                        \tdepends = gcc-libs\n\
@@ -113,7 +131,7 @@ optdepends=('cups: printing support'
     ///   remain serde-compatible.
     fn results_roundtrip_json() {
         #[cfg(unix)]
-        let _host = ToolPathGuard::host();
+        let (_tools, _path_guard) = empty_host();
         let (installed, provided) = host();
         let info = analyze_pkgbuild("demo", PKGBUILD, &installed, &provided);
         let json = serde_json::to_string(&info).expect("serialize");
@@ -196,10 +214,12 @@ echo 'eval $payload is intentionally shown as documentation'
     /// - `.SRCINFO` with `depends = --help`; getopt-emulating fake pacman; empty host sets.
     ///
     /// Output:
-    /// - The `--help` delta has `is_installed == false`; no pacman call carries `--help`.
+    /// - The `--help` delta has `is_installed == false`; no pacman call (including `-T`)
+    ///   carries `--help`.
     ///
     /// Details:
-    /// - 0.3.0 ran `pacman -Qqo --help` (usage, exit 0) and reported it installed.
+    /// - 0.3.0 ran `pacman -Qqo --help` (usage, exit 0) and reported it installed; `pacman -T`
+    ///   drops option-like specs before spawning.
     fn ast17_srcinfo_option_like_depend_is_not_installed() {
         let tools = FakeTools::new();
         tools.canned_getopt(

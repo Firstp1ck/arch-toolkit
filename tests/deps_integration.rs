@@ -1434,6 +1434,44 @@ mod satisfaction_tests {
     }
 
     #[test]
+    /// What: A provider's version from `pacman -Q <name>` does not decide a requirement.
+    ///
+    /// Inputs:
+    /// - Empty sets; `pacman -Q rust` prints the provider line `rustup 1.29.3-1` (pacman falls
+    ///   back to a satisfier); `-T rust rust>=1.20` → 127 `rust>=1.20`.
+    ///
+    /// Output:
+    /// - `ToUpgrade { current: "installed", required: ">=1.20" }`.
+    ///
+    /// Details:
+    /// - Host evidence: `pacman -Q rust` prints `rustup …` while `pacman -T -- 'rust>=1.70'`
+    ///   exits 127 (rustup provides an unversioned `rust`). 0.3.0 compared rustup's version
+    ///   and returned `Installed`.
+    fn ast02_determine_status_ignores_provider_version() {
+        let tools = FakeTools::new();
+        pacman(
+            &tools,
+            &[
+                ("-Q rust", FakeReply::ok("rustup 1.29.3-1\n")),
+                (
+                    "-T rust rust>=1.20",
+                    FakeReply::new(127, "rust>=1.20\n", ""),
+                ),
+            ],
+        );
+        let _path_guard = tools.isolate_path();
+        let empty = set(&[]);
+
+        assert_eq!(
+            determine_status("rust", ">=1.20", &empty, &empty, &empty),
+            DependencyStatus::ToUpgrade {
+                current: "installed".to_string(),
+                required: ">=1.20".to_string(),
+            }
+        );
+    }
+
+    #[test]
     /// What: AST-02: a provider confirmed by `pacman -T` satisfies a versioned dependency.
     ///
     /// Inputs:
