@@ -65,7 +65,21 @@ impl DiskCache {
             fs::create_dir_all(cache_dir.join(subdir))?;
         }
 
-        Ok(Self { cache_dir })
+        Ok(Self::with_dir(cache_dir))
+    }
+
+    /// What: Create a disk cache rooted at an existing directory.
+    ///
+    /// Inputs:
+    /// - `cache_dir`: Base directory; the four subdirectories are expected to exist or are skipped.
+    ///
+    /// Output:
+    /// - `DiskCache` that reads and writes below `cache_dir`
+    ///
+    /// Details:
+    /// - Creates no directories and touches no files; `new()` does the directory setup.
+    pub(crate) const fn with_dir(cache_dir: PathBuf) -> Self {
+        Self { cache_dir }
     }
 
     /// What: Get the cache directory path.
@@ -320,7 +334,7 @@ mod tests {
         }
 
         // Create a DiskCache with the test directory
-        let cache = DiskCache { cache_dir };
+        let cache = DiskCache::with_dir(cache_dir);
 
         (cache, temp_dir)
     }
@@ -415,5 +429,170 @@ mod tests {
             cached_at: 0,
             ttl_seconds: 1,
         }));
+    }
+}
+
+#[cfg(test)]
+mod correctness_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    /// What: Create a temp directory with the four cache subdirectories and a cache on it.
+    ///
+    /// Inputs: None
+    ///
+    /// Output:
+    /// - `(DiskCache, TempDir)`; keep the `TempDir` alive for the test's duration.
+    ///
+    /// Details:
+    /// - Never touches the user's cache directory.
+    fn temp_cache() -> (DiskCache, TempDir) {
+        let temp = TempDir::new().expect("temp dir");
+        for subdir in ["search", "info", "comments", "pkgbuild"] {
+            fs::create_dir_all(temp.path().join(subdir)).expect("subdir");
+        }
+        (DiskCache::with_dir(temp.path().to_path_buf()), temp)
+    }
+
+    /// What: Read a string value through the `Cache` trait.
+    ///
+    /// Inputs:
+    /// - `cache`: Disk cache; `key`: full cache key.
+    ///
+    /// Output:
+    /// - Cached string, or `None` on a miss.
+    ///
+    /// Details:
+    /// - Spells out the trait call once so tests stay readable.
+    fn get_str(cache: &DiskCache, key: &str) -> Option<String> {
+        <DiskCache as Cache<String, String>>::get(cache, &key.to_string())
+    }
+
+    /// What: Store a string value through the `Cache` trait.
+    ///
+    /// Inputs:
+    /// - `cache`: Disk cache; `key`: full cache key; `value`: value; `ttl`: lifetime.
+    ///
+    /// Output:
+    /// - Result of `Cache::set`.
+    ///
+    /// Details:
+    /// - Spells out the trait call once so tests stay readable.
+    fn set_str(cache: &DiskCache, key: &str, value: &str, ttl: Duration) -> Result<(), CacheError> {
+        <DiskCache as Cache<String, String>>::set(cache, &key.to_string(), &value.to_string(), ttl)
+    }
+
+    #[test]
+    /// What: SOL-08: `set` must not write into or rename a temp file it did not create.
+    ///
+    /// Inputs:
+    /// - A foreign `pkgbuild/race.tmp` holding `sentinel`.
+    ///
+    /// Output:
+    /// - The foreign temp file is untouched and the new value is readable.
+    ///
+    /// Details:
+    /// - 0.3.0 wrote to `<name>.tmp` for every writer, so this deterministically fails there.
+    fn set_does_not_consume_foreign_temp_file() {
+        let (cache, temp) = temp_cache();
+        let foreign = temp.path().join("pkgbuild").join("race.tmp");
+        fs::write(&foreign, "sentinel").expect("seed temp");
+        set_str(&cache, "pkgbuild:race", "v", Duration::from_mins(5)).expect("set");
+        assert_eq!(
+            fs::read_to_string(&foreign).ok().as_deref(),
+            Some("sentinel")
+        );
+        assert_eq!(get_str(&cache, "pkgbuild:race").as_deref(), Some("v"));
+    }
+
+    #[test]
+    /// What: W07-R1-1: entries for an empty key suffix are removed by `clear`.
+    ///
+    /// Inputs:
+    /// - One entry for each of `search:`, `info:`, `comments:`, `pkgbuild:`.
+    ///
+    /// Output:
+    /// - A fresh cache on the same directory misses every key after `clear()`.
+    ///
+    /// Details:
+    /// - 0.3.0 wrote `<subdir>/.json`, which has no extension and survived `clear()`.
+    fn empty_suffix_entries_are_cleared() {
+        let (cache, temp) = temp_cache();
+        for key in ["search:", "info:", "comments:", "pkgbuild:"] {
+            set_str(&cache, key, "v", Duration::from_mins(5)).expect("set");
+            assert_eq!(get_str(&cache, key).as_deref(), Some("v"), "{key}");
+        }
+        <DiskCache as Cache<String, String>>::clear(&cache).expect("clear");
+        let fresh = DiskCache::with_dir(temp.path().to_path_buf());
+        for key in ["search:", "info:", "comments:", "pkgbuild:"] {
+            assert_eq!(get_str(&fresh, key), None, "{key} survived clear()");
+        }
+    }
+
+    #[test]
+    /// What: SOL-08 regression guard: concurrent writers of one key never publish a mixed file.
+    ///
+    /// Inputs:
+    /// - Two writers (64-byte and 200 000-byte values), 300 writes each, one reader.
+    ///
+    /// Output:
+    /// - No write errors and no corrupt reads.
+    ///
+    /// Details:
+    /// - Race test; may pass on the old code at these counts. The deterministic
+    ///   failing-first test is `set_does_not_consume_foreign_temp_file`.
+    fn sol08_concurrent_writers_same_key() {
+        let (_, temp) = temp_cache();
+        let dir = temp.path().to_path_buf();
+        let stop = Arc::new(AtomicBool::new(false));
+        let write_errors = Arc::new(AtomicUsize::new(0));
+        let corrupt_reads = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for (writer, size) in [(0usize, 64usize), (1, 200_000)] {
+            let cache = DiskCache::with_dir(dir.clone());
+            let write_errors = Arc::clone(&write_errors);
+            handles.push(std::thread::spawn(move || {
+                let value = format!("{writer}").repeat(size);
+                for _ in 0..300 {
+                    if set_str(&cache, "pkgbuild:race", &value, Duration::from_mins(5)).is_err() {
+                        write_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }));
+        }
+        let reader = {
+            let stop = Arc::clone(&stop);
+            let corrupt = Arc::clone(&corrupt_reads);
+            let path = dir.join("pkgbuild").join("race.json");
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok(content) = fs::read_to_string(&path) {
+                        let ok = serde_json::from_str::<DiskCacheEntry>(&content)
+                            .ok()
+                            .and_then(|e| serde_json::from_str::<String>(&e.data).ok())
+                            .is_some_and(|v| {
+                                v.chars().all(|c| c == '0') || v.chars().all(|c| c == '1')
+                            });
+                        if !ok {
+                            corrupt.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            })
+        };
+        for handle in handles {
+            handle.join().expect("writer");
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader.join().expect("reader");
+        assert_eq!(
+            (
+                write_errors.load(Ordering::Relaxed),
+                corrupt_reads.load(Ordering::Relaxed)
+            ),
+            (0, 0)
+        );
     }
 }

@@ -2529,3 +2529,64 @@ mod tests {
         assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "aur")]
+mod cache_invalidation_tests {
+    use super::*;
+
+    /// What: Build a client with a memory-only info/comments/pkgbuild cache.
+    ///
+    /// Inputs: None
+    ///
+    /// Output:
+    /// - `ArchClient` whose cache never touches the disk.
+    ///
+    /// Details:
+    /// - Panics if the client cannot be built (test setup failure).
+    fn memory_cache_client() -> ArchClient {
+        ArchClient::builder()
+            .cache_config(CacheConfig {
+                enable_info: true,
+                enable_comments: true,
+                enable_pkgbuild: true,
+                ..CacheConfig::default()
+            })
+            .build()
+            .expect("client")
+    }
+
+    #[test]
+    /// What: SOL-17: `package()` removes every info entry that lists the package.
+    ///
+    /// Inputs:
+    /// - Info entries for `yay`, `paru,yay`, `paru`, `yay-git`, and `comments:yay`.
+    ///
+    /// Output:
+    /// - `yay` entries and comments are gone; `paru` and `yay-git` stay.
+    ///
+    /// Details:
+    /// - Expected result from the `CacheInvalidator::package` rustdoc
+    ///   ("Removes all cache entries (info, comments, pkgbuild)").
+    fn sol17_package_invalidation_removes_info() {
+        let client = memory_cache_client();
+        let cache = client.cache().expect("cache");
+        let ttl = Duration::from_mins(15);
+        let keys = [
+            crate::cache::cache_key_info(&["yay"]),
+            crate::cache::cache_key_info(&["paru", "yay"]),
+            crate::cache::cache_key_info(&["paru"]),
+            crate::cache::cache_key_info(&["yay-git"]),
+            crate::cache::cache_key_comments("yay"),
+        ];
+        for key in &keys {
+            cache.set(key, &"v".to_string(), ttl).expect("set");
+        }
+        let _ = client.invalidate_cache().package("yay");
+        let present: Vec<bool> = keys
+            .iter()
+            .map(|key| cache.get::<String>(key).is_some())
+            .collect();
+        assert_eq!(present, [false, false, true, true, false]);
+    }
+}

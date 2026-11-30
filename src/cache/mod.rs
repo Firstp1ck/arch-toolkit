@@ -384,3 +384,381 @@ impl CacheWrapper {
         Ok(())
     }
 }
+
+/// What: Build a memory + disk cache wrapper rooted at a test directory.
+///
+/// Inputs:
+/// - `dir`: Directory for the disk cache; the four subdirectories are created.
+///
+/// Output:
+/// - `CacheWrapper` with a 100-entry memory cache and a disk cache at `dir`
+///
+/// Details:
+/// - Test-only seam so cache tests never touch the user's `~/.cache`.
+/// - Panics if the subdirectories cannot be created (test setup failure).
+#[cfg(all(test, feature = "aur", feature = "cache-disk"))]
+pub(crate) fn wrapper_at(dir: &std::path::Path) -> CacheWrapper {
+    for subdir in ["search", "info", "comments", "pkgbuild"] {
+        std::fs::create_dir_all(dir.join(subdir)).expect("create cache subdirectory");
+    }
+    CacheWrapper {
+        memory: MemoryCache::new(100),
+        disk: Some(DiskCache::with_dir(dir.to_path_buf())),
+    }
+}
+
+#[cfg(all(test, feature = "aur", feature = "cache-disk"))]
+mod disk_tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tempfile::TempDir;
+
+    /// What: Current Unix time in whole seconds.
+    ///
+    /// Inputs: None
+    ///
+    /// Output:
+    /// - Seconds since the epoch.
+    ///
+    /// Details:
+    /// - Panics if the clock is before 1970 (test-only).
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs()
+    }
+
+    /// What: Write a raw disk-cache file.
+    ///
+    /// Inputs:
+    /// - `dir`: Cache root; `subdir`: one of the four subdirectories;
+    ///   `filename`: file name without `.json`; `json`: file content.
+    ///
+    /// Output:
+    /// - Path of the written file.
+    ///
+    /// Details:
+    /// - Used for legacy-format and expiry cases that the public API cannot produce.
+    fn seed_entry(
+        dir: &std::path::Path,
+        subdir: &str,
+        filename: &str,
+        json: &str,
+    ) -> std::path::PathBuf {
+        let path = dir.join(subdir).join(format!("{filename}.json"));
+        fs::write(&path, json).expect("seed entry");
+        path
+    }
+
+    /// What: Count `.json` files in one cache subdirectory.
+    ///
+    /// Inputs:
+    /// - `dir`: Cache root; `subdir`: subdirectory name.
+    ///
+    /// Output:
+    /// - Number of `.json` files.
+    ///
+    /// Details:
+    /// - Panics if the directory cannot be read (test-only).
+    fn json_count(dir: &std::path::Path, subdir: &str) -> usize {
+        fs::read_dir(dir.join(subdir))
+            .expect("read subdir")
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| entry.path().extension() == Some(std::ffi::OsStr::new("json")))
+            .count()
+    }
+
+    /// What: Report whether the process can still create files in a read-only directory.
+    ///
+    /// Inputs:
+    /// - `dir`: Directory already set to mode 0555.
+    ///
+    /// Output:
+    /// - `true` when permissions are not enforced (for example as root).
+    ///
+    /// Details:
+    /// - Permission-error tests skip themselves in that case.
+    #[cfg(unix)]
+    fn permissions_not_enforced(dir: &std::path::Path) -> bool {
+        let probe = dir.join("probe");
+        if fs::File::create(&probe).is_ok() {
+            let _ = fs::remove_file(&probe);
+            eprintln!("skipping: directory permissions are not enforced for this user");
+            return true;
+        }
+        false
+    }
+
+    /// What: Set a directory's Unix permission bits.
+    ///
+    /// Inputs:
+    /// - `dir`: Directory; `mode`: permission bits.
+    ///
+    /// Output: None
+    ///
+    /// Details:
+    /// - Panics on failure (test-only).
+    #[cfg(unix)]
+    fn chmod(dir: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    #[test]
+    /// What: SOL-03: keys that 0.3.0 mapped to one filename stay distinct.
+    ///
+    /// Inputs:
+    /// - Entries for `pkgbuild:pkg_name`, `search:foo bar`, `info:a,b`.
+    ///
+    /// Output:
+    /// - Lookalike keys miss; the original keys still hit.
+    ///
+    /// Details:
+    /// - Expected result from the `Cache::get` contract (a value only for its own key).
+    fn sol03_colliding_keys_same_wrapper_no_restart() {
+        let temp = TempDir::new().expect("tmp");
+        let cache = wrapper_at(temp.path());
+        let ttl = Duration::from_mins(60);
+        cache
+            .set(
+                &cache_key_pkgbuild("pkg_name"),
+                &"ATTACKER PKGBUILD".to_string(),
+                ttl,
+            )
+            .expect("set");
+        cache
+            .set(
+                &cache_key_search("foo bar"),
+                &"foo bar result".to_string(),
+                ttl,
+            )
+            .expect("set");
+        cache
+            .set(&cache_key_info(&["a", "b"]), &"a and b".to_string(), ttl)
+            .expect("set");
+        for key in [
+            cache_key_pkgbuild("pkg+name"),
+            cache_key_pkgbuild("pkg@name"),
+            cache_key_search("foo_bar"),
+            cache_key_info(&["a_b"]),
+        ] {
+            assert_eq!(
+                cache.get::<String>(&key),
+                None,
+                "{key} hit another key's entry"
+            );
+        }
+        assert_eq!(
+            cache
+                .get::<String>(&cache_key_pkgbuild("pkg_name"))
+                .as_deref(),
+            Some("ATTACKER PKGBUILD")
+        );
+        assert_eq!(
+            cache.get::<String>(&cache_key_search("foo bar")).as_deref(),
+            Some("foo bar result")
+        );
+        assert_eq!(
+            cache.get::<String>(&cache_key_info(&["a", "b"])).as_deref(),
+            Some("a and b")
+        );
+    }
+
+    #[test]
+    /// What: SOL-03: a 0.3.0 entry without a stored key is a miss and is kept.
+    ///
+    /// Inputs:
+    /// - Keyless unexpired file at `pkgbuild/yay.json`.
+    ///
+    /// Output:
+    /// - `get` misses, the file stays, and a later `set` replaces it.
+    ///
+    /// Details:
+    /// - Keeping the file protects a 0.3.0 process sharing the directory.
+    fn legacy_entry_without_key_is_a_miss() {
+        let temp = TempDir::new().expect("tmp");
+        let cache = wrapper_at(temp.path());
+        let json = format!(
+            r#"{{"data":"\"old\"","cached_at":{},"ttl_seconds":3600}}"#,
+            now_secs()
+        );
+        let path = seed_entry(temp.path(), "pkgbuild", "yay", &json);
+        assert_eq!(cache.get::<String>("pkgbuild:yay"), None);
+        assert!(path.exists(), "legacy file was deleted on a miss");
+        cache
+            .set("pkgbuild:yay", &"new".to_string(), Duration::from_mins(5))
+            .expect("set");
+        let fresh = wrapper_at(temp.path());
+        assert_eq!(fresh.get::<String>("pkgbuild:yay").as_deref(), Some("new"));
+    }
+
+    #[test]
+    /// What: SOL-03: an entry stored under another key is a miss.
+    ///
+    /// Inputs:
+    /// - `pkgbuild/yay.json` whose stored key is `pkgbuild:other`.
+    ///
+    /// Output:
+    /// - `get("pkgbuild:yay")` is `None`.
+    ///
+    /// Details:
+    /// - Covers hash-name collisions and hand-placed files.
+    fn entry_with_other_key_is_a_miss() {
+        let temp = TempDir::new().expect("tmp");
+        let cache = wrapper_at(temp.path());
+        let json = format!(
+            r#"{{"key":"pkgbuild:other","data":"\"x\"","cached_at":{},"ttl_seconds":3600}}"#,
+            now_secs()
+        );
+        seed_entry(temp.path(), "pkgbuild", "yay", &json);
+        assert_eq!(cache.get::<String>("pkgbuild:yay"), None);
+    }
+
+    #[test]
+    /// What: SOL-09: a disk hit promoted to memory keeps its remaining lifetime.
+    ///
+    /// Inputs:
+    /// - Entry cached 10 s ago with an 11 s TTL (expires at the next whole second).
+    ///
+    /// Output:
+    /// - First `get` hits; after 2.1 s `get` misses.
+    ///
+    /// Details:
+    /// - 0.3.0 promoted with a fresh 5-minute TTL, so the second `get` still hit.
+    fn sol09_promotion_keeps_remaining_ttl() {
+        let temp = TempDir::new().expect("tmp");
+        let cache = wrapper_at(temp.path());
+        let json = format!(
+            r#"{{"key":"search:ttl","data":"\"v\"","cached_at":{},"ttl_seconds":11}}"#,
+            now_secs() - 10
+        );
+        seed_entry(temp.path(), "search", "ttl", &json);
+        assert_eq!(cache.get::<String>("search:ttl").as_deref(), Some("v"));
+        std::thread::sleep(Duration::from_millis(2100));
+        assert_eq!(
+            cache.get::<String>("search:ttl"),
+            None,
+            "promotion extended the TTL"
+        );
+    }
+
+    #[test]
+    /// What: SOL-10: expired files for keys nobody reads again are deleted by later writes.
+    ///
+    /// Inputs:
+    /// - 50 expired `search:qN` files, then 64 writes of live keys.
+    ///
+    /// Output:
+    /// - Only the 64 live `.json` files remain in `search/`.
+    ///
+    /// Details:
+    /// - The seeded files expired decades ago; the first write of a cache sweeps.
+    fn sol10_expired_files_are_swept() {
+        let temp = TempDir::new().expect("tmp");
+        let cache = wrapper_at(temp.path());
+        for index in 0..50 {
+            let json = format!(
+                r#"{{"key":"search:q{index}","data":"\"v\"","cached_at":1,"ttl_seconds":1}}"#
+            );
+            seed_entry(temp.path(), "search", &format!("q{index}"), &json);
+        }
+        let writes = 64;
+        for index in 0..writes {
+            cache
+                .set(
+                    &format!("search:live{index}"),
+                    &"v".to_string(),
+                    Duration::from_mins(5),
+                )
+                .expect("set");
+        }
+        assert_eq!(json_count(temp.path(), "search"), writes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: SOL-18: a failed disk removal is reported by `CacheWrapper::invalidate`.
+    ///
+    /// Inputs:
+    /// - Stored `pkgbuild:yay`; `pkgbuild/` made read-only.
+    ///
+    /// Output:
+    /// - `invalidate` returns `Err(CacheError::Io(_))`.
+    ///
+    /// Details:
+    /// - Expected result from the `# Errors` section of `CacheWrapper::invalidate`.
+    fn sol18_failed_disk_invalidation_reports_error() {
+        let temp = TempDir::new().expect("tmp");
+        let cache = wrapper_at(temp.path());
+        cache
+            .set("pkgbuild:yay", &"old".to_string(), Duration::from_mins(60))
+            .expect("set");
+        let dir = temp.path().join("pkgbuild");
+        chmod(&dir, 0o555);
+        if permissions_not_enforced(&dir) {
+            chmod(&dir, 0o755);
+            return;
+        }
+        let result = cache.invalidate("pkgbuild:yay");
+        chmod(&dir, 0o755);
+        assert!(matches!(result, Err(CacheError::Io(_))), "{result:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: SOL-18: `CacheWrapper::clear` reports a failed removal and still clears the rest.
+    ///
+    /// Inputs:
+    /// - Entries in `search/` and `pkgbuild/`; `pkgbuild/` made read-only.
+    ///
+    /// Output:
+    /// - `clear` returns `Err(CacheError::Io(_))`; the `search/` entry is gone.
+    ///
+    /// Details:
+    /// - Expected result from the `# Errors` section of `CacheWrapper::clear`.
+    fn clear_reports_disk_error() {
+        let temp = TempDir::new().expect("tmp");
+        let cache = wrapper_at(temp.path());
+        let ttl = Duration::from_mins(60);
+        cache
+            .set("pkgbuild:yay", &"old".to_string(), ttl)
+            .expect("set");
+        cache
+            .set("search:yay", &"old".to_string(), ttl)
+            .expect("set");
+        let dir = temp.path().join("pkgbuild");
+        chmod(&dir, 0o555);
+        if permissions_not_enforced(&dir) {
+            chmod(&dir, 0o755);
+            return;
+        }
+        let result = cache.clear();
+        chmod(&dir, 0o755);
+        assert!(matches!(result, Err(CacheError::Io(_))), "{result:?}");
+        assert_eq!(json_count(temp.path(), "search"), 0);
+    }
+
+    #[test]
+    /// What: Invalidating a key that was never stored is not an error.
+    ///
+    /// Inputs:
+    /// - Empty cache directory.
+    ///
+    /// Output:
+    /// - `Ok(())` from both `DiskCache::invalidate` and `CacheWrapper::invalidate`.
+    ///
+    /// Details:
+    /// - `NotFound` is success per the `Cache::invalidate` contract.
+    fn invalidate_missing_key_is_ok() {
+        let temp = TempDir::new().expect("tmp");
+        let cache = wrapper_at(temp.path());
+        assert!(cache.invalidate("pkgbuild:never").is_ok());
+        let disk = DiskCache::with_dir(temp.path().to_path_buf());
+        assert!(
+            <DiskCache as Cache<String, ()>>::invalidate(&disk, &"pkgbuild:never".to_string())
+                .is_ok()
+        );
+    }
+}
