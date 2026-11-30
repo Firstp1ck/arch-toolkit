@@ -732,7 +732,8 @@ fn attribute_value(attributes: &str, wanted: &str) -> Option<String> {
             .find(|character: char| !is_tag_name_character(character))
             .unwrap_or(remaining.len());
         if name_end == 0 {
-            remaining = &remaining[1..];
+            let skip = remaining.chars().next().map_or(1, char::len_utf8);
+            remaining = &remaining[skip..];
             continue;
         }
         let name = &remaining[..name_end];
@@ -1029,5 +1030,64 @@ mod tests {
     fn rejects_oversized_article_html() {
         let html = "x".repeat(MAX_ARTICLE_HTML_BYTES + 1);
         assert!(extract_article_text(&html, "https://archlinux.org/news/update/").is_err());
+    }
+
+    #[test]
+    /// What: SOL-02 reproduction: a non-ASCII attribute name does not panic.
+    ///
+    /// Inputs:
+    /// - `<a é='x' href='/ok'>text</a>`.
+    ///
+    /// Output:
+    /// - `[text](https://archlinux.org/ok)`.
+    ///
+    /// Details:
+    /// - 0.3.0 advanced one byte (`&remaining[1..]`) into the middle of `é` and panicked.
+    fn sol02_non_ascii_attribute_name_does_not_panic() {
+        let out = extract_article_text(
+            "<a é='x' href='/ok'>text</a>",
+            "https://archlinux.org/news/example/",
+        )
+        .expect("extract");
+        assert_eq!(out, "[text](https://archlinux.org/ok)");
+    }
+
+    #[test]
+    /// What: SOL-02 reproduction: typographic quotes before `href` do not panic.
+    ///
+    /// Inputs:
+    /// - `<a title=“foo bar” href="/x">text</a>`.
+    ///
+    /// Output:
+    /// - `[text](https://archlinux.org/x)`.
+    ///
+    /// Details:
+    /// - HTML tokenization ends an unquoted value at whitespace, so `href` is still a
+    ///   separate attribute.
+    fn sol02_smart_quotes_before_href() {
+        let out = extract_article_text(
+            "<a title=“foo bar” href=\"/x\">text</a>",
+            "https://archlinux.org/news/example/",
+        )
+        .expect("extract");
+        assert_eq!(out, "[text](https://archlinux.org/x)");
+    }
+
+    #[test]
+    /// What: `attribute_value` skips a non-ASCII attribute name by whole characters.
+    ///
+    /// Inputs:
+    /// - `é='x' href='/ok'` and wanted name `href`.
+    ///
+    /// Output:
+    /// - `Some("/ok")`.
+    ///
+    /// Details:
+    /// - Unit-level reproduction of SOL-02.
+    fn sol02_attribute_value_skips_non_ascii_name() {
+        assert_eq!(
+            super::attribute_value("é='x' href='/ok'", "href").as_deref(),
+            Some("/ok")
+        );
     }
 }
