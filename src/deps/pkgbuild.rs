@@ -1256,7 +1256,7 @@ conflicts=('pkg1' 'pkg2' 'pkg1' 'pkg3')
     /// - `bashref/f7`.
     ///
     /// Output:
-    /// - x86_64: depends `[glibc, libfoo]`, makedepends `[nasm]`,
+    /// - `x86_64`: depends `[glibc, libfoo]`, makedepends `[nasm]`,
     ///   optdepends `[vaapi: hw accel (intel)]`; aarch64: depends `[glibc, armonly]`,
     ///   makedepends `[]` (bash `depends + depends_$CARCH`).
     ///
