@@ -1,7 +1,11 @@
 //! Integration tests for the index module using mock pacman commands.
 
+mod common;
+
 #[cfg(feature = "index")]
 mod tests {
+    #[cfg(unix)]
+    use super::common::fake_tools::{FakeReply, FakeTools};
     use arch_toolkit::index::{
         InstalledPackagesMode, MirrorDiscoveryLimits, detect_enabled_repos_from,
         fetch_mirrors_from, generate_mirrorlist, get_installed_packages, is_explicit, is_installed,
@@ -12,106 +16,29 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    /// Helper to create a temporary pacman script for testing.
-    #[cfg(not(target_os = "windows"))]
-    fn create_mock_pacman_script(
-        root: &std::path::Path,
-        command: &str,
-        output: &str,
-    ) -> std::io::Result<()> {
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt;
-
-        let bin_dir = root.join("bin");
-        fs::create_dir_all(&bin_dir)?;
-
-        let script_path = bin_dir.join("pacman");
-        let script_content = format!(
-            r#"#!/usr/bin/env bash
-set -e
-if [[ "$*" == "{command}" ]]; then
-  echo "{output}"
-  exit 0
-fi
-exit 1
-"#
-        );
-        fs::write(&script_path, script_content)?;
-
-        #[cfg(unix)]
-        {
-            let mut perm = fs::metadata(&script_path)?.permissions();
-            perm.set_mode(0o755);
-            fs::set_permissions(&script_path, perm)?;
-        }
-
-        Ok(())
-    }
-
-    /// Process-wide mutex serializing every `PATH`-mutating test in this binary.
-    #[cfg(not(target_os = "windows"))]
-    static PATH_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// What: RAII guard giving one test exclusive, restoring control over `PATH`.
+    /// What: Fake `pacman` answering exactly one argument list.
     ///
     /// Inputs:
-    /// - Built by [`PathGuard::prepend`] with the directory to place first on `PATH`.
+    /// - `args`: Space-joined arguments to answer (e.g. `-Qq`).
+    /// - `stdout`: Output for that call.
     ///
     /// Output:
-    /// - `PATH` starts with the given directory until the guard is dropped.
+    /// - Fake tool directory; any other call exits 1.
     ///
     /// Details:
-    /// - `PATH` is process-global, so mutating it without serialization makes
-    ///   sibling tests nondeterministic under parallel `cargo test`.
-    /// - Mutex poisoning is recovered from, because the guard restores `PATH`
-    ///   even when the holding test panics.
-    #[cfg(not(target_os = "windows"))]
-    struct PathGuard {
-        /// Held lock keeping other `PATH` tests out of the critical section.
-        _lock: std::sync::MutexGuard<'static, ()>,
-        /// Value observed at acquisition time, restored on drop.
-        original: String,
+    /// - Callers isolate `PATH` with [`FakeTools::isolate_path`].
+    #[cfg(unix)]
+    fn fake_pacman(args: &str, stdout: &str) -> FakeTools {
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[(args, FakeReply::ok(stdout))],
+            &FakeReply::fail(1, ""),
+        );
+        tools
     }
 
-    #[cfg(not(target_os = "windows"))]
-    impl PathGuard {
-        /// What: Acquire `PATH` exclusively and prepend `dir` to it.
-        ///
-        /// Inputs:
-        /// - `dir`: Directory containing the mock binaries for the test.
-        ///
-        /// Output:
-        /// - Guard whose drop restores the previous `PATH`.
-        ///
-        /// Details:
-        /// - Child processes read `PATH` at spawn time, so no propagation delay
-        ///   is required once the variable is set in this process.
-        fn prepend(dir: &std::path::Path) -> Self {
-            let lock = PATH_MUTEX
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let original = std::env::var("PATH").unwrap_or_default();
-            let new_path = format!("{}:{}", dir.to_string_lossy(), original);
-            unsafe {
-                std::env::set_var("PATH", &new_path);
-            }
-            Self {
-                _lock: lock,
-                original,
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    impl Drop for PathGuard {
-        fn drop(&mut self) {
-            unsafe {
-                std::env::set_var("PATH", &self.original);
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
     #[tokio::test]
     /// What: Verify `refresh_installed_cache` populates cache from pacman output.
     ///
@@ -124,25 +51,11 @@ exit 1
     /// Details:
     /// - Exercises the sync refresh path and verifies cache contents.
     async fn refresh_installed_cache_populates_cache_from_pacman_output() {
-        let mut root = std::env::temp_dir();
-        root.push(format!(
-            "arch_toolkit_fake_pacman_qq_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("System time is before UNIX epoch")
-                .as_nanos()
-        ));
-
-        create_mock_pacman_script(&root, "-Qq", "alpha\nbeta\ngamma\n")
-            .expect("Failed to create mock pacman script");
-
-        let _path_guard = PathGuard::prepend(&root.join("bin"));
+        let tools = fake_pacman("-Qq", "alpha\nbeta\ngamma\n");
+        let _path_guard = tools.isolate_path();
 
         let mut cache = HashSet::new();
         let result = refresh_installed_cache(Some(&mut cache));
-
-        let _ = std::fs::remove_dir_all(&root);
 
         assert!(result.is_ok());
         let packages = result.expect("refresh_installed_cache should succeed");
@@ -153,7 +66,7 @@ exit 1
         assert!(cache.contains("alpha"));
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
     #[tokio::test]
     /// What: Verify `refresh_installed_cache_async` works asynchronously with mock pacman.
     ///
@@ -166,25 +79,11 @@ exit 1
     /// Details:
     /// - Tests async version with mock pacman script.
     async fn refresh_installed_cache_async_works_with_mock() {
-        let mut root = std::env::temp_dir();
-        root.push(format!(
-            "arch_toolkit_fake_pacman_qq_async_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("System time is before UNIX epoch")
-                .as_nanos()
-        ));
-
-        create_mock_pacman_script(&root, "-Qq", "package1\npackage2\n")
-            .expect("Failed to create mock pacman script");
-
-        let _path_guard = PathGuard::prepend(&root.join("bin"));
+        let tools = fake_pacman("-Qq", "package1\npackage2\n");
+        let _path_guard = tools.isolate_path();
 
         let mut cache = HashSet::new();
         let result = refresh_installed_cache_async(Some(&mut cache)).await;
-
-        let _ = std::fs::remove_dir_all(&root);
 
         assert!(result.is_ok());
         let packages = result.expect("refresh_installed_cache should succeed");
@@ -193,7 +92,7 @@ exit 1
         assert_eq!(cache.len(), 2);
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
     #[tokio::test]
     /// What: Verify `refresh_explicit_cache` populates cache with explicit packages.
     ///
@@ -206,25 +105,11 @@ exit 1
     /// Details:
     /// - Tests both `LeafOnly` and `AllExplicit` modes.
     async fn refresh_explicit_cache_populates_cache_from_pacman_output() {
-        let mut root = std::env::temp_dir();
-        root.push(format!(
-            "arch_toolkit_fake_pacman_qeq_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("System time is before UNIX epoch")
-                .as_nanos()
-        ));
-
-        create_mock_pacman_script(&root, "-Qeq", "vim\ngit\npython\n")
-            .expect("Failed to create mock pacman script");
-
-        let _path_guard = PathGuard::prepend(&root.join("bin"));
+        let tools = fake_pacman("-Qeq", "vim\ngit\npython\n");
+        let _path_guard = tools.isolate_path();
 
         let mut cache = HashSet::new();
         let result = refresh_explicit_cache(InstalledPackagesMode::AllExplicit, Some(&mut cache));
-
-        let _ = std::fs::remove_dir_all(&root);
 
         assert!(result.is_ok());
         let packages = result.expect("refresh_installed_cache should succeed");
@@ -234,7 +119,7 @@ exit 1
         assert_eq!(cache.len(), 3);
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
     #[tokio::test]
     /// What: Verify `refresh_explicit_cache_async` works with mock pacman.
     ///
@@ -247,26 +132,12 @@ exit 1
     /// Details:
     /// - Tests async version with `LeafOnly` mode.
     async fn refresh_explicit_cache_async_works_with_mock() {
-        let mut root = std::env::temp_dir();
-        root.push(format!(
-            "arch_toolkit_fake_pacman_qetq_async_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("System time is before UNIX epoch")
-                .as_nanos()
-        ));
-
-        create_mock_pacman_script(&root, "-Qetq", "leaf1\nleaf2\n")
-            .expect("Failed to create mock pacman script");
-
-        let _path_guard = PathGuard::prepend(&root.join("bin"));
+        let tools = fake_pacman("-Qetq", "leaf1\nleaf2\n");
+        let _path_guard = tools.isolate_path();
 
         let mut cache = HashSet::new();
         let result =
             refresh_explicit_cache_async(InstalledPackagesMode::LeafOnly, Some(&mut cache)).await;
-
-        let _ = std::fs::remove_dir_all(&root);
 
         assert!(result.is_ok());
         let packages = result.expect("refresh_installed_cache should succeed");
@@ -621,5 +492,155 @@ exit 1
             repos,
             ["endeavouros", "chaotic-aur", "extra", "multilib", "core"]
         );
+    }
+
+    #[cfg(unix)]
+    /// What: Fake `pacman` answering `-Sl core` and `-Sl extra`, failing anything else.
+    ///
+    /// Inputs:
+    /// - `fallback_stderr`: stderr of the failing fallback reply.
+    ///
+    /// Output:
+    /// - Fake tool directory.
+    ///
+    /// Details:
+    /// - One package per repository, the extra one marked installed.
+    fn fake_sl_pacman(fallback_stderr: &str) -> FakeTools {
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[
+                ("-Sl core", FakeReply::ok("core glibc 2.40-1\n")),
+                ("-Sl extra", FakeReply::ok("extra vim 9.1-1 [installed]\n")),
+            ],
+            &FakeReply::fail(1, fallback_stderr),
+        );
+        tools
+    }
+
+    #[cfg(unix)]
+    /// What: Versions of an index, keyed by package name, for order-independent checks.
+    ///
+    /// Inputs:
+    /// - `index`: Fetched index.
+    ///
+    /// Output:
+    /// - `(name, version)` pairs sorted by name.
+    ///
+    /// Details:
+    /// - None.
+    fn name_versions(index: &arch_toolkit::index::OfficialIndex) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = index
+            .pkgs
+            .iter()
+            .map(|p| (p.name.clone(), p.version.clone()))
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    #[cfg(unix)]
+    /// What: Expected `(name, version)` pairs for [`fake_sl_pacman`].
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - glibc 2.40-1 and vim 9.1-1, sorted by name.
+    ///
+    /// Details:
+    /// - Values come from the documented `repo name version [installed]` line format.
+    fn expected_sl_pairs() -> Vec<(String, String)> {
+        vec![
+            ("glibc".to_string(), "2.40-1".to_string()),
+            ("vim".to_string(), "9.1-1".to_string()),
+        ]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: Verify `fetch_official_index_for_repos` reads `pacman -Sl` output.
+    ///
+    /// Inputs:
+    /// - Fake pacman answering `-Sl core` and `-Sl extra` (with `[installed]`).
+    ///
+    /// Output:
+    /// - Two packages with versions `2.40-1` and `9.1-1`.
+    ///
+    /// Details:
+    /// - Public path Pacsea calls; host pacman is invisible under the isolated `PATH`.
+    fn fetch_official_index_for_repos_reads_sl_with_fake_pacman() {
+        let tools = fake_sl_pacman("error: unexpected call\n");
+        let _path_guard = tools.isolate_path();
+
+        let index = arch_toolkit::index::fetch_official_index_for_repos(&["core", "extra"])
+            .expect("fake pacman fetch");
+
+        assert_eq!(name_versions(&index), expected_sl_pairs());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: Verify an unknown repository fails `fetch_official_index_for_repos`.
+    ///
+    /// Inputs:
+    /// - Fake pacman knowing `core` and `extra`; request adds `notyetapplied`.
+    ///
+    /// Output:
+    /// - `Err` naming `notyetapplied`, after calls for core, extra, then notyetapplied.
+    ///
+    /// Details:
+    /// - Pins the current documented all-or-nothing behavior only.
+    fn fetch_official_index_for_repos_fails_on_unknown_repo() {
+        let tools = fake_sl_pacman("error: repository \"notyetapplied\" was not found.\n");
+        let _path_guard = tools.isolate_path();
+
+        let result = arch_toolkit::index::fetch_official_index_for_repos(&[
+            "core",
+            "extra",
+            "notyetapplied",
+        ]);
+
+        let err = result.expect_err("unknown repository must fail the fetch");
+        assert!(err.to_string().contains("notyetapplied"), "{err}");
+        let calls: Vec<Vec<String>> = tools
+            .invocations("pacman")
+            .into_iter()
+            .map(|args| args.into_iter().filter(|a| a != "--").collect())
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                vec!["-Sl".to_string(), "core".to_string()],
+                vec!["-Sl".to_string(), "extra".to_string()],
+                vec!["-Sl".to_string(), "notyetapplied".to_string()],
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    /// What: Verify `fetch_official_index_for_repos_async` reads `pacman -Sl` output.
+    ///
+    /// Inputs:
+    /// - Same fake pacman as the sync test.
+    ///
+    /// Output:
+    /// - Two packages with versions `2.40-1` and `9.1-1`.
+    ///
+    /// Details:
+    /// - The guard is held across `.await` so no other test changes `PATH` meanwhile.
+    async fn fetch_official_index_for_repos_async_reads_sl_with_fake_pacman() {
+        let tools = fake_sl_pacman("error: unexpected call\n");
+        let _path_guard = tools.isolate_path();
+
+        let index = arch_toolkit::index::fetch_official_index_for_repos_async(vec![
+            "core".into(),
+            "extra".into(),
+        ])
+        .await
+        .expect("fake pacman fetch");
+
+        assert_eq!(name_versions(&index), expected_sl_pairs());
     }
 }

@@ -538,32 +538,6 @@ mod tests {
     use super::*;
 
     #[test]
-    /// What: Verify `fetch_via_pacman` parses pacman output correctly.
-    ///
-    /// Inputs:
-    /// - Mock pacman output with valid format.
-    ///
-    /// Output:
-    /// - `OfficialIndex` with parsed packages, deduplicated.
-    ///
-    /// Details:
-    /// - Tests parsing of pacman -Sl output format.
-    /// - Tests deduplication logic.
-    fn fetch_via_pacman_parses_output() {
-        // This test would require mocking pacman command, which is complex
-        // Instead, we test the parsing logic indirectly via integration tests
-        // For unit tests, we verify the function exists and can be called
-        let result = fetch_via_pacman(&DEFAULT_REPOS);
-        // Result depends on system state (pacman may or may not be available)
-        // We just verify it doesn't panic and returns a Result
-        if let Ok(index) = result {
-            assert!(!index.pkgs.is_empty() || index.pkgs.is_empty()); // Always true, just checking structure
-        } else {
-            // Pacman unavailable, which is acceptable
-        }
-    }
-
-    #[test]
     /// What: Verify `detect_enabled_repos_from` parses section headers and skips `[options]`.
     ///
     /// Inputs:
@@ -575,9 +549,8 @@ mod tests {
     /// Details:
     /// - Also verifies the default-list fallback for unreadable paths.
     fn detect_enabled_repos_parses_sections() {
-        let dir = std::env::temp_dir().join("arch-toolkit-test-pacmanconf");
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let conf = dir.join("pacman.conf");
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let conf = dir.path().join("pacman.conf");
         std::fs::write(
             &conf,
             "# comment\n[options]\nHoldPkg = pacman\n\n[core]\nInclude = /nonexistent/mirrorlist\n[extra]\n[multilib]\n[chaotic-aur]\n[core]\n",
@@ -589,61 +562,282 @@ mod tests {
 
         let missing = detect_enabled_repos_from(std::path::Path::new("/nonexistent/pacman.conf"));
         assert_eq!(missing, DEFAULT_REPOS.map(String::from));
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// What: Collect `(repo, name, version)` triples from an index for exact comparisons.
+    ///
+    /// Inputs:
+    /// - `index`: Index produced by a fetch function.
+    ///
+    /// Output:
+    /// - Triples in index order.
+    ///
+    /// Details:
+    /// - Also asserts that `-Sl` never fills `arch` or `description`.
+    #[cfg(unix)]
+    fn triples(index: &OfficialIndex) -> Vec<(String, String, String)> {
+        index
+            .pkgs
+            .iter()
+            .map(|p| {
+                assert_eq!(p.arch, "", "-Sl output has no arch column");
+                assert_eq!(p.description, "", "-Sl output has no description column");
+                (p.repo.clone(), p.name.clone(), p.version.clone())
+            })
+            .collect()
+    }
+
+    /// What: Argument lists of every fake `pacman` call with standalone `--` removed.
+    ///
+    /// Inputs:
+    /// - `tools`: Fake tool directory.
+    ///
+    /// Output:
+    /// - One argument list per call, in call order.
+    ///
+    /// Details:
+    /// - Filtering `--` keeps these assertions valid when call sites add it.
+    #[cfg(unix)]
+    fn pacman_calls(tools: &crate::test_support::FakeTools) -> Vec<Vec<String>> {
+        tools
+            .invocations("pacman")
+            .into_iter()
+            .map(|args| args.into_iter().filter(|a| a != "--").collect())
+            .collect()
+    }
+
+    /// What: Owned argument lists for comparisons with [`pacman_calls`].
+    ///
+    /// Inputs:
+    /// - `calls`: Borrowed argument lists.
+    ///
+    /// Output:
+    /// - The same lists as owned strings.
+    ///
+    /// Details:
+    /// - None.
+    #[cfg(unix)]
+    fn owned_calls(calls: &[&[&str]]) -> Vec<Vec<String>> {
+        calls
+            .iter()
+            .map(|args| args.iter().map(|a| (*a).to_string()).collect())
+            .collect()
+    }
+
+    /// What: Install a fake `pacman` answering `-Sl` for the three default repositories.
+    ///
+    /// Inputs:
+    /// - `tools`: Fake tool directory.
+    ///
+    /// Output:
+    /// - None (writes the fake executable).
+    ///
+    /// Details:
+    /// - One package per repository; any other call fails with status 1.
+    #[cfg(unix)]
+    fn default_repos_fake(tools: &crate::test_support::FakeTools) {
+        use crate::test_support::FakeReply;
+        tools.canned(
+            "pacman",
+            &[
+                ("-Sl core", FakeReply::ok("core glibc 2.40-1\n")),
+                ("-Sl extra", FakeReply::ok("extra vim 9.1-1 [installed]\n")),
+                (
+                    "-Sl multilib",
+                    FakeReply::ok("multilib lib32-glibc 2.40-1\n"),
+                ),
+            ],
+            &FakeReply::fail(1, "error: unexpected call\n"),
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
-    /// What: Verify `fetch_official_index` fallback logic.
+    /// What: Verify `fetch_via_pacman` parses documented `pacman -Sl` lines from a fake pacman.
     ///
     /// Inputs:
-    /// - Function call when pacman may or may not be available.
+    /// - Fake `-Sl core`/`-Sl extra` output with installed markers, a blank line,
+    ///   name-only lines and a line from a foreign repository.
     ///
     /// Output:
-    /// - Either pacman result or API result (if aur feature enabled).
+    /// - Exactly the expected `(repo, name, version)` triples, sorted by repo then name.
     ///
     /// Details:
-    /// - Tests that function attempts pacman first.
-    /// - Tests graceful fallback to API if pacman unavailable.
-    fn fetch_official_index_fallback() {
-        let result = fetch_official_index();
-        // Result depends on system state
-        // We just verify it returns a Result and doesn't panic
-        match result {
-            Ok(index) => {
-                // Success - either from pacman or API
-                assert!(index.pkgs.is_empty() || !index.pkgs.is_empty());
-            }
-            Err(e) => {
-                // Both methods failed, which is acceptable in test environment
-                // Error should be descriptive
-                let error_msg = format!("{e}");
-                assert!(!error_msg.is_empty());
-            }
-        }
+    /// - Expected values follow the documented line format `repo name version [installed]`.
+    /// - The legacy order (repo, then name) is pinned on purpose; caller order is a later wave.
+    fn fetch_via_pacman_parses_sl_lines_with_fake_pacman() {
+        use crate::test_support::{FakeReply, FakeTools};
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[
+                (
+                    "-Sl core",
+                    FakeReply::ok(
+                        "core glibc 2.40-1\ncore zlib 1:1.3.1-2 [installed]\n\ncore lonely\nextra stray 1-1\ncore onlyname\n",
+                    ),
+                ),
+                (
+                    "-Sl extra",
+                    FakeReply::ok("extra vim 9.1-1 [installed: 9.0-1]\nextra glibc 2.39-1\n"),
+                ),
+            ],
+            &FakeReply::fail(1, "error: unexpected call\n"),
+        );
+        let _path = tools.isolate_path();
+
+        let index = fetch_via_pacman(&["extra", "core"]).expect("fake pacman fetch");
+
+        let expected: Vec<(String, String, String)> = [
+            ("core", "glibc", "2.40-1"),
+            ("core", "lonely", ""),
+            ("core", "onlyname", ""),
+            ("core", "zlib", "1:1.3.1-2"),
+            ("extra", "glibc", "2.39-1"),
+            ("extra", "vim", "9.1-1"),
+        ]
+        .iter()
+        .map(|(r, n, v)| ((*r).to_string(), (*n).to_string(), (*v).to_string()))
+        .collect();
+        assert_eq!(triples(&index), expected);
+        assert!(index.find_package_by_name("vim").is_some());
     }
 
-    #[cfg(feature = "index")]
-    #[tokio::test]
-    /// What: Verify `fetch_official_index_async` works asynchronously.
+    #[cfg(unix)]
+    #[test]
+    /// What: Verify duplicate `(repo, name)` lines collapse to one package.
     ///
     /// Inputs:
-    /// - Async function call.
+    /// - Fake `-Sl core` output repeating the same line.
     ///
     /// Output:
-    /// - Future that resolves to `Result<OfficialIndex>`.
+    /// - One package.
     ///
     /// Details:
-    /// - Tests that async version works correctly.
-    async fn fetch_official_index_async_works() {
-        let result = fetch_official_index_async().await;
-        // Result depends on system state
-        // We just verify it returns a Result and doesn't panic
-        if let Ok(index) = result {
-            // Success
-            assert!(index.pkgs.is_empty() || !index.pkgs.is_empty());
-        } else {
-            // Both methods failed, which is acceptable in test environment
-        }
+    /// - Pins the documented deduplication by `(repo, name)`.
+    fn fetch_via_pacman_dedups_repo_name_pairs() {
+        use crate::test_support::{FakeReply, FakeTools};
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[("-Sl core", FakeReply::ok("core a 1-1\ncore a 1-1\n"))],
+            &FakeReply::fail(1, "error: unexpected call\n"),
+        );
+        let _path = tools.isolate_path();
+
+        let index = fetch_via_pacman(&["core"]).expect("fake pacman fetch");
+
+        assert_eq!(index.pkgs.len(), 1, "got {:?}", index.pkgs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: Verify an unknown repository fails the whole fetch with pacman's message.
+    ///
+    /// Inputs:
+    /// - Fake pacman knowing only `core`; request `["core", "nope"]`.
+    ///
+    /// Output:
+    /// - `Err(Parse)` naming `pacman -Sl nope failed` and pacman's stderr.
+    ///
+    /// Details:
+    /// - Current documented behavior of `fetch_official_index_for_repos`.
+    /// - Asserts both calls happened, so a failure at the first repo cannot pass.
+    fn fetch_via_pacman_unknown_repo_fails_whole_fetch() {
+        use crate::test_support::{FakeReply, FakeTools};
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[("-Sl core", FakeReply::ok("core glibc 2.40-1\n"))],
+            &FakeReply::fail(1, "error: repository \"nope\" was not found.\n"),
+        );
+        let _path = tools.isolate_path();
+
+        let result = fetch_via_pacman(&["core", "nope"]);
+
+        let Err(ArchToolkitError::Parse(msg)) = result else {
+            panic!("expected Parse error, got {result:?}");
+        };
+        assert!(msg.contains("pacman -Sl nope failed"), "{msg}");
+        assert!(msg.contains("was not found"), "{msg}");
+        assert_eq!(
+            pacman_calls(&tools),
+            owned_calls(&[&["-Sl", "core"], &["-Sl", "nope"]])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: Verify graceful degradation when pacman is not installed.
+    ///
+    /// Inputs:
+    /// - `PATH` containing only an empty directory.
+    ///
+    /// Output:
+    /// - `Err(Parse)` naming the failed `pacman -Sl core` spawn.
+    ///
+    /// Details:
+    /// - Independent of the host: host pacman is invisible under the isolated `PATH`.
+    fn fetch_official_index_without_pacman_returns_parse_error() {
+        let tools = crate::test_support::FakeTools::new();
+        let _path = tools.isolate_path();
+
+        let result = fetch_official_index();
+
+        let Err(ArchToolkitError::Parse(msg)) = result else {
+            panic!("expected Parse error, got {result:?}");
+        };
+        assert!(msg.contains("Failed to execute pacman -Sl core"), "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// What: Verify `fetch_official_index` queries core, extra and multilib in that order.
+    ///
+    /// Inputs:
+    /// - Fake pacman answering the three default repositories.
+    ///
+    /// Output:
+    /// - Three `-Sl` calls in order and one package per repository.
+    ///
+    /// Details:
+    /// - `--` is filtered from the recorded calls, so the test survives a later `--` fix.
+    fn fetch_official_index_queries_default_repos_in_order() {
+        let tools = crate::test_support::FakeTools::new();
+        default_repos_fake(&tools);
+        let _path = tools.isolate_path();
+
+        let index = fetch_official_index().expect("fake pacman fetch");
+
+        assert_eq!(index.pkgs.len(), 3, "got {:?}", index.pkgs);
+        assert_eq!(
+            pacman_calls(&tools),
+            owned_calls(&[&["-Sl", "core"], &["-Sl", "extra"], &["-Sl", "multilib"]])
+        );
+    }
+
+    #[cfg(all(unix, feature = "index"))]
+    #[tokio::test]
+    /// What: Verify `fetch_official_index_async` uses pacman and never reaches the API fallback.
+    ///
+    /// Inputs:
+    /// - Fake pacman answering the three default repositories.
+    ///
+    /// Output:
+    /// - `Ok` with the three fake packages after exactly three pacman calls.
+    ///
+    /// Details:
+    /// - Because pacman succeeds, the network fallback is not reached.
+    async fn fetch_official_index_async_prefers_pacman_without_network() {
+        let tools = crate::test_support::FakeTools::new();
+        default_repos_fake(&tools);
+        let _path = tools.isolate_path();
+
+        let index = fetch_official_index_async()
+            .await
+            .expect("fake pacman fetch");
+
+        assert_eq!(index.pkgs.len(), 3, "got {:?}", index.pkgs);
+        assert_eq!(tools.invocation_count("pacman"), 3);
     }
 }

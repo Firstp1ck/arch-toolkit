@@ -137,6 +137,9 @@
 //! println!("Found {} installed packages", installed.len());
 //! ```
 
+// Doctests do not warn on deprecated items otherwise; this makes a doctest that calls one fail.
+#![doc(test(attr(deny(deprecated))))]
+
 pub mod error;
 pub mod types;
 
@@ -263,3 +266,10 @@ pub use cache::{CacheConfig, CacheConfigBuilder};
 
 #[cfg(feature = "aur")]
 pub use aur::validation::ValidationConfig;
+
+#[cfg(all(test, unix))]
+#[allow(
+    dead_code,
+    reason = "shared fake-tool helper; not every test uses every item"
+)]
+pub(crate) mod test_support;
