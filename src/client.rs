@@ -141,11 +141,13 @@ pub fn increase_archlinux_backoff(retry_after_seconds: Option<u64>) {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    limiter.consecutive_failures += 1;
+    limiter.consecutive_failures = limiter.consecutive_failures.saturating_add(1);
     // Use Retry-After value if provided, otherwise use exponential backoff
     if let Some(retry_after) = retry_after_seconds {
         // Convert seconds to milliseconds, cap at maximum
-        let retry_after_ms = (retry_after * 1000).min(ARCHLINUX_MAX_BACKOFF_MS);
+        let retry_after_ms = retry_after
+            .saturating_mul(1000)
+            .min(ARCHLINUX_MAX_BACKOFF_MS);
         limiter.current_backoff_ms = retry_after_ms;
         warn!(
             consecutive_failures = limiter.consecutive_failures,
@@ -155,7 +157,10 @@ pub fn increase_archlinux_backoff(retry_after_seconds: Option<u64>) {
         );
     } else {
         // Double the backoff delay, capped at maximum
-        limiter.current_backoff_ms = (limiter.current_backoff_ms * 2).min(ARCHLINUX_MAX_BACKOFF_MS);
+        limiter.current_backoff_ms = limiter
+            .current_backoff_ms
+            .saturating_mul(2)
+            .min(ARCHLINUX_MAX_BACKOFF_MS);
         warn!(
             consecutive_failures = limiter.consecutive_failures,
             backoff_ms = limiter.current_backoff_ms,
@@ -288,6 +293,42 @@ pub fn extract_retry_after(response: &reqwest::Response) -> Option<u64> {
         .and_then(|s| s.parse::<u64>().ok())
 }
 
+/// What: Compute the delay before the next retry attempt.
+///
+/// Inputs:
+/// - `policy`: Retry policy providing `initial_delay_ms` and `max_delay_ms`.
+/// - `attempt`: Zero-based index of the attempt that just failed.
+/// - `retry_after_seconds`: Server-provided Retry-After value, if any.
+/// - `jitter_ms`: Random jitter already drawn by the caller.
+///
+/// Output:
+/// - Delay in milliseconds: the capped base delay plus `jitter_ms`.
+///
+/// Details:
+/// - Base delay is `min(retry_after * 1000, max_delay_ms)` when Retry-After is set,
+///   otherwise `min(initial_delay_ms * 2^attempt, max_delay_ms)`.
+/// - The exponent is capped at 20 so the shift cannot overflow, and every
+///   multiplication and the jitter addition saturate instead of panicking or wrapping.
+/// - The cap is applied before jitter, as before.
+#[cfg(feature = "aur")]
+fn retry_delay_ms(
+    policy: &RetryPolicy,
+    attempt: u32,
+    retry_after_seconds: Option<u64>,
+    jitter_ms: u64,
+) -> u64 {
+    let base_delay_ms = retry_after_seconds.map_or_else(
+        || {
+            policy
+                .initial_delay_ms
+                .saturating_mul(1u64 << attempt.min(20))
+                .min(policy.max_delay_ms)
+        },
+        |retry_after| retry_after.saturating_mul(1000).min(policy.max_delay_ms),
+    );
+    base_delay_ms.saturating_add(jitter_ms)
+}
+
 /// What: Retry an operation with exponential backoff and jitter.
 ///
 /// Inputs:
@@ -377,22 +418,10 @@ where
                 // Store the error for potential retry
                 last_error = Some(error);
 
-                // Calculate delay with exponential backoff
-                let base_delay_ms = retry_after_seconds.map_or_else(
-                    || {
-                        // Exponential backoff: initial_delay * 2^attempt
-                        let delay = policy.initial_delay_ms * (1u64 << attempt.min(20)); // Cap at 2^20 to prevent overflow
-                        delay.min(policy.max_delay_ms)
-                    },
-                    |retry_after| {
-                        // Use Retry-After value if available, convert to milliseconds
-                        (retry_after * 1000).min(policy.max_delay_ms)
-                    },
-                );
-
-                // Add jitter
+                let base_delay_ms = retry_delay_ms(policy, attempt, retry_after_seconds, 0);
                 let jitter_ms = rand::rng().random_range(0..=policy.jitter_max_ms);
-                let total_delay_ms = base_delay_ms + jitter_ms;
+                let total_delay_ms =
+                    retry_delay_ms(policy, attempt, retry_after_seconds, jitter_ms);
                 let delay = Duration::from_millis(total_delay_ms);
 
                 warn!(
@@ -1643,5 +1672,123 @@ mod tests {
         assert_eq!(client.timeout, Duration::from_secs(DEFAULT_TIMEOUT_SECS));
         assert_eq!(client.retry_policy().max_retries, 3); // Default
         assert!(client.retry_policy().enabled); // Default
+    }
+
+    #[test]
+    /// What: SOL-07 reproduction: a huge Retry-After caps the global backoff at 60 s.
+    ///
+    /// Inputs:
+    /// - `increase_archlinux_backoff(Some(u64::MAX))`.
+    ///
+    /// Output:
+    /// - `current_backoff_ms == ARCHLINUX_MAX_BACKOFF_MS`; the limiter is reset afterwards.
+    ///
+    /// Details:
+    /// - 0.3.0 computed `retry_after * 1000` and panicked in debug builds.
+    /// - The limiter is process-global, so it is read and reset immediately.
+    fn sol07_increase_backoff_with_huge_retry_after() {
+        increase_archlinux_backoff(Some(u64::MAX));
+        let backoff_ms = match ARCHLINUX_RATE_LIMITER.lock() {
+            Ok(guard) => guard.current_backoff_ms,
+            Err(poisoned) => poisoned.into_inner().current_backoff_ms,
+        };
+        reset_archlinux_backoff();
+        assert_eq!(backoff_ms, ARCHLINUX_MAX_BACKOFF_MS);
+    }
+
+    #[tokio::test]
+    /// What: SOL-07 reproduction: a huge initial delay with a tiny cap retries normally.
+    ///
+    /// Inputs:
+    /// - Loopback wiremock answering 503; policy `max_retries = 3`,
+    ///   `initial_delay_ms = 1 << 63`, `max_delay_ms = 1`, no jitter.
+    ///
+    /// Output:
+    /// - `Err` after exactly four operation calls and four server requests.
+    ///
+    /// Details:
+    /// - 0.3.0 overflowed `initial_delay_ms * 2^attempt` on the second attempt and
+    ///   panicked in debug builds (wrapping to ~0 ms in release).
+    async fn sol07_retry_with_huge_initial_delay_and_tiny_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let client = ReqwestClient::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("client");
+        let policy = RetryPolicy {
+            max_retries: 3,
+            initial_delay_ms: 1 << 63,
+            max_delay_ms: 1,
+            jitter_max_ms: 0,
+            ..RetryPolicy::default()
+        };
+        let calls = AtomicUsize::new(0);
+        let url = server.uri();
+
+        let result: Result<()> = retry_with_policy(&policy, "search", "q", || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let response = client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|error| ArchToolkitError::search_failed("q", error))?;
+            response
+                .error_for_status()
+                .map(|_| ())
+                .map_err(|error| ArchToolkitError::search_failed("q", error))
+        })
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            server.received_requests().await.unwrap_or_default().len(),
+            4
+        );
+    }
+
+    #[test]
+    /// What: `retry_delay_ms` keeps today's delays and saturates extreme inputs.
+    ///
+    /// Inputs:
+    /// - Default-scale policy for attempts 0..=3; huge initial delay with cap 1;
+    ///   `Retry-After = u64::MAX`; saturated base plus `u64::MAX` jitter.
+    ///
+    /// Output:
+    /// - 1000, 2000, 4000, 8000; 1; 30000; `u64::MAX`.
+    ///
+    /// Details:
+    /// - New-helper table test; the first row matches the 0.3.0 formula.
+    fn retry_delay_ms_table() {
+        let normal = RetryPolicy {
+            initial_delay_ms: 1000,
+            max_delay_ms: 30_000,
+            ..RetryPolicy::default()
+        };
+        for (attempt, expected) in [(0, 1000), (1, 2000), (2, 4000), (3, 8000)] {
+            assert_eq!(retry_delay_ms(&normal, attempt, None, 0), expected);
+        }
+        let huge = RetryPolicy {
+            initial_delay_ms: 1 << 63,
+            max_delay_ms: 1,
+            ..RetryPolicy::default()
+        };
+        assert_eq!(retry_delay_ms(&huge, 3, None, 0), 1);
+        assert_eq!(retry_delay_ms(&normal, 0, Some(u64::MAX), 0), 30_000);
+        let uncapped = RetryPolicy {
+            initial_delay_ms: u64::MAX,
+            max_delay_ms: u64::MAX,
+            ..RetryPolicy::default()
+        };
+        assert_eq!(retry_delay_ms(&uncapped, 40, None, u64::MAX), u64::MAX);
     }
 }
