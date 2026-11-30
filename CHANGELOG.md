@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `deps::get_installed_full_version`, `deps::get_installed_full_versions` and `deps::get_available_full_version`, which return `[epoch:]pkgver-pkgrel` exactly as pacman prints it.
+- `index::fetch_official_index_with` and `fetch_official_index_with_async` with `IndexFetchOptions`: fetch the official index for repositories in the given order (for example `detect_enabled_repos()`), report each repository pacman cannot list in `IndexFetchReport::failures` instead of failing the whole fetch, dedup first-seen, and resolve a package name present in several repositories to the first repository, as pacman does. `IndexFetchOptions::new().strict(true)` stops at the first failure.
+- `index::IndexError`, a typed error for the new index APIs (`ToolMissing`, `ToolFailed { status, stderr }`, `Cancelled`, `NoRuntime`, ...). It converts into `ArchToolkitError` with `?`.
+- `OfficialIndex::from_packages`, which builds an index whose name lookup keeps the first package for each name.
+- `index::try_refresh_installed_cache`, `try_refresh_explicit_cache` and their `_async` twins: return `Err` when pacman fails and leave the caller's cache untouched.
+- `index::try_spawn_index_refresh`, which returns `Err(IndexError::NoRuntime)` outside a Tokio runtime instead of panicking, and `IndexRefreshHandle::wait_detailed` with typed cancellation and task errors.
 
 ### Changed
 
@@ -17,12 +22,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Option-like names now give "not found" answers: `deps::get_installed_version` returns `PackageNotFound`, `get_available_version` returns `None`, and `batch_fetch_official_deps` skips them. Test doubles for pacman that read operands by position must expect `--` before them (for example `pacman -Sl -- core`).
 - `DependencyStatus::Installed { version }`, `ToUpgrade { current, required }` and `DependencyDelta.installed_version` now carry the full version including pkgrel (`1.2-1` instead of `1.2`).
 - `sandbox` analysis now reports foreign (AUR/local) installed dependencies like every other dependency, including their version constraints. Before, they were left out of the result.
+- `ReverseDependencyAnalyzer::analyze` now returns `Err` when `pacman -Qi` cannot run or fails for a reason other than "package not found", including when pacman is not installed. It used to report such packages as having no dependents, which made a removal look safe. Packages that are not installed are still skipped.
 
 ### Deprecated
 
 - `deps::get_installed_version` → use `deps::get_installed_full_version`; the old function strips the pkgrel, so `>=1.2-2` cannot be checked. Migration: `get_installed_version(name)` → `get_installed_full_version(name)`.
 - `deps::get_installed_versions` → `deps::get_installed_full_versions`. Migration: `get_installed_versions()` → `get_installed_full_versions()`.
 - `deps::get_available_version` → `deps::get_available_full_version`. Migration: `get_available_version(name)` → `get_available_full_version(name)`.
+- `index::fetch_official_index`: it queries a fixed core/extra/multilib list and fails when one is not configured. Migrate: `fetch_official_index()?` → `fetch_official_index_with(&detect_enabled_repos(), &IndexFetchOptions::new())?.index`.
+- `index::fetch_official_index_async`: same fixed list; when the pacman attempt fails it falls back to the archweb API (feature `aur`). The replacement `fetch_official_index_with_async` is pacman-only and reports per-repository failures; callers that relied on the network fallback can keep the deprecated function until a fallback API is added. Migrate: `fetch_official_index_async().await?` → `fetch_official_index_with_async(detect_enabled_repos(), IndexFetchOptions::new()).await?.index`.
+- `index::fetch_official_index_for_repos` and `fetch_official_index_for_repos_async`: one unknown repository fails the whole fetch, and packages are sorted by repository name. Migrate: `fetch_official_index_for_repos_async(repos).await?` → `fetch_official_index_with_async(repos, IndexFetchOptions::new()).await?.index` (check `.failures`).
+- `index::refresh_installed_cache`, `refresh_installed_cache_async`, `refresh_explicit_cache`, `refresh_explicit_cache_async`: on failure they clear the cache and return `Ok` with an empty set. Migrate: `refresh_installed_cache(Some(&mut c))?` → `try_refresh_installed_cache(Some(&mut c))?` (same for the others).
+- `index::get_installed_packages`: returns an empty set on failure. Migrate: `index::get_installed_packages()?` → `index::try_refresh_installed_cache(None)?` or `deps::get_installed_packages()?`.
 
 ### Removed
 
@@ -43,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependency resolution reports contradictory requirements from different packages (`bar>=2` and `bar<2`) as a conflict, independent of input order. Requirements that installed packages already satisfy, such as `java-runtime=17` and `java-runtime=27` with two JDKs installed, are not a conflict.
 - Dependency graph range merging compares bounds with alpm semantics, so equal spellings (`1.001`, `1.1`) and requirements without pkgrel (`=1.0` with `>1.0-1`) no longer give order-dependent or false incompatibilities.
 - Official package details include the epoch in `version` (`2:1.0-1`).
+- AUR search and info now return `ArchToolkitError::Parse` with the server's message when the AUR RPC answers with an error envelope (for example `Too many package results.` or `Query arg too small.`) or with a body that has no `results` array. They used to return an empty result, which with caching enabled was also cached. Real empty results are still `Ok` with an empty list.
 
 ### Security
 
