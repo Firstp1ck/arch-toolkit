@@ -56,13 +56,15 @@ impl ReverseDependencyAnalyzer {
     /// Details:
     /// - Performs breadth-first search (BFS) traversal using `pacman -Qi` metadata.
     /// - Aggregates per-root relationships to track direct vs transitive dependents.
-    /// - Only analyzes installed packages (skips uninstalled packages).
+    /// - Only analyzes installed packages: a root or dependent for which `pacman -Qi` reports
+    ///   `error: package '<name>' was not found` is skipped. Any other `pacman -Qi` failure,
+    ///   including pacman being unavailable, makes the analysis return `Err`.
     /// - Returns empty report if no packages provided or all packages are uninstalled.
     ///
     /// # Errors
     ///
-    /// This function can return an `ArchToolkitError` if underlying `pacman` commands fail
-    /// or if parsing their output encounters unexpected formats.
+    /// Returns `ArchToolkitError::Parse` when `pacman -Qi` cannot be run or fails for a reason
+    /// other than the package not being installed. Packages that are not installed are skipped.
     ///
     /// # Example
     ///
@@ -103,34 +105,7 @@ impl ReverseDependencyAnalyzer {
             if root.is_empty() {
                 continue;
             }
-
-            if state.pkg_info(root).is_none() {
-                tracing::warn!(
-                    "Skipping reverse dependency walk for {} (not installed)",
-                    root
-                );
-                continue;
-            }
-
-            let mut visited: HashSet<String> = HashSet::new();
-            visited.insert(root.to_string());
-
-            let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-            queue.push_back((root.to_string(), 0));
-
-            while let Some((current, depth)) = queue.pop_front() {
-                let Some(info) = state.pkg_info(&current) else {
-                    continue;
-                };
-
-                for dependent in info.required_by.iter().filter(|name| !name.is_empty()) {
-                    state.update_entry(dependent, &current, root, depth + 1);
-
-                    if visited.insert(dependent.clone()) {
-                        queue.push_back((dependent.clone(), depth + 1));
-                    }
-                }
-            }
+            walk_root(&mut state, root)?;
         }
 
         let ReverseResolverState { aggregated, .. } = state;
@@ -192,6 +167,50 @@ impl Default for ReverseDependencyAnalyzer {
     }
 }
 
+/// What: Breadth-first walk of the installed packages that depend on one removal root.
+///
+/// Inputs:
+/// - `state`: Shared traversal state (cache, aggregation, target names).
+/// - `root`: Trimmed, non-empty removal target name.
+///
+/// Output:
+/// - `Ok(())` after recording every reachable dependent in `state`; `Err` on the first
+///   `pacman -Qi` failure that is not "package not found".
+///
+/// Details:
+/// - A root that is not installed is skipped with a warning.
+/// - Dependents that are not installed are skipped; they are remembered in `state.missing`.
+fn walk_root(state: &mut ReverseResolverState, root: &str) -> Result<()> {
+    if state.pkg_info(root)?.is_none() {
+        tracing::warn!(
+            "Skipping reverse dependency walk for {} (not installed)",
+            root
+        );
+        return Ok(());
+    }
+
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(root.to_string());
+
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    queue.push_back((root.to_string(), 0));
+
+    while let Some((current, depth)) = queue.pop_front() {
+        let Some(info) = state.pkg_info(&current)? else {
+            continue;
+        };
+
+        for dependent in info.required_by.iter().filter(|name| !name.is_empty()) {
+            state.update_entry(dependent, &current, root, depth + 1)?;
+
+            if visited.insert(dependent.clone()) {
+                queue.push_back((dependent.clone(), depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What: Internal working state used while traversing reverse dependencies.
 ///
 /// Inputs:
@@ -240,27 +259,29 @@ impl ReverseResolverState {
     /// - `name`: Package whose metadata should be retrieved via `pacman -Qi`.
     ///
     /// Output:
-    /// - Returns package info when available; otherwise caches the miss and yields `None`.
+    /// - `Ok(Some(info))` when installed, `Ok(None)` when not installed, `Err` when the
+    ///   query failed for another reason.
     ///
     /// Details:
-    /// - Avoids repeated command executions by memoizing both hits and misses across the traversal.
-    fn pkg_info(&mut self, name: &str) -> Option<PkgInfo> {
+    /// - Memoizes hits and "not installed" misses across the traversal.
+    /// - Failures are not memoized; the caller stops the analysis on the first one.
+    fn pkg_info(&mut self, name: &str) -> Result<Option<PkgInfo>> {
         if let Some(info) = self.cache.get(name) {
-            return Some(info.clone());
+            return Ok(Some(info.clone()));
         }
         if self.missing.contains(name) {
-            return None;
+            return Ok(None);
         }
 
-        match fetch_pkg_info(name) {
-            Ok(info) => {
+        match fetch_pkg_info(name)? {
+            PkgInfoLookup::Found(info) => {
                 self.cache.insert(name.to_string(), info.clone());
-                Some(info)
+                Ok(Some(info))
             }
-            Err(err) => {
-                tracing::warn!("Failed to query pacman -Qi {}: {}", name, err);
+            PkgInfoLookup::NotFound => {
+                tracing::debug!("pacman -Qi {}: package not installed", name);
                 self.missing.insert(name.to_string());
-                None
+                Ok(None)
             }
         }
     }
@@ -275,16 +296,24 @@ impl ReverseResolverState {
     ///
     /// Output:
     /// - Mutates internal maps to capture per-root relationships and selection flags.
+    /// - Returns `Err` when the dependent's `pacman -Qi` query fails (not "not installed").
     ///
     /// Details:
     /// - Consolidates metadata per dependent package while preserving shortest depth and parent sets per root.
-    fn update_entry(&mut self, dependent: &str, parent: &str, root: &str, depth: usize) {
+    /// - A dependent that is not installed is skipped.
+    fn update_entry(
+        &mut self,
+        dependent: &str,
+        parent: &str,
+        root: &str,
+        depth: usize,
+    ) -> Result<()> {
         if dependent.eq_ignore_ascii_case(root) {
-            return;
+            return Ok(());
         }
 
-        let Some(info) = self.pkg_info(dependent) else {
-            return;
+        let Some(info) = self.pkg_info(dependent)? else {
+            return Ok(());
         };
 
         let selected = self.target_names.contains(dependent);
@@ -314,6 +343,7 @@ impl ReverseResolverState {
                 slot.insert(data);
             }
         }
+        Ok(())
     }
 }
 
@@ -535,23 +565,56 @@ fn convert_entry(name: String, entry: AggregatedEntry) -> Dependency {
     }
 }
 
+/// What: Outcome of one `pacman -Qi` lookup that did not fail.
+///
+/// Inputs:
+/// - Produced by `fetch_pkg_info`.
+///
+/// Output:
+/// - `Found` with the parsed metadata, or `NotFound` when the package is not installed.
+///
+/// Details:
+/// - Query failures are reported separately as `Err`, so callers can fail closed.
+enum PkgInfoLookup {
+    /// The package is installed; parsed `pacman -Qi` metadata.
+    Found(PkgInfo),
+    /// The package is not installed (or its name cannot be a package operand).
+    NotFound,
+}
+
+/// What: Check whether pacman's stderr says this exact package is not installed.
+///
+/// Inputs:
+/// - `stderr`: Captured `pacman -Qi` stderr (`LC_ALL=C`).
+/// - `name`: Package name that was queried.
+///
+/// Output:
+/// - `true` when a trimmed line equals `error: package '<name>' was not found`.
+///
+/// Details:
+/// - Text observed from pacman 7.1.0; a not-found line for another name does not count.
+fn is_package_not_found(stderr: &str, name: &str) -> bool {
+    let expected = format!("error: package '{name}' was not found");
+    stderr.lines().any(|line| line.trim() == expected)
+}
+
 /// What: Query pacman for detailed information about an installed package.
 ///
 /// Inputs:
 /// - `name`: Package name passed to `pacman -Qi`.
 ///
 /// Output:
-/// - Returns a `PkgInfo` snapshot or an `ArchToolkitError` if the query fails.
+/// - `Ok(Found)` with a `PkgInfo` snapshot, `Ok(NotFound)` when the package is not
+///   installed, or `Err` when pacman cannot run or fails for another reason.
 ///
 /// Details:
 /// - Parses key-value fields such as repository, groups, and required-by lists for downstream processing.
 /// - Sets `LC_ALL=C` and `LANG=C` for consistent locale-independent output.
-fn fetch_pkg_info(name: &str) -> Result<PkgInfo> {
+/// - An option-like name is `NotFound` without running pacman: no package name starts with '-'.
+fn fetch_pkg_info(name: &str) -> Result<PkgInfoLookup> {
     if is_option_like(name) {
         tracing::debug!("Skipping pacman -Qi {}: operand starts with '-'", name);
-        return Err(ArchToolkitError::Parse(format!(
-            "pacman -Qi {name} skipped: operand starts with '-'"
-        )));
+        return Ok(PkgInfoLookup::NotFound);
     }
     tracing::debug!("Running: pacman -Qi {}", name);
     let output = Command::new("pacman")
@@ -566,6 +629,9 @@ fn fetch_pkg_info(name: &str) -> Result<PkgInfo> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if is_package_not_found(&stderr, name) {
+            return Ok(PkgInfoLookup::NotFound);
+        }
         return Err(ArchToolkitError::Parse(format!(
             "pacman -Qi {name} exited with {:?}: {}",
             output.status, stderr
@@ -586,14 +652,14 @@ fn fetch_pkg_info(name: &str) -> Result<PkgInfo> {
         .to_lowercase();
     let explicit = install_reason.contains("explicit");
 
-    Ok(PkgInfo {
+    Ok(PkgInfoLookup::Found(PkgInfo {
         name: map.get("Name").cloned().unwrap_or_else(|| name.to_string()),
         version,
         repo,
         groups,
         required_by,
         explicit,
-    })
+    }))
 }
 
 /// What: Parse pacman key-value output into a searchable map.
@@ -689,10 +755,11 @@ pub fn has_installed_required_by(name: &str) -> bool {
     };
 
     match fetch_pkg_info(name) {
-        Ok(info) => info
+        Ok(PkgInfoLookup::Found(info)) => info
             .required_by
             .iter()
             .any(|pkg| installed.contains(pkg.as_str())),
+        Ok(PkgInfoLookup::NotFound) => false,
         Err(err) => {
             tracing::debug!("Failed to query pacman -Qi {}: {}", name, err);
             false
@@ -730,12 +797,13 @@ pub fn get_installed_required_by(name: &str) -> Vec<String> {
     };
 
     match fetch_pkg_info(name) {
-        Ok(info) => info
+        Ok(PkgInfoLookup::Found(info)) => info
             .required_by
             .iter()
             .filter(|pkg| installed.contains(pkg.as_str()))
             .cloned()
             .collect(),
+        Ok(PkgInfoLookup::NotFound) => Vec::new(),
         Err(err) => {
             tracing::debug!("Failed to query pacman -Qi {}: {}", name, err);
             Vec::new()
@@ -788,7 +856,9 @@ mod tests {
         let mut state = ReverseResolverState::new(&targets);
         state.cache.insert("app".into(), pkg_info_stub("app"));
 
-        state.update_entry("app", "root", "root", 1);
+        state
+            .update_entry("app", "root", "root", 1)
+            .expect("update_entry");
 
         let entry = state
             .aggregated
@@ -929,5 +999,262 @@ mod tests {
         relation.record("", 3); // Empty parent should be ignored
         assert_eq!(relation.min_depth(), 1);
         assert_eq!(relation.parents.len(), 2);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pacman_tests {
+    use super::*;
+    use crate::test_support::{FakeReply, FakeTools};
+    use crate::types::dependency::PackageSource;
+
+    /// What: Build an official-repository `PackageRef` for analyzer input.
+    ///
+    /// Inputs:
+    /// - `name`: Package name.
+    ///
+    /// Output:
+    /// - `PackageRef` in `extra` for `x86_64`.
+    ///
+    /// Details:
+    /// - The analyzer only reads the name; source and version are placeholders.
+    fn official(name: &str) -> PackageRef {
+        PackageRef {
+            name: name.into(),
+            version: "1.0-1".into(),
+            source: PackageSource::Official {
+                repo: "extra".into(),
+                arch: "x86_64".into(),
+            },
+        }
+    }
+
+    /// What: `pacman -Qi` stdout for an installed package.
+    ///
+    /// Inputs:
+    /// - `name`: Package name.
+    /// - `required_by`: Value of the "Required By" field.
+    ///
+    /// Output:
+    /// - A `FakeReply` that exits 0 with the formatted fields.
+    ///
+    /// Details:
+    /// - Mirrors the `LC_ALL=C` pacman 7 field layout.
+    fn installed(name: &str, required_by: &str) -> FakeReply {
+        FakeReply::ok(&format!(
+            "Name            : {name}\nVersion         : 1.0-1\nGroups          : None\nRequired By     : {required_by}\nInstall Reason  : Explicitly installed\n"
+        ))
+    }
+
+    /// What: `pacman -Qi` reply for a package that is not installed.
+    ///
+    /// Inputs:
+    /// - `name`: Package name.
+    ///
+    /// Output:
+    /// - A `FakeReply` that exits 1 with pacman's not-found message.
+    ///
+    /// Details:
+    /// - Text observed from pacman 7.1.0 with `LC_ALL=C`.
+    fn not_found(name: &str) -> FakeReply {
+        FakeReply::fail(1, &format!("error: package '{name}' was not found\n"))
+    }
+
+    #[test]
+    /// What: A dependent whose `pacman -Qi` fails for another reason fails the analysis.
+    ///
+    /// Inputs:
+    /// - `root` installed and required by `editor`; `-Qi editor` fails with a database error.
+    ///
+    /// Output:
+    /// - `analyze` returns `Err` naming `editor` and the pacman message.
+    ///
+    /// Details:
+    /// - Before AST-05 this reported zero dependents, which made removal look safe.
+    fn analyze_errs_when_dependent_query_fails() {
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[
+                ("-Qi root", installed("root", "editor")),
+                (
+                    "-Qi editor",
+                    FakeReply::fail(1, "error: database read failure (simulated)\n"),
+                ),
+            ],
+            &FakeReply::fail(1, "error: unexpected call\n"),
+        );
+        let _path = tools.isolate_path();
+
+        let result = ReverseDependencyAnalyzer::new().analyze(&[official("root")]);
+        let message = result.expect_err("dependent query failure").to_string();
+        assert!(message.contains("editor"), "{message}");
+        assert!(message.contains("database read failure"), "{message}");
+    }
+
+    #[test]
+    /// What: A missing pacman binary fails the analysis.
+    ///
+    /// Inputs:
+    /// - Empty fake-tool directory as the whole `PATH`.
+    ///
+    /// Output:
+    /// - `analyze` returns `Err`.
+    ///
+    /// Details:
+    /// - Graceful degradation means an actionable error, not "no dependents".
+    fn analyze_errs_when_pacman_missing() {
+        let tools = FakeTools::new();
+        let _path = tools.isolate_path();
+
+        let result = ReverseDependencyAnalyzer::new().analyze(&[official("root")]);
+        assert!(result.is_err(), "expected Err, got {result:?}");
+    }
+
+    #[test]
+    /// What: A root that is not installed is skipped.
+    ///
+    /// Inputs:
+    /// - `-Qi ghost` answers with pacman's not-found message.
+    ///
+    /// Output:
+    /// - `Ok` with no dependents and zero totals in every summary.
+    ///
+    /// Details:
+    /// - Regression guard for D3: "not installed" stays a skip.
+    fn analyze_skips_root_not_installed() {
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[("-Qi ghost", not_found("ghost"))],
+            &FakeReply::fail(1, "error: unexpected call\n"),
+        );
+        let _path = tools.isolate_path();
+
+        let report = ReverseDependencyAnalyzer::new()
+            .analyze(&[official("ghost")])
+            .expect("not-installed root is skipped");
+        assert_eq!(report.dependents.len(), 0);
+        assert!(report.summaries.iter().all(|s| s.total_dependents == 0));
+    }
+
+    #[test]
+    /// What: A dependent that is not installed is skipped.
+    ///
+    /// Inputs:
+    /// - `root` required by `gone`; `-Qi gone` answers not-found.
+    ///
+    /// Output:
+    /// - `Ok` with no dependents.
+    ///
+    /// Details:
+    /// - Stale "Required By" entries must not fail the analysis.
+    fn analyze_skips_dependent_not_found() {
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[
+                ("-Qi root", installed("root", "gone")),
+                ("-Qi gone", not_found("gone")),
+            ],
+            &FakeReply::fail(1, "error: unexpected call\n"),
+        );
+        let _path = tools.isolate_path();
+
+        let report = ReverseDependencyAnalyzer::new()
+            .analyze(&[official("root")])
+            .expect("not-found dependent is skipped");
+        assert_eq!(report.dependents.len(), 0);
+    }
+
+    #[test]
+    /// What: Installed dependents are reported.
+    ///
+    /// Inputs:
+    /// - `root` required by `editor`; `editor` installed with no dependents.
+    ///
+    /// Output:
+    /// - `Ok` naming `editor`, root summary with one direct dependent.
+    ///
+    /// Details:
+    /// - Regression guard for the success path.
+    fn analyze_reports_dependents_on_success() {
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[
+                ("-Qi root", installed("root", "editor")),
+                ("-Qi editor", installed("editor", "None")),
+            ],
+            &FakeReply::fail(1, "error: unexpected call\n"),
+        );
+        let _path = tools.isolate_path();
+
+        let report = ReverseDependencyAnalyzer::new()
+            .analyze(&[official("root")])
+            .expect("analysis succeeds");
+        let names: Vec<&str> = report.dependents.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["editor"]);
+        let root = report
+            .summaries
+            .iter()
+            .find(|s| s.package == "root")
+            .expect("root summary");
+        assert_eq!(root.direct_dependents, 1);
+    }
+
+    #[test]
+    /// What: An option-like root is skipped without running pacman.
+    ///
+    /// Inputs:
+    /// - Root named `--help`.
+    ///
+    /// Output:
+    /// - `Ok`, and pacman was never invoked.
+    ///
+    /// Details:
+    /// - Wave 1's guard is classified as "not installed".
+    fn analyze_option_like_root_skipped_without_subprocess() {
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[],
+            &FakeReply::fail(1, "error: unexpected call\n"),
+        );
+        let _path = tools.isolate_path();
+
+        let result = ReverseDependencyAnalyzer::new().analyze(&[official("--help")]);
+        assert!(result.is_ok(), "expected Ok, got {result:?}");
+        assert_eq!(tools.invocation_count("pacman"), 0);
+    }
+
+    #[test]
+    /// What: Exit 1 without the exact not-found line for this name is a failure.
+    ///
+    /// Inputs:
+    /// - `-Qi x` fails with a database error; `-Qi z` fails with a not-found line for `y`.
+    ///
+    /// Output:
+    /// - Both lookups return `Err`.
+    ///
+    /// Details:
+    /// - Only `error: package '<name>' was not found` for the queried name means "not installed".
+    fn fetch_pkg_info_other_exit_1_is_failure() {
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[
+                (
+                    "-Qi x",
+                    FakeReply::fail(1, "error: could not open database\n"),
+                ),
+                ("-Qi z", not_found("y")),
+            ],
+            &FakeReply::fail(1, "error: unexpected call\n"),
+        );
+        let _path = tools.isolate_path();
+
+        assert!(fetch_pkg_info("x").is_err());
+        assert!(fetch_pkg_info("z").is_err());
     }
 }
