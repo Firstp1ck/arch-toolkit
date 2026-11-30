@@ -61,13 +61,16 @@ pub fn normalize_feed_date(raw: &str) -> String {
     }
     if t.len() >= 9 {
         let n = t.len();
-        let time_part = &t[n - 8..n];
-        let looks_time = time_part.chars().enumerate().all(|(i, c)| match i {
-            2 | 5 => c == ':',
-            _ => c.is_ascii_digit(),
-        });
-        if looks_time && t.as_bytes()[n - 9] == b' ' {
-            t.truncate(n - 9);
+        // A non-boundary at n-8 means the suffix cannot be ASCII "HH:MM:SS".
+        if let Some(time_part) = t.get(n - 8..) {
+            let looks_time = time_part.chars().enumerate().all(|(i, c)| match i {
+                2 | 5 => c == ':',
+                _ => c.is_ascii_digit(),
+            });
+            // Byte n-9 is safe: it is only read after 8 ASCII bytes were matched.
+            if looks_time && t.as_bytes()[n - 9] == b' ' {
+                t.truncate(n - 9);
+            }
         }
     }
     t.trim_end().to_string()
@@ -141,5 +144,78 @@ mod tests {
         assert_eq!(normalize_feed_date("someday 12:34:56 +0100"), "someday");
         assert_eq!(normalize_feed_date("not a date"), "not a date");
         assert_eq!(normalize_feed_date(""), "");
+    }
+
+    #[test]
+    /// What: SOL-01 reproduction: a multi-byte character near the end does not panic.
+    ///
+    /// Inputs:
+    /// - `"é1234567"` (9 bytes; byte `n-8` is inside `é`).
+    ///
+    /// Output:
+    /// - The input unchanged (no ` +` zone and no `HH:MM:SS` suffix to strip).
+    ///
+    /// Details:
+    /// - 0.3.0 sliced `&t[n - 8..n]` and panicked on the non-char boundary.
+    fn sol01_non_ascii_date_does_not_panic() {
+        assert_eq!(normalize_feed_date("é1234567"), "é1234567");
+    }
+
+    #[test]
+    /// What: SOL-01 reproduction through the RSS parser.
+    ///
+    /// Inputs:
+    /// - One RSS item with `<pubDate>é1234567</pubDate>`.
+    ///
+    /// Output:
+    /// - One item whose date is `"é1234567"`.
+    ///
+    /// Details:
+    /// - Pacsea calls `parse_arch_news_rss` directly.
+    fn sol01_rss_parser_survives_non_ascii_pubdate() {
+        let rss = "<item><title>t</title><link>https://archlinux.org/news/x/</link><pubDate>é1234567</pubDate></item>";
+        let items = crate::news::parse_arch_news_rss(rss, 10, None);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].date, "é1234567");
+    }
+
+    #[test]
+    /// What: SOL-01 reproduction through the advisories Atom parser.
+    ///
+    /// Inputs:
+    /// - One Atom entry with `<updated>é1234567</updated>`.
+    ///
+    /// Output:
+    /// - One advisory whose date is `"é1234567"`.
+    ///
+    /// Details:
+    /// - Pacsea calls `parse_advisories_atom` directly.
+    fn fable_atom_parser_survives_boundary_splitting_updated() {
+        let atom = "<entry><title>[ASA-1] x: y</title><link href=\"https://security.archlinux.org/ASA-1\"/><updated>é1234567</updated></entry>";
+        let items = crate::news::parse_advisories_atom(atom, 10, None);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].date, "é1234567");
+    }
+
+    #[test]
+    /// What: Regression: ordinary and non-ASCII dates normalize as in 0.3.0.
+    ///
+    /// Inputs:
+    /// - Full RFC 2822 date and the French `"21 août 2025 à 12h"`.
+    ///
+    /// Output:
+    /// - `"2025-08-21"` and the French string unchanged.
+    ///
+    /// Details:
+    /// - Expected values observed on the unmodified 0.3.0 code.
+    fn sol01_regular_dates_unchanged() {
+        assert_eq!(
+            normalize_feed_date("Thu, 21 Aug 2025 12:34:56 +0000"),
+            "2025-08-21"
+        );
+        assert_eq!(
+            normalize_feed_date("21 août 2025 à 12h"),
+            "21 août 2025 à 12h"
+        );
     }
 }
