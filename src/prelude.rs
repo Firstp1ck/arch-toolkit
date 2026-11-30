@@ -111,8 +111,8 @@ pub use crate::types::{HealthStatus, ServiceStatus};
 // Dependency types and functions
 #[cfg(feature = "deps")]
 pub use crate::types::{
-    Dependency, DependencySource, DependencySpec, DependencyStatus, PackageRef, PackageSource,
-    ReverseDependencySummary, SrcinfoData,
+    Dependency, DependencySource, DependencySpec, DependencyStatus, PackageDependencies,
+    PackageRef, PackageSource, ReverseDependencySummary, SrcinfoData,
 };
 
 #[cfg(feature = "deps")]

@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 
 use crate::deps::parse::parse_dep_spec;
+use crate::types::dependency::PackageDependencies;
 
 /// What: Parse dependencies from PKGBUILD content.
 ///
@@ -51,6 +52,26 @@ pub fn parse_pkgbuild_deps(pkgbuild: &str) -> (Vec<String>, Vec<String>, Vec<Str
     }
 
     fields.into_parts()
+}
+
+/// What: Dependencies declared in PKGBUILD text for one architecture.
+///
+/// Inputs:
+/// - `pkgbuild`: Raw PKGBUILD file content.
+/// - `arch`: pacman architecture name such as `"x86_64"` (see
+///   [`host_architecture`](crate::deps::host_architecture)); `""` or `"any"` selects no
+///   architecture-specific arrays.
+///
+/// Output:
+/// - The four dependency lists in declaration order, deduplicated.
+///
+/// Details:
+/// - TEMPORARY wave 4 baseline: delegates to [`parse_pkgbuild_deps`].
+#[must_use]
+pub fn parse_pkgbuild_deps_for(pkgbuild: &str, arch: &str) -> PackageDependencies {
+    let _ = arch;
+    let (depends, makedepends, checkdepends, optdepends) = parse_pkgbuild_deps(pkgbuild);
+    PackageDependencies::new(depends, makedepends, checkdepends, optdepends)
 }
 
 /// What: Dependency field selected by a PKGBUILD array declaration.

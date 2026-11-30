@@ -168,6 +168,7 @@
 //! - [`examples/resolve_example.rs`](https://github.com/Firstp1ck/arch-toolkit/blob/main/examples/resolve_example.rs) - Dependency resolution examples
 //! - [`examples/reverse_example.rs`](https://github.com/Firstp1ck/arch-toolkit/blob/main/examples/reverse_example.rs) - Reverse dependency analysis examples
 
+mod arch;
 mod deptest;
 mod graph;
 mod parse;
@@ -185,9 +186,10 @@ pub(crate) use deptest::DepTest;
 pub(crate) use deptest::run_deptest;
 
 // Re-export parsing functions
+pub use arch::host_architecture;
 pub use graph::DependencyMetadataProvider;
 pub use parse::{parse_dep_spec, parse_pacman_si_conflicts, parse_pacman_si_deps};
-pub use pkgbuild::{parse_pkgbuild_conflicts, parse_pkgbuild_deps};
+pub use pkgbuild::{parse_pkgbuild_conflicts, parse_pkgbuild_deps, parse_pkgbuild_deps_for};
 pub use query::{
     get_available_full_version, get_foreign_packages, get_installed_full_version,
     get_installed_full_versions, get_installed_packages, get_provided_packages,
@@ -202,7 +204,9 @@ pub use reverse::{
     ReverseDependencyAnalyzer, get_installed_required_by, has_installed_required_by,
 };
 pub use source::{determine_dependency_source, is_system_package};
-pub use srcinfo::{parse_srcinfo, parse_srcinfo_conflicts, parse_srcinfo_deps};
+pub use srcinfo::{
+    parse_srcinfo, parse_srcinfo_conflicts, parse_srcinfo_deps, parse_srcinfo_deps_for,
+};
 pub use version::{
     compare_versions, extract_major_component, is_major_version_bump, version_satisfies,
 };
@@ -217,5 +221,5 @@ pub use crate::types::dependency::{
     DependencyGraphDiagnosticKind, DependencyGraphEdge, DependencyGraphNode,
     DependencyGraphNodeStatus, DependencyGraphResolution, DependencyMetadata,
     DependencyMetadataResponse, DependencyProvenance, DependencyResolution, DependencyVersionBound,
-    ResolverConfig, ReverseDependencyReport, ReverseDependencySummary,
+    PackageDependencies, ResolverConfig, ReverseDependencyReport, ReverseDependencySummary,
 };

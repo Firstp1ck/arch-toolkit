@@ -393,6 +393,86 @@ pub struct SrcinfoData {
     pub replaces: Vec<String>,
 }
 
+/// What: Dependency arrays of one selected package output for one architecture.
+///
+/// Inputs:
+/// - Built by `deps::parse_srcinfo_deps_for` / `deps::parse_pkgbuild_deps_for`, or by
+///   [`PackageDependencies::new`].
+///
+/// Output:
+/// - Four ordered, deduplicated dependency specification lists.
+///
+/// Details:
+/// - `#[non_exhaustive]` so conflicts/provides can be added later without a breaking change;
+///   construct it with [`PackageDependencies::new`] outside this crate.
+/// - [`PackageDependencies::into_parts`] returns the same tuple shape as the aggregate parsers
+///   (`parse_srcinfo_deps`, `parse_pkgbuild_deps`) for easy migration.
+/// - Added in 0.4.0.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PackageDependencies {
+    /// Runtime dependencies (`depends`).
+    pub depends: Vec<String>,
+    /// Build dependencies (`makedepends`).
+    pub makedepends: Vec<String>,
+    /// Test dependencies (`checkdepends`).
+    pub checkdepends: Vec<String>,
+    /// Optional dependencies (`optdepends`, with descriptions).
+    pub optdepends: Vec<String>,
+}
+
+impl PackageDependencies {
+    /// What: Build a dependency set from the four dependency lists.
+    ///
+    /// Inputs:
+    /// - `depends`: Runtime dependency specifications.
+    /// - `makedepends`: Build dependency specifications.
+    /// - `checkdepends`: Test dependency specifications.
+    /// - `optdepends`: Optional dependency entries (`name: description`).
+    ///
+    /// Output:
+    /// - A `PackageDependencies` holding the lists unchanged.
+    ///
+    /// Details:
+    /// - No validation or deduplication is applied; the parsers do that before construction.
+    #[must_use]
+    pub const fn new(
+        depends: Vec<String>,
+        makedepends: Vec<String>,
+        checkdepends: Vec<String>,
+        optdepends: Vec<String>,
+    ) -> Self {
+        Self {
+            depends,
+            makedepends,
+            checkdepends,
+            optdepends,
+        }
+    }
+
+    /// What: Split the dependency set into the aggregate parsers' tuple shape.
+    ///
+    /// Inputs:
+    /// - `self`: The dependency set to consume.
+    ///
+    /// Output:
+    /// - `(depends, makedepends, checkdepends, optdepends)`.
+    ///
+    /// Details:
+    /// - Matches the return type of `deps::parse_srcinfo_deps` and `deps::parse_pkgbuild_deps`,
+    ///   so `parse_srcinfo_deps(text)` can migrate to
+    ///   `parse_srcinfo_deps_for(text, name, arch).map(PackageDependencies::into_parts)`.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
+        (
+            self.depends,
+            self.makedepends,
+            self.checkdepends,
+            self.optdepends,
+        )
+    }
+}
+
 /// What: Carry raw `.SRCINFO` metadata returned by an injected graph metadata provider.
 ///
 /// Inputs:

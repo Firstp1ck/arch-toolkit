@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use crate::deps::parse::parse_dep_spec;
 #[cfg(feature = "aur")]
 use crate::error::Result;
-use crate::types::dependency::SrcinfoData;
+use crate::types::dependency::{PackageDependencies, SrcinfoData};
 
 #[cfg(feature = "aur")]
 use crate::aur::utils::percent_encode;
@@ -145,6 +145,34 @@ pub fn parse_srcinfo_deps(srcinfo: &str) -> (Vec<String>, Vec<String>, Vec<Strin
     }
 
     (depends, makedepends, checkdepends, optdepends)
+}
+
+/// What: Dependencies of one split-package output of a `.SRCINFO` for one architecture.
+///
+/// Inputs:
+/// - `srcinfo`: Raw `.SRCINFO` content.
+/// - `pkgname`: The package output (`pkgname = …` section) to select.
+/// - `arch`: pacman architecture name.
+///
+/// Output:
+/// - The output's dependencies, or `None`.
+///
+/// Details:
+/// - TEMPORARY wave 4 baseline: delegates to [`parse_srcinfo_deps`].
+#[must_use]
+pub fn parse_srcinfo_deps_for(
+    srcinfo: &str,
+    pkgname: &str,
+    arch: &str,
+) -> Option<PackageDependencies> {
+    let _ = (pkgname, arch);
+    let (depends, makedepends, checkdepends, optdepends) = parse_srcinfo_deps(srcinfo);
+    Some(PackageDependencies::new(
+        depends,
+        makedepends,
+        checkdepends,
+        optdepends,
+    ))
 }
 
 /// What: Parse conflicts from .SRCINFO content.

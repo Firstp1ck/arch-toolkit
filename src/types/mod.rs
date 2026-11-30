@@ -27,8 +27,8 @@ pub use health::{HealthStatus, ServiceStatus};
 
 #[cfg(feature = "deps")]
 pub use dependency::{
-    Dependency, DependencySource, DependencySpec, DependencyStatus, PackageRef, PackageSource,
-    ReverseDependencySummary, SrcinfoData,
+    Dependency, DependencySource, DependencySpec, DependencyStatus, PackageDependencies,
+    PackageRef, PackageSource, ReverseDependencySummary, SrcinfoData,
 };
 
 #[cfg(feature = "index")]
