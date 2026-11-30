@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Development: lint toolchain pinned in `rust-toolchain.toml`. CI runs tests independently of clippy and adds semver-checks (against the published release), RustSec audit and rustdoc `-D warnings` gates. `release.fish` runs the same gates plus MSRV checks.
+- Option-like names now give "not found" answers: `deps::get_installed_version` returns `PackageNotFound`, `get_available_version` returns `None`, and `batch_fetch_official_deps` skips them. Test doubles for pacman that read operands by position must expect `--` before them (for example `pacman -Sl -- core`).
 
 ### Deprecated
 
@@ -22,11 +23,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Module documentation snippets now use `cargo add arch-toolkit --features <feature>` instead of outdated `0.1.2`/`0.2` version pins.
 - `SECURITY.md` lists the supported release line correctly.
 - The `pacman -Sl` index tests now exercise a fake pacman instead of asserting tautologies, and no longer use a fixed temp path or reach the network.
+- `normalize_feed_date`, `parse_arch_news_rss` and `parse_advisories_atom` no longer panic on dates with multi-byte characters near the end.
+- `extract_article_text` no longer panics on non-ASCII characters (for example typographic quotes) between attributes of a link.
+- A cache TTL too large for `Instant` (for example `Duration::MAX`) now means "never expires" instead of panicking; disk-cache expiry no longer overflows.
+- Retry and backoff delays saturate and are capped instead of overflowing; huge `initial_delay_ms` or `Retry-After` values no longer panic in debug builds or wrap to an immediate retry in release builds.
+- Mirror probe paths whose first segment contains `:` are now requested under the mirror base URL.
 
 ### Security
 
 - Raised the `lru` requirement to `0.18.2` so dependents no longer resolve the unsound `0.16.x` (RUSTSEC-2026-0253). No API change.
 - Refreshed `Cargo.lock`. This clears the rustls, rustls-webpki, h2, url, tokio and quinn advisories for builds from this repository; library consumers resolve their own lockfile.
+- Mirrorlist generation and mirror discovery now reject mirror URLs containing control or whitespace characters, a query, a fragment or user credentials. Previously one crafted row could inject `pacman.conf` directives such as `SigLevel = Never` or a new repository section. Accepted URLs are emitted unchanged.
+- Package and repository names are now passed to pacman, paru and yay after `--`, and names starting with `-` are never passed to them. Previously a name such as `--help` was parsed as an option, so `is_installed("--help")` and `is_package_installed_or_provided("--help", ..)` returned `true` and `fetch_official_index_for_repos(&["--help"])` returned an empty index.
+- `check_mirror_health` rejects probe paths containing backslashes or dot segments (including percent-encoded `%2e%2e`) and checks that every probe URL stays on the mirror's scheme, host, port and base path.
 
 ## [0.3.0] - 2026-08-08
 
