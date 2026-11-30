@@ -4,8 +4,8 @@ use crate::aur::utils::percent_encode;
 use crate::aur::validation::validate_package_name;
 use crate::cache::cache_key_pkgbuild;
 use crate::client::{
-    ArchClient, extract_retry_after, is_archlinux_url, rate_limit_archlinux,
-    reset_archlinux_backoff, retry_archlinux_with_policy,
+    ArchClient, extract_retry_after, is_archlinux_url, note_archlinux_request_start,
+    rate_limit_archlinux, record_archlinux_response, retry_archlinux_with_policy,
 };
 use crate::error::{ArchToolkitError, Result};
 use reqwest::Client;
@@ -152,6 +152,7 @@ pub async fn pkgbuild(client: &ArchClient, package: &str) -> Result<String> {
 /// - Internal helper function that performs the HTTP request
 /// - Used by both retry and non-retry code paths
 async fn perform_pkgbuild_request(client: &Client, url: &str, package: &str) -> Result<String> {
+    note_archlinux_request_start();
     // Fetch with timeout
     let response = match client
         .get(url)
@@ -159,18 +160,16 @@ async fn perform_pkgbuild_request(client: &Client, url: &str, package: &str) -> 
         .send()
         .await
     {
-        Ok(resp) => {
-            reset_archlinux_backoff();
-            resp
-        }
+        Ok(resp) => resp,
         Err(e) => {
             debug!(error = %e, package = %package, "PKGBUILD request failed");
             return Err(ArchToolkitError::pkgbuild_failed(package, e));
         }
     };
 
-    // Check for Retry-After header before consuming response
-    let _retry_after = extract_retry_after(&response);
+    // error_for_status() consumes the response, so read Retry-After first.
+    let retry_after = extract_retry_after(&response);
+    record_archlinux_response(response.status(), retry_after);
 
     let response = match response.error_for_status() {
         Ok(resp) => resp,
@@ -320,5 +319,29 @@ mod tests {
                 .expect("normal PKGBUILD fixture");
 
         assert_eq!(body, pkgbuild);
+    }
+
+    #[tokio::test]
+    /// What: SOL-05: a 429 with `Retry-After: 1` raises the shared backoff to 1 s.
+    ///
+    /// Inputs:
+    /// - Loopback 429 with `Retry-After: 1` for `perform_pkgbuild_request`.
+    ///
+    /// Output:
+    /// - `Err`, limiter snapshot `(1000, 1)`.
+    ///
+    /// Details:
+    /// - 0.3.0 reset the backoff on any response and never raised it.
+    async fn pkgbuild_429_retry_after_raises_shared_backoff() {
+        let _limiter = crate::client::LimiterReset::new();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+            .mount(&server)
+            .await;
+        let client = crate::client::loopback_test_client(std::time::Duration::from_secs(5));
+        let result = perform_pkgbuild_request(&client, &server.uri(), "yay").await;
+        assert!(result.is_err());
+        assert_eq!(crate::client::archlinux_limiter_snapshot(), (1000, 1));
     }
 }

@@ -4,8 +4,8 @@ use crate::aur::utils::{arrs, rpc_results, s, u64_of};
 use crate::aur::validation::validate_package_names;
 use crate::cache::cache_key_info;
 use crate::client::{
-    ArchClient, extract_retry_after, is_archlinux_url, rate_limit_archlinux,
-    reset_archlinux_backoff, retry_archlinux_with_policy,
+    ArchClient, extract_retry_after, is_archlinux_url, note_archlinux_request_start,
+    rate_limit_archlinux, record_archlinux_response, retry_archlinux_with_policy,
 };
 use crate::error::{ArchToolkitError, Result};
 use crate::types::AurPackageDetails;
@@ -130,19 +130,18 @@ async fn perform_info_request(
     url: &str,
     package_names: &[&str],
 ) -> Result<Vec<AurPackageDetails>> {
+    note_archlinux_request_start();
     let response = match client.get(url).send().await {
-        Ok(resp) => {
-            reset_archlinux_backoff();
-            resp
-        }
+        Ok(resp) => resp,
         Err(e) => {
             warn!(error = %e, packages = ?package_names, "AUR info request failed");
             return Err(ArchToolkitError::info_failed(package_names, e));
         }
     };
 
-    // Check for Retry-After header before consuming response
-    let _retry_after = extract_retry_after(&response);
+    // error_for_status() consumes the response, so read Retry-After first.
+    let retry_after = extract_retry_after(&response);
+    record_archlinux_response(response.status(), retry_after);
 
     let response = match response.error_for_status() {
         Ok(resp) => resp,
@@ -593,5 +592,54 @@ mod tests {
         assert_eq!(packages[0].depends, vec!["git", "go"]);
         assert_eq!(packages[0].opt_depends, vec!["sudo: privilege escalation"]);
         assert_eq!(packages[0].num_votes, Some(100));
+    }
+
+    #[tokio::test]
+    /// What: SOL-05: a 429 with `Retry-After: 1` raises the shared backoff to 1 s.
+    ///
+    /// Inputs:
+    /// - Loopback 429 with `Retry-After: 1` for `perform_info_request`.
+    ///
+    /// Output:
+    /// - `Err`, limiter snapshot `(1000, 1)`.
+    ///
+    /// Details:
+    /// - 0.3.0 reset the backoff on any response and never raised it.
+    async fn info_429_retry_after_raises_shared_backoff() {
+        let _limiter = crate::client::LimiterReset::new();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+            .mount(&server)
+            .await;
+        let client = crate::client::loopback_test_client(std::time::Duration::from_secs(5));
+        let result = perform_info_request(&client, &server.uri(), &["yay"]).await;
+        assert!(result.is_err());
+        assert_eq!(crate::client::archlinux_limiter_snapshot(), (1000, 1));
+    }
+
+    #[tokio::test]
+    /// What: A 500 response does not change a raised shared backoff.
+    ///
+    /// Inputs:
+    /// - Public `increase_archlinux_backoff(Some(2))`, then a loopback 500.
+    ///
+    /// Output:
+    /// - `Err`, limiter snapshot still `(2000, 1)`.
+    ///
+    /// Details:
+    /// - Only 2xx resets; 0.3.0 reset to `(500, 0)` on any response.
+    async fn info_server_error_keeps_raised_backoff() {
+        let _limiter = crate::client::LimiterReset::new();
+        crate::client::increase_archlinux_backoff(Some(2));
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let client = crate::client::loopback_test_client(std::time::Duration::from_secs(5));
+        let result = perform_info_request(&client, &server.uri(), &["yay"]).await;
+        assert!(result.is_err());
+        assert_eq!(crate::client::archlinux_limiter_snapshot(), (2000, 1));
     }
 }

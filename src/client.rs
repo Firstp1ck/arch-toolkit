@@ -208,6 +208,134 @@ fn lock_archlinux_limiter() -> std::sync::MutexGuard<'static, ArchLinuxRateLimit
     }
 }
 
+/// What: How one archlinux.org response changes the shared backoff.
+///
+/// Inputs: None (enum variants)
+///
+/// Output:
+/// - `Reset`: success, return to the base delay.
+/// - `Increase(retry_after_seconds)`: the server asked us to slow down.
+/// - `Keep`: the response says nothing about throttling.
+///
+/// Details:
+/// - Produced by [`backoff_update_for`].
+#[cfg(feature = "aur")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackoffUpdate {
+    /// A 2xx response: reset to the base delay.
+    Reset,
+    /// A 429, or a 503 with a delay-seconds `Retry-After`.
+    Increase(Option<u64>),
+    /// Any other response.
+    Keep,
+}
+
+/// What: Classify an archlinux.org response for the shared backoff.
+///
+/// Inputs:
+/// - `status`: HTTP status of the response.
+/// - `retry_after_seconds`: Parsed delay-seconds `Retry-After`, if any.
+///
+/// Output:
+/// - `Reset` for 2xx, `Increase` for 429 (with or without header) and for 503 with a
+///   header, otherwise `Keep`.
+///
+/// Details:
+/// - RFC 6585 §4 (429) and RFC 9110 §15.6.4 / §10.2.3 (503 + `Retry-After`) ask the
+///   client to slow down. Other 4xx/5xx and 3xx prove nothing about throttling.
+#[cfg(feature = "aur")]
+fn backoff_update_for(
+    status: reqwest::StatusCode,
+    retry_after_seconds: Option<u64>,
+) -> BackoffUpdate {
+    if status.is_success() {
+        return BackoffUpdate::Reset;
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return BackoffUpdate::Increase(retry_after_seconds);
+    }
+    match (status, retry_after_seconds) {
+        (reqwest::StatusCode::SERVICE_UNAVAILABLE, Some(seconds)) => {
+            BackoffUpdate::Increase(Some(seconds))
+        }
+        _ => BackoffUpdate::Keep,
+    }
+}
+
+/// What: Update the shared archlinux.org backoff from one received response.
+///
+/// Inputs:
+/// - `status`: HTTP status of the response.
+/// - `retry_after_seconds`: Parsed delay-seconds `Retry-After`, if any.
+///
+/// Output:
+/// - None; mutates the process-wide limiter.
+///
+/// Details:
+/// - 2xx resets the backoff. 429, and 503 with `Retry-After`, raise it and anchor the
+///   cooldown at "now" (RFC 9110 §10.2.3: the delay counts from the response).
+/// - A 429 without a header doubles the backoff; a stored value below the 500 ms base
+///   (for example after `Retry-After: 0`) is lifted to the base first so doubling recovers.
+/// - Every other response leaves the limiter unchanged.
+/// - Callers hold the archlinux.org permit, so updates do not race with admission.
+#[cfg(feature = "aur")]
+pub(crate) fn record_archlinux_response(
+    status: reqwest::StatusCode,
+    retry_after_seconds: Option<u64>,
+) {
+    match backoff_update_for(status, retry_after_seconds) {
+        BackoffUpdate::Reset => reset_archlinux_backoff(),
+        BackoffUpdate::Increase(retry_after) => {
+            if retry_after.is_none() {
+                let mut limiter = lock_archlinux_limiter();
+                limiter.current_backoff_ms =
+                    limiter.current_backoff_ms.max(ARCHLINUX_BASE_DELAY_MS);
+            }
+            increase_archlinux_backoff(retry_after);
+            lock_archlinux_limiter().last_request = Instant::now();
+        }
+        BackoffUpdate::Keep => {
+            debug!(%status, "archlinux.org response leaves the backoff unchanged");
+        }
+    }
+}
+
+/// What: Record that an archlinux.org request is being sent now.
+///
+/// Inputs: None
+///
+/// Output:
+/// - None; sets the limiter's last-request time to now.
+///
+/// Details:
+/// - Called right before each attempt is sent, so spacing after a retried attempt counts
+///   from that attempt. Callers hold the permit, so the stamp is exact.
+#[cfg(feature = "aur")]
+pub(crate) fn note_archlinux_request_start() {
+    lock_archlinux_limiter().last_request = Instant::now();
+}
+
+/// What: Remaining server-requested cooldown at `now`.
+///
+/// Inputs:
+/// - `now`: Current time.
+///
+/// Output:
+/// - Time left until `max(current_backoff, 500 ms)` has passed since the last request or
+///   throttling response; zero when no failure is counted or the cooldown has elapsed.
+///
+/// Details:
+/// - Anchored at the response that raised the backoff, not at the failure counter.
+#[cfg(feature = "aur")]
+fn remaining_archlinux_cooldown(now: Instant) -> Duration {
+    let limiter = lock_archlinux_limiter();
+    if limiter.consecutive_failures == 0 {
+        return Duration::ZERO;
+    }
+    let interval = Duration::from_millis(limiter.current_backoff_ms.max(ARCHLINUX_BASE_DELAY_MS));
+    interval.saturating_sub(now.saturating_duration_since(limiter.last_request))
+}
+
 /// What: Reset the global archlinux.org limiter to an idle state for tests.
 ///
 /// Inputs: None
@@ -279,6 +407,25 @@ impl Drop for LimiterReset {
     fn drop(&mut self) {
         reset_archlinux_limiter_for_tests();
     }
+}
+
+/// What: Build a loopback-safe HTTP client for tests.
+///
+/// Inputs:
+/// - `timeout`: Client-wide request timeout.
+///
+/// Output:
+/// - `reqwest::Client` that ignores `*_PROXY` environment variables.
+///
+/// Details:
+/// - Test-only; panics if the client cannot be built.
+#[cfg(all(test, feature = "aur"))]
+pub(crate) fn loopback_test_client(timeout: Duration) -> ReqwestClient {
+    ReqwestClient::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+        .expect("loopback test client")
 }
 
 /// What: Check if a URL belongs to archlinux.org domain.
@@ -415,6 +562,44 @@ fn retry_delay_ms(
     base_delay_ms.saturating_add(jitter_ms)
 }
 
+/// What: Pick the retry sleep from the policy delay and the remaining server cooldown.
+///
+/// Inputs:
+/// - `policy_ms`: Policy delay for this attempt, jitter included.
+/// - `cooldown`: Remaining server-requested cooldown.
+///
+/// Output:
+/// - The larger of the two, in milliseconds (saturating).
+///
+/// Details:
+/// - Never shortens the policy delay and never skips a retry.
+#[cfg(feature = "aur")]
+fn retry_sleep_ms(policy_ms: u64, cooldown: Duration) -> u64 {
+    policy_ms.max(u64::try_from(cooldown.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// What: Decide whether an operation error may be retried.
+///
+/// Inputs:
+/// - `error`: Error returned by one attempt.
+///
+/// Output:
+/// - `true` for network-backed errors that [`is_retryable_error`] accepts.
+///
+/// Details:
+/// - Non-network errors (parse, validation, ...) are never retried.
+#[cfg(feature = "aur")]
+fn is_retryable_operation_error(error: &ArchToolkitError) -> bool {
+    match error {
+        ArchToolkitError::Network(e)
+        | ArchToolkitError::SearchFailed { source: e, .. }
+        | ArchToolkitError::InfoFailed { source: e, .. }
+        | ArchToolkitError::CommentsFailed { source: e, .. }
+        | ArchToolkitError::PkgbuildFailed { source: e, .. } => is_retryable_error(e).0,
+        _ => false,
+    }
+}
+
 /// What: Retry an operation with exponential backoff and jitter.
 ///
 /// Inputs:
@@ -429,7 +614,8 @@ fn retry_delay_ms(
 /// Details:
 /// - Implements exponential backoff: `delay = min(initial_delay * 2^attempt, max_delay)`
 /// - Adds random jitter: `final_delay = delay + random(0..=jitter_max)`
-/// - Respects Retry-After header when available from response errors
+/// - Does not read `Retry-After`; server cooldowns are applied by the AUR operations
+///   themselves through the shared archlinux.org limiter.
 /// - Logs retry attempts with tracing
 /// - Returns immediately on success or non-retryable errors
 /// - Preserves operation context in error messages
@@ -442,7 +628,40 @@ pub async fn retry_with_policy<F, Fut, T>(
     policy: &RetryPolicy,
     operation_name: &str,
     context: &str,
+    operation: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    retry_with_policy_impl(policy, operation_name, context, operation, || {
+        Duration::ZERO
+    })
+    .await
+}
+
+/// What: Shared retry loop with an optional minimum wait between attempts.
+///
+/// Inputs:
+/// - `policy`: Retry policy configuration.
+/// - `operation_name`: Name of the operation for logging.
+/// - `context`: Operation context for logging.
+/// - `operation`: Async closure that performs one attempt.
+/// - `cooldown`: Returns the minimum wait before the next attempt (zero for none).
+///
+/// Output:
+/// - `Result<T>` from the operation, or the last error after all retries are exhausted.
+///
+/// Details:
+/// - Retries at most `policy.max_retries` times; the cooldown never changes the count.
+/// - Sleeps `max(policy delay incl. jitter, cooldown())` between attempts.
+#[cfg(feature = "aur")]
+async fn retry_with_policy_impl<F, Fut, T>(
+    policy: &RetryPolicy,
+    operation_name: &str,
+    context: &str,
     mut operation: F,
+    cooldown: impl Fn() -> Duration,
 ) -> Result<T>
 where
     F: FnMut() -> Fut,
@@ -452,91 +671,55 @@ where
         return operation().await;
     }
 
-    let mut last_error: Option<ArchToolkitError> = None;
-    let mut retry_after_seconds: Option<u64> = None;
-
-    for attempt in 0..=policy.max_retries {
-        let result = operation().await;
-
-        match result {
+    let mut attempt: u32 = 0;
+    loop {
+        let error = match operation().await {
             Ok(value) => {
                 if attempt > 0 {
                     debug!(
                         operation = operation_name,
                         context = %context,
-                        attempt = attempt + 1,
+                        attempt = attempt.saturating_add(1),
                         "operation succeeded after retries"
                     );
                 }
                 return Ok(value);
             }
-            Err(
-                ArchToolkitError::Network(ref e)
-                | ArchToolkitError::SearchFailed { source: ref e, .. }
-                | ArchToolkitError::InfoFailed { source: ref e, .. }
-                | ArchToolkitError::CommentsFailed { source: ref e, .. }
-                | ArchToolkitError::PkgbuildFailed { source: ref e, .. },
-            ) => {
-                let (is_retryable, _) = is_retryable_error(e);
+            Err(error) => error,
+        };
 
-                // Extract the error for reuse
-                let Err(error) = result else {
-                    unreachable!();
-                };
-
-                if !is_retryable {
-                    // Non-retryable error, return immediately with preserved context
-                    return Err(error);
-                }
-
-                // Check if we've exhausted retries
-                if attempt >= policy.max_retries {
-                    warn!(
-                        operation = operation_name,
-                        context = %context,
-                        max_retries = policy.max_retries,
-                        "max retries exhausted"
-                    );
-                    // Return the last error with preserved context
-                    return Err(error);
-                }
-
-                // Store the error for potential retry
-                last_error = Some(error);
-
-                let base_delay_ms = retry_delay_ms(policy, attempt, retry_after_seconds, 0);
-                let jitter_ms = rand::rng().random_range(0..=policy.jitter_max_ms);
-                let total_delay_ms =
-                    retry_delay_ms(policy, attempt, retry_after_seconds, jitter_ms);
-                let delay = Duration::from_millis(total_delay_ms);
-
-                warn!(
-                    operation = operation_name,
-                    context = %context,
-                    attempt = attempt + 1,
-                    max_retries = policy.max_retries,
-                    delay_ms = total_delay_ms,
-                    base_delay_ms,
-                    jitter_ms,
-                    "retrying operation after error"
-                );
-
-                tokio::time::sleep(delay).await;
-                retry_after_seconds = None; // Reset after using it
-            }
-            Err(e) => {
-                // Non-network errors are not retryable
-                return Err(e);
-            }
+        if !is_retryable_operation_error(&error) {
+            return Err(error);
         }
-    }
+        if attempt >= policy.max_retries {
+            warn!(
+                operation = operation_name,
+                context = %context,
+                max_retries = policy.max_retries,
+                "max retries exhausted"
+            );
+            return Err(error);
+        }
 
-    // This should never be reached, but handle it gracefully
-    Err(last_error.unwrap_or_else(|| {
-        ArchToolkitError::Parse(format!(
-            "retry exhausted without error for {operation_name} (context: {context})"
-        ))
-    }))
+        let base_delay_ms = retry_delay_ms(policy, attempt, None, 0);
+        let jitter_ms = rand::rng().random_range(0..=policy.jitter_max_ms);
+        let policy_ms = retry_delay_ms(policy, attempt, None, jitter_ms);
+        let total_delay_ms = retry_sleep_ms(policy_ms, cooldown());
+
+        warn!(
+            operation = operation_name,
+            context = %context,
+            attempt = attempt.saturating_add(1),
+            max_retries = policy.max_retries,
+            delay_ms = total_delay_ms,
+            base_delay_ms,
+            jitter_ms,
+            "retrying operation after error"
+        );
+
+        tokio::time::sleep(Duration::from_millis(total_delay_ms)).await;
+        attempt = attempt.saturating_add(1);
+    }
 }
 
 /// What: Retry an AUR operation while honoring the server-requested archlinux.org cooldown.
@@ -551,8 +734,11 @@ where
 /// - `Result<T>` from the operation, or the last error after all retries are exhausted.
 ///
 /// Details:
-/// - Same retry count and error behavior as [`retry_with_policy`].
-/// - Used by the four AUR request paths, which hold the archlinux.org permit across retries.
+/// - Waits at least the remaining archlinux.org cooldown requested by the server
+///   (delay-seconds `Retry-After` on 429/503, capped at 60 s) between attempts; same
+///   retry count as [`retry_with_policy`].
+/// - Used by the four AUR request paths, which hold the archlinux.org permit across
+///   retries, so the cooldown cannot be enforced at admission between attempts.
 #[cfg(feature = "aur")]
 pub(crate) async fn retry_archlinux_with_policy<F, Fut, T>(
     policy: &RetryPolicy,
@@ -564,7 +750,10 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
-    retry_with_policy(policy, operation_name, context, operation).await
+    retry_with_policy_impl(policy, operation_name, context, operation, || {
+        remaining_archlinux_cooldown(Instant::now())
+    })
+    .await
 }
 
 // ============================================================================
@@ -1903,5 +2092,217 @@ mod tests {
             ..RetryPolicy::default()
         };
         assert_eq!(retry_delay_ms(&uncapped, 40, None, u64::MAX), u64::MAX);
+    }
+
+    #[tokio::test]
+    /// What: The public `retry_with_policy` ignores a raised AUR backoff.
+    ///
+    /// Inputs:
+    /// - `increase_archlinux_backoff(Some(3))`; loopback server always answering 503;
+    ///   policy `max_retries: 3`, 10 ms initial delay, 1 s cap, no jitter.
+    ///
+    /// Output:
+    /// - `Err` after exactly four server calls.
+    ///
+    /// Details:
+    /// - The AUR cooldown only applies inside the private AUR retry wrapper (W06-R1-3).
+    async fn generic_retry_unaffected_by_aur_backoff() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _limiter = LimiterReset::new();
+        increase_archlinux_backoff(Some(3));
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let client = loopback_test_client(Duration::from_secs(2));
+        let policy = RetryPolicy {
+            max_retries: 3,
+            initial_delay_ms: 10,
+            max_delay_ms: 1000,
+            jitter_max_ms: 0,
+            ..RetryPolicy::default()
+        };
+        let url = server.uri();
+        let run = retry_with_policy(&policy, "other", "q", || async {
+            let response = client
+                .get(&url)
+                .send()
+                .await
+                .map_err(ArchToolkitError::Network)?;
+            response
+                .error_for_status()
+                .map(|_| ())
+                .map_err(ArchToolkitError::Network)
+        });
+        let result: Result<()> = tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .expect("watchdog");
+        assert!(result.is_err());
+        assert_eq!(
+            server.received_requests().await.unwrap_or_default().len(),
+            4
+        );
+    }
+
+    #[test]
+    /// What: `backoff_update_for` follows HTTP throttling semantics.
+    ///
+    /// Inputs:
+    /// - Status/`Retry-After` pairs from RFC 6585 §4 and RFC 9110 §10.2.3, §15.6.4.
+    ///
+    /// Output:
+    /// - 2xx → `Reset`; 429 → `Increase`; 503 + header → `Increase`; others → `Keep`.
+    ///
+    /// Details:
+    /// - New helper; expected values come from the RFCs, not from the code.
+    fn backoff_update_for_follows_http_semantics() {
+        use reqwest::StatusCode;
+        let cases = [
+            (StatusCode::OK, None, BackoffUpdate::Reset),
+            (StatusCode::NO_CONTENT, None, BackoffUpdate::Reset),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Some(3),
+                BackoffUpdate::Increase(Some(3)),
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                None,
+                BackoffUpdate::Increase(None),
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(5),
+                BackoffUpdate::Increase(Some(5)),
+            ),
+            (StatusCode::SERVICE_UNAVAILABLE, None, BackoffUpdate::Keep),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(5),
+                BackoffUpdate::Keep,
+            ),
+            (StatusCode::NOT_FOUND, None, BackoffUpdate::Keep),
+            (StatusCode::BAD_REQUEST, None, BackoffUpdate::Keep),
+        ];
+        for (status, retry_after, expected) in cases {
+            assert_eq!(
+                backoff_update_for(status, retry_after),
+                expected,
+                "{status} {retry_after:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    /// What: An HTTP-date `Retry-After` on 503 leaves the backoff unchanged.
+    ///
+    /// Inputs:
+    /// - Loopback 503 with `Retry-After: Wed, 21 Oct 2026 07:28:00 GMT`.
+    ///
+    /// Output:
+    /// - `backoff_update_for(503, extract_retry_after(..)) == Keep`.
+    ///
+    /// Details:
+    /// - Pins the documented delay-seconds-only scope of `extract_retry_after`.
+    async fn retry_after_http_date_is_keep() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .insert_header("Retry-After", "Wed, 21 Oct 2026 07:28:00 GMT"),
+            )
+            .mount(&server)
+            .await;
+        let response = loopback_test_client(Duration::from_secs(5))
+            .get(server.uri())
+            .send()
+            .await
+            .expect("loopback response");
+        let retry_after = extract_retry_after(&response);
+        assert_eq!(retry_after, None);
+        assert_eq!(
+            backoff_update_for(response.status(), retry_after),
+            BackoffUpdate::Keep
+        );
+    }
+
+    #[test]
+    /// What: Responses raise, keep and reset the shared backoff as specified.
+    ///
+    /// Inputs:
+    /// - 429 + `Retry-After: 3`, then 503 without header, 500, then 200.
+    ///
+    /// Output:
+    /// - `(3000, 1)`, `(3000, 1)`, `(3000, 1)`, `(500, 0)`.
+    ///
+    /// Details:
+    /// - New helper; claims no baseline failure.
+    fn record_response_raises_and_resets_backoff() {
+        use reqwest::StatusCode;
+        let _limiter = LimiterReset::new();
+        record_archlinux_response(StatusCode::TOO_MANY_REQUESTS, Some(3));
+        assert_eq!(archlinux_limiter_snapshot(), (3000, 1));
+        record_archlinux_response(StatusCode::SERVICE_UNAVAILABLE, None);
+        assert_eq!(archlinux_limiter_snapshot(), (3000, 1));
+        record_archlinux_response(StatusCode::INTERNAL_SERVER_ERROR, None);
+        assert_eq!(archlinux_limiter_snapshot(), (3000, 1));
+        record_archlinux_response(StatusCode::OK, None);
+        assert_eq!(archlinux_limiter_snapshot(), (500, 0));
+    }
+
+    #[test]
+    /// What: The remaining cooldown is measured from the throttling response.
+    ///
+    /// Inputs:
+    /// - Failures 1, backoff 1000 ms, last request 2 s before `now`; then 200 ms before.
+    ///
+    /// Output:
+    /// - `Duration::ZERO`, then 800 ms.
+    ///
+    /// Details:
+    /// - An elapsed cooldown yields zero even while the failure counter is raised.
+    fn remaining_cooldown_uses_response_anchor() {
+        let _limiter = LimiterReset::new();
+        let now = Instant::now();
+        {
+            let mut limiter = lock_archlinux_limiter();
+            limiter.consecutive_failures = 1;
+            limiter.current_backoff_ms = 1000;
+            limiter.last_request = now.checked_sub(Duration::from_secs(2)).unwrap_or(now);
+        }
+        assert_eq!(remaining_archlinux_cooldown(now), Duration::ZERO);
+        let Some(recent) = now.checked_sub(Duration::from_millis(200)) else {
+            return;
+        };
+        lock_archlinux_limiter().last_request = recent;
+        assert_eq!(
+            remaining_archlinux_cooldown(now),
+            Duration::from_millis(800)
+        );
+    }
+
+    #[test]
+    /// What: `retry_sleep_ms` takes the larger of policy delay and cooldown.
+    ///
+    /// Inputs:
+    /// - `(1000, 0)`, `(1000, 3 s)`, `(4000, 1 s)`, `(1000, 60 s)`, `(0, Duration::MAX)`.
+    ///
+    /// Output:
+    /// - 1000, 3000, 4000, 60000, `u64::MAX`.
+    ///
+    /// Details:
+    /// - No early exit: a long cooldown is waited, not skipped.
+    fn retry_sleep_ms_table() {
+        assert_eq!(retry_sleep_ms(1000, Duration::ZERO), 1000);
+        assert_eq!(retry_sleep_ms(1000, Duration::from_secs(3)), 3000);
+        assert_eq!(retry_sleep_ms(4000, Duration::from_secs(1)), 4000);
+        assert_eq!(retry_sleep_ms(1000, Duration::from_mins(1)), 60_000);
+        assert_eq!(retry_sleep_ms(0, Duration::MAX), u64::MAX);
     }
 }

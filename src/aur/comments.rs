@@ -3,8 +3,8 @@
 use crate::aur::validation::validate_package_name;
 use crate::cache::cache_key_comments;
 use crate::client::{
-    ArchClient, extract_retry_after, is_archlinux_url, rate_limit_archlinux,
-    reset_archlinux_backoff, retry_archlinux_with_policy,
+    ArchClient, extract_retry_after, is_archlinux_url, note_archlinux_request_start,
+    rate_limit_archlinux, record_archlinux_response, retry_archlinux_with_policy,
 };
 use crate::error::{ArchToolkitError, Result};
 use crate::types::AurComment;
@@ -141,19 +141,18 @@ async fn perform_comments_request(
     );
     headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.5"));
 
+    note_archlinux_request_start();
     let response = match client.get(url).headers(headers).send().await {
-        Ok(resp) => {
-            reset_archlinux_backoff();
-            resp
-        }
+        Ok(resp) => resp,
         Err(e) => {
             debug!(error = %e, pkgname = %pkgname, "AUR comments request failed");
             return Err(ArchToolkitError::comments_failed(pkgname, e));
         }
     };
 
-    // Check for Retry-After header before consuming response
-    let _retry_after = extract_retry_after(&response);
+    // error_for_status() consumes the response, so read Retry-After first.
+    let retry_after = extract_retry_after(&response);
+    record_archlinux_response(response.status(), retry_after);
 
     let response = match response.error_for_status() {
         Ok(resp) => resp,
@@ -868,5 +867,53 @@ mod tests {
         .expect("normal comments fixture");
 
         assert_eq!(body, html);
+    }
+
+    #[tokio::test]
+    /// What: SOL-05: a 429 with `Retry-After: 1` raises the shared backoff to 1 s.
+    ///
+    /// Inputs:
+    /// - Loopback 429 with `Retry-After: 1` for `perform_comments_request`.
+    ///
+    /// Output:
+    /// - `Err`, limiter snapshot `(1000, 1)`.
+    ///
+    /// Details:
+    /// - 0.3.0 reset the backoff on any response and never raised it.
+    async fn comments_429_retry_after_raises_shared_backoff() {
+        let _limiter = crate::client::LimiterReset::new();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+            .mount(&server)
+            .await;
+        let client = crate::client::loopback_test_client(std::time::Duration::from_secs(5));
+        let result = perform_comments_request(&client, &server.uri(), "yay").await;
+        assert!(result.is_err());
+        assert_eq!(crate::client::archlinux_limiter_snapshot(), (1000, 1));
+    }
+
+    #[tokio::test]
+    /// What: A 503 without `Retry-After` leaves the shared backoff unchanged.
+    ///
+    /// Inputs:
+    /// - Loopback 503 without headers.
+    ///
+    /// Output:
+    /// - `Err`, limiter snapshot `(500, 0)`.
+    ///
+    /// Details:
+    /// - RFC 9110 §15.6.4: only a 503 that names a delay asks the client to slow down.
+    async fn comments_503_without_retry_after_keeps_backoff() {
+        let _limiter = crate::client::LimiterReset::new();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let client = crate::client::loopback_test_client(std::time::Duration::from_secs(5));
+        let result = perform_comments_request(&client, &server.uri(), "yay").await;
+        assert!(result.is_err());
+        assert_eq!(crate::client::archlinux_limiter_snapshot(), (500, 0));
     }
 }

@@ -4,8 +4,8 @@ use crate::aur::utils::{percent_encode, rpc_results, s};
 use crate::aur::validation::validate_search_query;
 use crate::cache::cache_key_search;
 use crate::client::{
-    ArchClient, extract_retry_after, is_archlinux_url, rate_limit_archlinux,
-    reset_archlinux_backoff, retry_archlinux_with_policy,
+    ArchClient, extract_retry_after, is_archlinux_url, note_archlinux_request_start,
+    rate_limit_archlinux, record_archlinux_response, retry_archlinux_with_policy,
 };
 use crate::error::{ArchToolkitError, Result};
 use crate::types::AurPackage;
@@ -175,26 +175,23 @@ async fn perform_search_request(
     url: &str,
     query: &str,
 ) -> Result<Vec<AurPackage>> {
+    note_archlinux_request_start();
     let response = match client.get(url).send().await {
-        Ok(resp) => {
-            reset_archlinux_backoff();
-            resp
-        }
+        Ok(resp) => resp,
         Err(e) => {
             warn!(error = %e, query = %query, "AUR search request failed");
             return Err(ArchToolkitError::search_failed(query, e));
         }
     };
 
-    // Check for Retry-After header before consuming response
-    let _retry_after = extract_retry_after(&response);
+    // error_for_status() consumes the response, so read Retry-After first.
+    let retry_after = extract_retry_after(&response);
+    record_archlinux_response(response.status(), retry_after);
 
     let response = match response.error_for_status() {
         Ok(resp) => resp,
         Err(e) => {
             warn!(error = %e, query = %query, "AUR search returned non-success status");
-            // If we have retry_after, we could use it, but error_for_status consumes the response
-            // For now, the retry logic will handle exponential backoff
             return Err(ArchToolkitError::search_failed(query, e));
         }
     };
@@ -408,7 +405,7 @@ mod tests {
             .mount(&server)
             .await;
         perform_search_request(
-            &Client::new(),
+            &crate::client::loopback_test_client(std::time::Duration::from_secs(5)),
             &format!("{}/rpc/v5/search", server.uri()),
             "python",
         )
@@ -570,5 +567,185 @@ mod tests {
         assert_eq!(packages[1].name, "paru");
         assert!(packages[1].orphaned);
         assert_eq!(packages[1].out_of_date, Some(1_234_567_890));
+    }
+
+    /// Empty but valid AUR RPC search reply.
+    const EMPTY_SEARCH_BODY: &str = r#"{"version":5,"type":"search","resultcount":0,"results":[]}"#;
+
+    /// What: Start a loopback server that always answers `429` with `Retry-After: 1`.
+    ///
+    /// Inputs: None
+    ///
+    /// Output:
+    /// - The running wiremock server.
+    ///
+    /// Details:
+    /// - Hermetic: binds an ephemeral loopback port.
+    async fn always_throttled_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    /// What: SOL-05: a 429 with `Retry-After: 1` raises the shared backoff to 1 s.
+    ///
+    /// Inputs:
+    /// - Loopback 429 with `Retry-After: 1` for `perform_search_request`.
+    ///
+    /// Output:
+    /// - `Err`, limiter snapshot `(1000, 1)`.
+    ///
+    /// Details:
+    /// - RFC 6585 §4 / RFC 9110 §10.2.3. 0.3.0 reset the backoff on any response.
+    async fn search_429_retry_after_raises_shared_backoff() {
+        let _limiter = crate::client::LimiterReset::new();
+        let server = always_throttled_server().await;
+        let client = crate::client::loopback_test_client(std::time::Duration::from_secs(5));
+        let result = perform_search_request(&client, &server.uri(), "python").await;
+        assert!(result.is_err());
+        assert_eq!(crate::client::archlinux_limiter_snapshot(), (1000, 1));
+    }
+
+    #[tokio::test]
+    /// What: A 2xx response resets a raised shared backoff.
+    ///
+    /// Inputs:
+    /// - Public `increase_archlinux_backoff(Some(2))`, then a loopback 200 empty search.
+    ///
+    /// Output:
+    /// - `Ok(empty)`, limiter snapshot `(500, 0)`.
+    ///
+    /// Details:
+    /// - Regression: the reset after success must survive the SOL-05 change.
+    async fn search_success_after_raised_backoff_resets_it() {
+        let _limiter = crate::client::LimiterReset::new();
+        crate::client::increase_archlinux_backoff(Some(2));
+        assert_eq!(crate::client::archlinux_limiter_snapshot(), (2000, 1));
+        let packages = search_with_body(EMPTY_SEARCH_BODY)
+            .await
+            .expect("empty search");
+        assert_eq!(packages.len(), 0);
+        assert_eq!(crate::client::archlinux_limiter_snapshot(), (500, 0));
+    }
+
+    #[tokio::test]
+    /// What: SOL-05: the AUR retry path waits the server-requested cooldown.
+    ///
+    /// Inputs:
+    /// - First reply 429 with `Retry-After: 1`, then 200; policy with a 10 ms delay
+    ///   and no jitter, run through `retry_archlinux_with_policy`.
+    ///
+    /// Output:
+    /// - `Ok`, exactly two requests, elapsed at least 1 s.
+    ///
+    /// Details:
+    /// - 0.3.0 retried after about 12 ms. Lower bound only.
+    async fn sol05_retry_after_is_honored() {
+        let _limiter = crate::client::LimiterReset::new();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(EMPTY_SEARCH_BODY))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        let client = crate::client::loopback_test_client(std::time::Duration::from_secs(5));
+        let policy = crate::client::RetryPolicy {
+            initial_delay_ms: 10,
+            jitter_max_ms: 0,
+            ..crate::client::RetryPolicy::default()
+        };
+        let url = server.uri();
+        let start = std::time::Instant::now();
+        let run = crate::client::retry_archlinux_with_policy(&policy, "search", "python", || {
+            perform_search_request(&client, &url, "python")
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), run)
+            .await
+            .expect("watchdog");
+        let elapsed = start.elapsed();
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            server.received_requests().await.unwrap_or_default().len(),
+            2
+        );
+        assert!(elapsed >= std::time::Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    /// What: Every AUR retry waits the remaining cooldown; the retry count is unchanged.
+    ///
+    /// Inputs:
+    /// - Always 429 with `Retry-After: 1`; policy `max_retries: 2`, 10 ms delay, no jitter.
+    ///
+    /// Output:
+    /// - `Err`, exactly three requests, elapsed at least 2 s.
+    ///
+    /// Details:
+    /// - 0.3.0 sent all three requests within about 30 ms.
+    async fn aur_retry_waits_remaining_cooldown_each_attempt() {
+        let _limiter = crate::client::LimiterReset::new();
+        let server = always_throttled_server().await;
+        let client = crate::client::loopback_test_client(std::time::Duration::from_secs(5));
+        let policy = crate::client::RetryPolicy {
+            max_retries: 2,
+            initial_delay_ms: 10,
+            jitter_max_ms: 0,
+            ..crate::client::RetryPolicy::default()
+        };
+        let url = server.uri();
+        let start = std::time::Instant::now();
+        let run = crate::client::retry_archlinux_with_policy(&policy, "search", "python", || {
+            perform_search_request(&client, &url, "python")
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), run)
+            .await
+            .expect("watchdog");
+        let elapsed = start.elapsed();
+        assert!(result.is_err());
+        assert_eq!(
+            server.received_requests().await.unwrap_or_default().len(),
+            3
+        );
+        assert!(elapsed >= std::time::Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    /// What: With retries disabled (Pacsea), the next admission waits for the cooldown.
+    ///
+    /// Inputs:
+    /// - A 429 with `Retry-After: 1` through `perform_search_request`, then
+    ///   `rate_limit_archlinux()`.
+    ///
+    /// Output:
+    /// - At least 1 s between the start of the request and the admission.
+    ///
+    /// Details:
+    /// - 0.3.0 admitted immediately, because the guard placed the last request an hour back.
+    async fn pacsea_style_no_retry_waits_for_cooldown() {
+        let _limiter = crate::client::LimiterReset::new();
+        let server = always_throttled_server().await;
+        let client = crate::client::loopback_test_client(std::time::Duration::from_secs(5));
+        let start = std::time::Instant::now();
+        let result = perform_search_request(&client, &server.uri(), "python").await;
+        assert!(result.is_err());
+        let permit = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            crate::client::rate_limit_archlinux(),
+        )
+        .await
+        .expect("watchdog");
+        let elapsed = start.elapsed();
+        drop(permit);
+        assert!(elapsed >= std::time::Duration::from_secs(1), "{elapsed:?}");
     }
 }
