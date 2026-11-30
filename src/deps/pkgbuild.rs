@@ -178,12 +178,14 @@ impl DependencyFields {
     ///
     /// Details:
     /// - Invalid names and shared-library dependency tokens retain the historical filtering policy.
-    /// - A value is kept when its dependency specification (see [`dependency_spec`]) or the
-    ///   whole value passes [`is_valid_dependency`]: an optional dependency whose description
-    ///   ends in `)` is kept, and every value 0.3.0 accepted (such as `r: R support`, whose
-    ///   one-character name the length rule rejects) is still kept. The complete value is
-    ///   stored.
+    /// - Runtime, make and check values are kept only when the whole value passes
+    ///   [`is_valid_dependency`], exactly as in 0.3.0; `: description` has no meaning there.
+    /// - An optional value is kept when its dependency specification (see [`dependency_spec`])
+    ///   or the whole value passes: a description ending in `)` is kept, and every value 0.3.0
+    ///   accepted (such as `r: R support`, whose one-character name the length rule rejects)
+    ///   is still kept. The complete value is stored.
     fn extend(&mut self, field: DependencyField, values: Vec<String>) {
+        let optional = matches!(field, DependencyField::Optional);
         let destination = match field {
             DependencyField::Runtime => &mut self.depends,
             DependencyField::Make => &mut self.makedepends,
@@ -193,7 +195,8 @@ impl DependencyFields {
         for value in values {
             let value = value.trim();
             if !value.is_empty()
-                && (is_valid_dependency(dependency_spec(value)) || is_valid_dependency(value))
+                && (is_valid_dependency(value)
+                    || (optional && is_valid_dependency(dependency_spec(value))))
                 && destination.1.insert(value.into())
             {
                 destination.0.push(value.into());
@@ -382,6 +385,26 @@ struct ArrayLexer<'a> {
     depth: usize,
 }
 
+/// What: One open boundary inside a `${…}` expansion.
+///
+/// Inputs:
+/// - Pushed by `ArrayLexer::braced_expansion` when it meets an opener.
+///
+/// Output:
+/// - Tells the scanner which character closes the innermost construct.
+///
+/// Details:
+/// - Single-quoted spans are copied in one step and need no frame.
+#[derive(Clone, Copy)]
+enum ExpansionFrame {
+    /// `${…}` or an unquoted `{…}` inside one; closed by `}`.
+    Brace,
+    /// `$(…)` or a parenthesis inside one; closed by `)`.
+    Paren,
+    /// A double-quoted span; closed by `"`.
+    Double,
+}
+
 /// What: Lex one array body.
 ///
 /// Inputs:
@@ -546,26 +569,93 @@ impl ArrayLexer<'_> {
     /// - None; the `$` and `{` were consumed.
     ///
     /// Output:
-    /// - Appends `${`, the body and the matching `}`.
+    /// - Appends `${`, the body and the matching `}`, or the rest of the input when the
+    ///   expansion is unterminated.
     ///
     /// Details:
-    /// - Counts nested braces so `#`, `)` and spaces inside are not interpreted.
+    /// - Bash finds the end of `${…}` while honoring quotes, escapes and nested `${…}`/`$(…)`,
+    ///   so `${name#'}'}` ends at the last `}`. Quote state inside the expansion stays local
+    ///   and never reaches the enclosing array. An explicit frame stack bounds memory use
+    ///   without recursion. Nothing is expanded; the `$` filter drops the word later.
     fn braced_expansion(&mut self) {
         self.push('$');
         self.push('{');
-        let mut braces = 1_usize;
-        for (_, character) in self.chars.by_ref() {
+        let mut frames = vec![ExpansionFrame::Brace];
+        while let Some(&frame) = frames.last() {
+            let Some((_, character)) = self.chars.next() else {
+                return;
+            };
             self.word.push(character);
-            match character {
-                '{' => braces += 1,
-                '}' => {
-                    braces -= 1;
-                    if braces == 0 {
-                        return;
-                    }
+            match (frame, character) {
+                (_, '\\') => self.copy_escaped(),
+                (_, '$') => self.open_nested_expansion(&mut frames),
+                (ExpansionFrame::Double, '"')
+                | (ExpansionFrame::Brace, '}')
+                | (ExpansionFrame::Paren, ')') => {
+                    frames.pop();
                 }
+                (ExpansionFrame::Double, _) => {}
+                (_, '\'') => self.copy_single_quoted(),
+                (_, '"') => frames.push(ExpansionFrame::Double),
+                (ExpansionFrame::Brace, '{') => frames.push(ExpansionFrame::Brace),
+                (ExpansionFrame::Paren, '(') => frames.push(ExpansionFrame::Paren),
                 _ => {}
             }
+        }
+    }
+
+    /// What: Copy the character after a `\` inside an expansion.
+    ///
+    /// Inputs:
+    /// - None; the `\` was already copied.
+    ///
+    /// Output:
+    /// - Appends the escaped character, if any.
+    ///
+    /// Details:
+    /// - The escaped character never changes the expansion's structure.
+    fn copy_escaped(&mut self) {
+        if let Some((_, escaped)) = self.chars.next() {
+            self.word.push(escaped);
+        }
+    }
+
+    /// What: Copy a single-quoted span inside an expansion.
+    ///
+    /// Inputs:
+    /// - None; the opening `'` was already copied.
+    ///
+    /// Output:
+    /// - Appends the span through the closing `'`, or to EOF.
+    ///
+    /// Details:
+    /// - Braces, parentheses, `$` and `\` are literal inside single quotes.
+    fn copy_single_quoted(&mut self) {
+        for (_, character) in self.chars.by_ref() {
+            self.word.push(character);
+            if character == '\'' {
+                return;
+            }
+        }
+    }
+
+    /// What: Enter a nested `${…}` or `$(…)` inside an expansion.
+    ///
+    /// Inputs:
+    /// - `frames`: Open expansion frames; the `$` was already copied.
+    ///
+    /// Output:
+    /// - Copies `{` or `(` and pushes the matching frame; otherwise does nothing.
+    ///
+    /// Details:
+    /// - A lone `$` (for example `$name`) has no boundary of its own.
+    fn open_nested_expansion(&mut self, frames: &mut Vec<ExpansionFrame>) {
+        if self.next_is('{') {
+            self.word.push('{');
+            frames.push(ExpansionFrame::Brace);
+        } else if self.next_is('(') {
+            self.word.push('(');
+            frames.push(ExpansionFrame::Paren);
         }
     }
 
@@ -1379,7 +1469,7 @@ conflicts=('pkg1' 'pkg2' 'pkg1' 'pkg3')
     /// - `[bar]`: the unexpanded value keeps 0.3.0's filtering (its specification ends in `)`).
     ///
     /// Details:
-    /// - 0.3.0 lost `bar`.
+    /// - Preservation control: 0.3.0 also kept `bar`.
     #[test]
     fn lexer_command_substitution_does_not_close_array() {
         let (depends, ..) = parse_pkgbuild_deps("depends=(\"foo>=$(echo 1)\" bar)\n");
@@ -1468,5 +1558,163 @@ conflicts=('pkg1' 'pkg2' 'pkg1' 'pkg3')
                 "fixture {text:?}"
             );
         }
+    }
+
+    /// What: Assert that a `${…}` word with structural characters keeps later text intact.
+    ///
+    /// Inputs:
+    /// - `expansion`: Parameter expansion placed before `zlib` in `depends` and `conflicts`.
+    ///
+    /// Output:
+    /// - Panics when `zlib` or the following `makedepends=(cmake)` array is lost.
+    ///
+    /// Details:
+    /// - Checks the aggregate parser, the architecture-aware parser and the conflicts parser,
+    ///   which share one lexer. The unexpanded token itself is dropped by the `$` filter.
+    fn assert_expansion_keeps_following_words(expansion: &str) {
+        let text = format!("name=glibc\ndepends=({expansion} zlib)\nmakedepends=(cmake)\n");
+        let (depends, makedepends, ..) = parse_pkgbuild_deps(&text);
+        assert_eq!(depends, owned(&["zlib"]), "depends for {expansion}");
+        assert_eq!(
+            makedepends,
+            owned(&["cmake"]),
+            "makedepends for {expansion}"
+        );
+        let for_arch = parse_pkgbuild_deps_for(&text, "x86_64");
+        assert_eq!(
+            for_arch.depends,
+            owned(&["zlib"]),
+            "_for depends for {expansion}"
+        );
+        assert_eq!(
+            for_arch.makedepends,
+            owned(&["cmake"]),
+            "_for makedepends for {expansion}"
+        );
+        let conflicts_text =
+            format!("conflicts=({expansion} zlib)\nmakedepends=(cmake)\nconflicts+=(foo)\n");
+        assert_eq!(
+            parse_pkgbuild_conflicts(&conflicts_text),
+            owned(&["zlib", "foo"]),
+            "conflicts for {expansion}"
+        );
+    }
+
+    /// What: A single-quoted `}` inside `${…}` does not end the expansion.
+    ///
+    /// Inputs:
+    /// - `${name#'}'}` followed by `zlib`, then `makedepends=(cmake)`.
+    ///
+    /// Output:
+    /// - `zlib` and `cmake` survive (makepkg: glibc, zlib, cmake; 0.3.0: zlib, cmake).
+    ///
+    /// Details:
+    /// - W04-I1-1 regression.
+    #[test]
+    fn expansion_single_quoted_closing_brace() {
+        assert_expansion_keeps_following_words("${name#'}'}");
+    }
+
+    /// What: A double-quoted `}` inside `${…}` does not end the expansion.
+    ///
+    /// Inputs:
+    /// - `${name#"}"}`.
+    ///
+    /// Output:
+    /// - `zlib` and `cmake` survive.
+    ///
+    /// Details:
+    /// - W04-I1-1 regression.
+    #[test]
+    fn expansion_double_quoted_closing_brace() {
+        assert_expansion_keeps_following_words("${name#\"}\"}");
+    }
+
+    /// What: A single-quoted `{` inside `${…}` does not open a nested level.
+    ///
+    /// Inputs:
+    /// - `${name#'{'}`.
+    ///
+    /// Output:
+    /// - `zlib` and `cmake` survive.
+    ///
+    /// Details:
+    /// - W04-I1-1 regression.
+    #[test]
+    fn expansion_single_quoted_opening_brace() {
+        assert_expansion_keeps_following_words("${name#'{'}");
+    }
+
+    /// What: An escaped `}` inside `${…}` does not end the expansion.
+    ///
+    /// Inputs:
+    /// - `${name#\}}`.
+    ///
+    /// Output:
+    /// - `zlib` and `cmake` survive.
+    ///
+    /// Details:
+    /// - W04-I1-1 control: unquoted escapes are not structural.
+    #[test]
+    fn expansion_escaped_closing_brace() {
+        assert_expansion_keeps_following_words("${name#\\}}");
+    }
+
+    /// What: Nested expansions and substitutions inside `${…}` keep their own boundaries.
+    ///
+    /// Inputs:
+    /// - `${a:-${b:-'}'}}`, `${a:-$(printf '}')}` and `${a:-"${b}"}`.
+    ///
+    /// Output:
+    /// - `zlib` and `cmake` survive each.
+    ///
+    /// Details:
+    /// - W04-I1-1: nested `${…}` and `$(…)` are scanned with the same quote rules.
+    #[test]
+    fn expansion_nested_boundaries() {
+        assert_expansion_keeps_following_words("${a:-${b:-'}'}}");
+        assert_expansion_keeps_following_words("${a:-$(printf '}')}");
+        assert_expansion_keeps_following_words("${a:-\"${b}\"}");
+    }
+
+    /// What: Required dependency fields do not accept `: description` values.
+    ///
+    /// Inputs:
+    /// - `depends=('foo>=1: desc)')`, `makedepends=('cmake: desc)')`,
+    ///   `checkdepends=('check: desc)')`.
+    ///
+    /// Output:
+    /// - Four empty lists, as in 0.3.0 (makepkg rejects the runtime value).
+    ///
+    /// Details:
+    /// - W04-I1-2: only `optdepends` has the description grammar.
+    #[test]
+    fn required_fields_reject_description_values() {
+        let text = "depends=('foo>=1: desc)')\nmakedepends=('cmake: desc)')\ncheckdepends=('check: desc)')\n";
+        let empty = Vec::<String>::new();
+        assert_eq!(
+            parse_pkgbuild_deps(text),
+            (empty.clone(), empty.clone(), empty.clone(), empty)
+        );
+        let for_arch = parse_pkgbuild_deps_for(text, "x86_64");
+        assert_eq!(for_arch.depends, Vec::<String>::new());
+        assert_eq!(for_arch.makedepends, Vec::<String>::new());
+        assert_eq!(for_arch.checkdepends, Vec::<String>::new());
+    }
+
+    /// What: Optional dependencies keep the spec-or-whole acceptance rule.
+    ///
+    /// Inputs:
+    /// - `optdepends=('r: R support' 'invalid)')`.
+    ///
+    /// Output:
+    /// - `[r: R support]`.
+    ///
+    /// Details:
+    /// - W04-I1-2 preservation control beside the Proton test.
+    #[test]
+    fn optdepends_keep_short_name_and_reject_plain_paren() {
+        let (.., optdepends) = parse_pkgbuild_deps("optdepends=('r: R support' 'invalid)')\n");
+        assert_eq!(optdepends, owned(&["r: R support"]));
     }
 }
