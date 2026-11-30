@@ -4,9 +4,11 @@ use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 
 use crate::deps::{
-    DepTest, get_installed_full_versions, parse_dep_spec, parse_pkgbuild_deps, parse_srcinfo_deps,
-    run_deptest, version_satisfies,
+    DepTest, get_installed_full_versions, host_architecture, parse_dep_spec,
+    parse_pkgbuild_deps_for, parse_srcinfo_deps, parse_srcinfo_deps_for, run_deptest,
+    version_satisfies,
 };
+use crate::types::dependency::PackageDependencies;
 use crate::types::sandbox::{DependencyDelta, SandboxInfo};
 
 /// What: Analyze a package's dependencies from PKGBUILD content.
@@ -21,8 +23,11 @@ use crate::types::sandbox::{DependencyDelta, SandboxInfo};
 /// - `SandboxInfo` with per-category dependency deltas.
 ///
 /// Details:
-/// - Parses dependency arrays via `deps::parse_pkgbuild_deps` (Phase 2 parser)
-///   and delegates to [`analyze_dependencies`] per category.
+/// - Parses dependency arrays via `deps::parse_pkgbuild_deps_for` with
+///   `deps::host_architecture()`, so `depends_<host arch>`-style arrays are included, and
+///   delegates to [`analyze_dependencies`] per category.
+/// - For a split PKGBUILD the arrays of every output are combined; prefer
+///   [`analyze_srcinfo`] when a `.SRCINFO` is available.
 ///
 /// # Example
 ///
@@ -43,7 +48,8 @@ pub fn analyze_pkgbuild<S: BuildHasher>(
     installed: &HashSet<String, S>,
     provided: &HashSet<String, S>,
 ) -> SandboxInfo {
-    let (depends, makedepends, checkdepends, optdepends) = parse_pkgbuild_deps(pkgbuild_text);
+    let (depends, makedepends, checkdepends, optdepends) =
+        parse_pkgbuild_deps_for(pkgbuild_text, host_architecture()).into_parts();
     build_info(
         package_name,
         &depends,
@@ -67,8 +73,11 @@ pub fn analyze_pkgbuild<S: BuildHasher>(
 /// - `SandboxInfo` with per-category dependency deltas.
 ///
 /// Details:
-/// - Parses dependency fields via `deps::parse_srcinfo_deps` (Phase 2 parser)
-///   and delegates to [`analyze_dependencies`] per category.
+/// - Reports the split-package output named `package_name` for the host architecture
+///   (`deps::parse_srcinfo_deps_for` with `deps::host_architecture()`), following makepkg's
+///   override rules, and delegates to [`analyze_dependencies`] per category.
+/// - When the `.SRCINFO` has no `pkgname = <package_name>` section, every output and
+///   architecture is aggregated via `deps::parse_srcinfo_deps`, as in 0.3.0.
 /// - .SRCINFO is preferred over PKGBUILD when both are available (it is
 ///   machine-generated and unambiguous); fetch it via `deps::fetch_srcinfo`
 ///   when the `aur` feature is enabled.
@@ -92,7 +101,11 @@ pub fn analyze_srcinfo<S: BuildHasher>(
     installed: &HashSet<String, S>,
     provided: &HashSet<String, S>,
 ) -> SandboxInfo {
-    let (depends, makedepends, checkdepends, optdepends) = parse_srcinfo_deps(srcinfo_text);
+    let (depends, makedepends, checkdepends, optdepends) =
+        parse_srcinfo_deps_for(srcinfo_text, package_name, host_architecture()).map_or_else(
+            || parse_srcinfo_deps(srcinfo_text),
+            PackageDependencies::into_parts,
+        );
     build_info(
         package_name,
         &depends,

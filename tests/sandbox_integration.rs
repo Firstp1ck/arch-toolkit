@@ -252,4 +252,90 @@ echo 'eval $payload is intentionally shown as documentation'
             tools.invocations("pacman")
         );
     }
+    /// The `suite-split` `.SRCINFO` written by `makepkg --printsrcinfo`.
+    const SUITE_SPLIT_SRCINFO: &str = include_str!("fixtures/parsers/suite-split/.SRCINFO");
+
+    /// What: Names of a delta list, for compact assertions.
+    ///
+    /// Inputs:
+    /// - `deltas`: One category of a `SandboxInfo`.
+    ///
+    /// Output:
+    /// - The declared names in order.
+    ///
+    /// Details:
+    /// - Test helper only.
+    fn delta_names(deltas: &[arch_toolkit::types::sandbox::DependencyDelta]) -> Vec<String> {
+        deltas.iter().map(|delta| delta.name.clone()).collect()
+    }
+
+    #[test]
+    /// What: `analyze_srcinfo` reports only the named split-package output.
+    ///
+    /// Inputs:
+    /// - `suite-split` `.SRCINFO`; installed `{glibc, cmake, python}`, nothing provided.
+    ///
+    /// Output:
+    /// - `suite-cli` depends `[glibc, <host-arch dep>]` without `qt6-base`; `suite-gui`
+    ///   contains `qt6-base`.
+    ///
+    /// Details:
+    /// - AST-10 reproduction. The host-arch dependency comes from the makepkg builds
+    ///   (`libx86` on `x86_64`, `armonly` on `aarch64`) and is skipped on other hosts.
+    fn analyze_srcinfo_selects_output() {
+        #[cfg(unix)]
+        let (_tools, _path_guard) = empty_host();
+        let installed: HashSet<String> = ["glibc", "cmake", "python"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let provided = HashSet::new();
+
+        let cli = analyze_srcinfo("suite-cli", SUITE_SPLIT_SRCINFO, &installed, &provided);
+        let mut expected = vec!["glibc".to_string()];
+        match arch_toolkit::deps::host_architecture() {
+            "x86_64" => expected.push("libx86".to_string()),
+            "aarch64" => expected.push("armonly".to_string()),
+            _ => {}
+        }
+        assert_eq!(delta_names(&cli.depends), expected);
+
+        let gui = analyze_srcinfo("suite-gui", SUITE_SPLIT_SRCINFO, &installed, &provided);
+        assert!(
+            delta_names(&gui.depends).contains(&"qt6-base".to_string()),
+            "{:?}",
+            gui.depends
+        );
+        assert!(!delta_names(&cli.depends).contains(&"qt6-base".to_string()));
+    }
+
+    #[test]
+    /// What: `.SRCINFO` without a matching `pkgname` section keeps 0.3.0's result.
+    ///
+    /// Inputs:
+    /// - The `analyze_srcinfo` rustdoc example (`pkgbase = demo`, no `pkgname`).
+    ///
+    /// Output:
+    /// - depends `[glibc]`, makedepends `[cmake]`, both installed; ready to build.
+    ///
+    /// Details:
+    /// - Preservation control for the OPEN-3 fallback to `parse_srcinfo_deps`.
+    fn analyze_srcinfo_no_pkgname_falls_back() {
+        #[cfg(unix)]
+        let (_tools, _path_guard) = empty_host();
+        let installed: HashSet<String> =
+            ["glibc", "cmake"].iter().map(ToString::to_string).collect();
+        let provided = HashSet::new();
+        let info = analyze_srcinfo(
+            "demo",
+            "pkgbase = demo\n\tdepends = glibc\n\tmakedepends = cmake",
+            &installed,
+            &provided,
+        );
+        assert_eq!(delta_names(&info.depends), vec!["glibc".to_string()]);
+        assert_eq!(delta_names(&info.makedepends), vec!["cmake".to_string()]);
+        assert!(info.depends.iter().all(|delta| delta.is_installed));
+        assert!(info.makedepends.iter().all(|delta| delta.is_installed));
+        assert!(info.is_ready_to_build());
+    }
 }
