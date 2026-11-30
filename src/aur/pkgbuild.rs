@@ -17,8 +17,8 @@ use tracing::debug;
 ///
 /// Tracks the timestamp of the last PKGBUILD request to enforce minimum intervals.
 static PKGBUILD_RATE_LIMITER: Mutex<Option<Instant>> = Mutex::new(None);
-/// Minimum interval between PKGBUILD requests in milliseconds.
-const PKGBUILD_MIN_INTERVAL_MS: u64 = 200;
+/// Minimum interval between PKGBUILD request starts.
+const PKGBUILD_MIN_INTERVAL: Duration = Duration::from_millis(200);
 /// Maximum accepted PKGBUILD response body size in bytes.
 const MAX_AUR_PKGBUILD_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 
@@ -33,8 +33,9 @@ const MAX_AUR_PKGBUILD_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 ///
 /// Details:
 /// - Fetches from `https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD?h={package}`
-/// - Applies rate limiting (200ms minimum interval between requests)
-/// - Uses timeout (10 seconds)
+/// - Applies rate limiting (at least 200 ms between PKGBUILD request starts, then the
+///   shared archlinux.org limiter)
+/// - Uses the client's configured timeout (default 30 seconds)
 /// - Returns raw PKGBUILD text
 /// - Uses retry policy if enabled for pkgbuild operations.
 /// - Checks cache before making network request if caching is enabled.
@@ -69,36 +70,19 @@ pub async fn pkgbuild(client: &ArchClient, package: &str) -> Result<String> {
 
     debug!(package = %package, url = %url, "fetching PKGBUILD");
 
-    // Rate limiting: ensure minimum interval between requests
+    // Rate limiting: reserve a send slot at least 200 ms after the previous one
     let delay = {
         let mut last_request = PKGBUILD_RATE_LIMITER.lock().map_err(|_| {
             ArchToolkitError::Parse("PKGBUILD rate limiter mutex poisoned".to_string())
         })?;
-        if let Some(last) = *last_request {
-            let elapsed = last.elapsed();
-            if elapsed < Duration::from_millis(PKGBUILD_MIN_INTERVAL_MS) {
-                let delay = Duration::from_millis(PKGBUILD_MIN_INTERVAL_MS)
-                    .checked_sub(elapsed)
-                    .ok_or_else(|| {
-                        ArchToolkitError::Parse("Invalid delay calculation".to_string())
-                    })?;
-                debug!(
-                    package = %package,
-                    delay_ms = delay.as_millis(),
-                    "Rate limiting PKGBUILD request"
-                );
-                *last_request = Some(Instant::now());
-                Some(delay)
-            } else {
-                *last_request = Some(Instant::now());
-                None
-            }
-        } else {
-            *last_request = Some(Instant::now());
-            None
-        }
+        reserve_pkgbuild_slot(&mut last_request, Instant::now())
     };
-    if let Some(delay) = delay {
+    if !delay.is_zero() {
+        debug!(
+            package = %package,
+            delay_ms = delay.as_millis(),
+            "Rate limiting PKGBUILD request"
+        );
         tokio::time::sleep(delay).await;
     }
 
@@ -138,6 +122,28 @@ pub async fn pkgbuild(client: &ArchClient, package: &str) -> Result<String> {
     Ok(text)
 }
 
+/// What: Reserve the next PKGBUILD send slot.
+///
+/// Inputs:
+/// - `last_request`: Scheduled send time of the previous reservation, if any.
+/// - `now`: Current time.
+///
+/// Output:
+/// - How long the caller must wait before sending; `last_request` holds the new slot.
+///
+/// Details:
+/// - The slot is `max(now, last + 200 ms)`, so a reservation that has not been sent yet is
+///   chained rather than collapsed and concurrent callers stay 200 ms apart.
+/// - If `last + 200 ms` overflows `Instant`, the slot falls back to `now`.
+/// - A reservation contract only; it does not prove the scheduler wakes on time.
+fn reserve_pkgbuild_slot(last_request: &mut Option<Instant>, now: Instant) -> Duration {
+    let slot = last_request
+        .and_then(|last| last.checked_add(PKGBUILD_MIN_INTERVAL))
+        .map_or(now, |next| next.max(now));
+    *last_request = Some(slot);
+    slot.saturating_duration_since(now)
+}
+
 /// What: Perform the actual PKGBUILD request without retry logic.
 ///
 /// Inputs:
@@ -153,13 +159,7 @@ pub async fn pkgbuild(client: &ArchClient, package: &str) -> Result<String> {
 /// - Used by both retry and non-retry code paths
 async fn perform_pkgbuild_request(client: &Client, url: &str, package: &str) -> Result<String> {
     note_archlinux_request_start();
-    // Fetch with timeout
-    let response = match client
-        .get(url)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-    {
+    let response = match client.get(url).send().await {
         Ok(resp) => resp,
         Err(e) => {
             debug!(error = %e, package = %package, "PKGBUILD request failed");
@@ -343,5 +343,102 @@ mod tests {
         let result = perform_pkgbuild_request(&client, &server.uri(), "yay").await;
         assert!(result.is_err());
         assert_eq!(crate::client::archlinux_limiter_snapshot(), (1000, 1));
+    }
+
+    #[tokio::test]
+    /// What: SOL-16: the client's configured timeout applies to PKGBUILD downloads.
+    ///
+    /// Inputs:
+    /// - Client timeout 100 ms; loopback 200 delayed by 600 ms.
+    ///
+    /// Output:
+    /// - `Err(PkgbuildFailed)` whose source is a timeout.
+    ///
+    /// Details:
+    /// - 0.3.0 overrode the client timeout with 10 s and returned `Ok` (D5).
+    async fn sol16_client_timeout_applies_to_pkgbuild() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("pkgname=x")
+                    .set_delay(Duration::from_millis(600)),
+            )
+            .mount(&server)
+            .await;
+        let client = crate::client::loopback_test_client(Duration::from_millis(100));
+        let result = perform_pkgbuild_request(&client, &server.uri(), "x").await;
+        match result {
+            Err(ArchToolkitError::PkgbuildFailed { source, .. }) => {
+                assert!(source.is_timeout(), "{source:?}");
+            }
+            other => panic!("expected a PKGBUILD timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    /// What: A PKGBUILD that arrives within the client timeout is returned.
+    ///
+    /// Inputs:
+    /// - Client timeout 2 s; loopback 200 delayed by 50 ms.
+    ///
+    /// Output:
+    /// - `Ok("pkgname=x")`.
+    ///
+    /// Details:
+    /// - Regression for SOL-16; a real ">10 s" test would be too slow.
+    async fn pkgbuild_within_client_timeout_succeeds() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("pkgname=x")
+                    .set_delay(Duration::from_millis(50)),
+            )
+            .mount(&server)
+            .await;
+        let client = crate::client::loopback_test_client(Duration::from_secs(2));
+        let body = perform_pkgbuild_request(&client, &server.uri(), "x")
+            .await
+            .expect("PKGBUILD within timeout");
+        assert_eq!(body, "pkgname=x");
+    }
+
+    #[test]
+    /// What: PKGBUILD reservations are chained 200 ms apart.
+    ///
+    /// Inputs:
+    /// - No previous request; previous at `now - 50 ms` then three reservations at `now`;
+    ///   previous at `now - 1 s`.
+    ///
+    /// Output:
+    /// - 0 (slot `now`); 150, 350, 550 ms (slot `now + 550 ms`); 0 (slot `now`).
+    ///
+    /// Details:
+    /// - The 0.3.0 stamp-before-sleep formula gave 150, 200, 200 ms.
+    fn reserve_pkgbuild_slot_spaces_requests() {
+        let ms = Duration::from_millis;
+        let now = Instant::now();
+
+        let mut last = None;
+        assert_eq!(reserve_pkgbuild_slot(&mut last, now), Duration::ZERO);
+        assert_eq!(last, Some(now));
+
+        let Some(recent) = now.checked_sub(ms(50)) else {
+            return;
+        };
+        let mut last = Some(recent);
+        let delays: Vec<Duration> = (0..3)
+            .map(|_| reserve_pkgbuild_slot(&mut last, now))
+            .collect();
+        assert_eq!(delays, vec![ms(150), ms(350), ms(550)]);
+        assert_eq!(last, now.checked_add(ms(550)));
+
+        let Some(old) = now.checked_sub(ms(1000)) else {
+            return;
+        };
+        let mut last = Some(old);
+        assert_eq!(reserve_pkgbuild_slot(&mut last, now), Duration::ZERO);
+        assert_eq!(last, Some(now));
     }
 }
