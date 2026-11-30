@@ -146,12 +146,12 @@ impl DiskCache {
     /// - `true` if expired, `false` otherwise
     ///
     /// Details:
-    /// - Compares `cached_at` + `ttl_seconds` with current time
+    /// - Compares `cached_at` + `ttl_seconds` (saturating) with current time
     fn is_expired(entry: &DiskCacheEntry) -> bool {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        entry.cached_at + entry.ttl_seconds < now
+        entry.cached_at.saturating_add(entry.ttl_seconds) < now
     }
 
     /// What: Clean up expired entries from disk cache.
@@ -387,5 +387,33 @@ mod tests {
 
         assert!(<DiskCache as Cache<String, String>>::get(&cache, &"key1".to_string()).is_none());
         assert!(<DiskCache as Cache<String, String>>::get(&cache, &"key2".to_string()).is_none());
+    }
+
+    #[test]
+    /// What: SOL-V-01 reproduction: disk expiry does not overflow for huge TTLs.
+    ///
+    /// Inputs:
+    /// - Entry cached now with `ttl_seconds = u64::MAX`; entry from 1970 with TTL 1 s.
+    ///
+    /// Output:
+    /// - The huge-TTL entry is not expired; the old entry is expired.
+    ///
+    /// Details:
+    /// - 0.3.0 computed `cached_at + ttl_seconds`, panicking in debug and wrapping
+    ///   (expired immediately) in release.
+    fn disk_huge_ttl_is_not_expired() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        assert!(!DiskCache::is_expired(&DiskCacheEntry {
+            data: "x".into(),
+            cached_at: now,
+            ttl_seconds: u64::MAX,
+        }));
+        assert!(DiskCache::is_expired(&DiskCacheEntry {
+            data: "x".into(),
+            cached_at: 0,
+            ttl_seconds: 1,
+        }));
     }
 }

@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 struct CacheEntry<V> {
     /// Cached value.
     value: V,
-    /// Expiration timestamp.
-    expires_at: Instant,
+    /// Expiration timestamp; `None` = TTL beyond `Instant`'s range, never expires.
+    expires_at: Option<Instant>,
 }
 
 /// What: In-memory LRU cache with TTL expiration.
@@ -81,7 +81,7 @@ impl MemoryCache {
         let now = Instant::now();
         let keys_to_remove: Vec<String> = cache
             .iter()
-            .filter(|(_, entry)| entry.expires_at < now)
+            .filter(|(_, entry)| entry.expires_at.is_some_and(|at| at < now))
             .map(|(key, _)| key.clone())
             .collect();
 
@@ -120,7 +120,7 @@ where
         let entry = cache.get(key_str)?;
 
         // Check if expired
-        if entry.expires_at < Instant::now() {
+        if entry.expires_at.is_some_and(|at| at < Instant::now()) {
             cache.pop(key_str);
             return None;
         }
@@ -145,13 +145,13 @@ where
     ///
     /// Details:
     /// - Serializes value to JSON bytes
-    /// - Stores with expiration timestamp
+    /// - Stores with expiration timestamp; a TTL too large for `Instant` never expires
     /// - May evict least recently used entry if cache is full
     fn set(&self, key: &K, value: &V, ttl: Duration) -> Result<(), CacheError> {
         let serialized =
             serde_json::to_vec(value).map_err(|e| CacheError::Serialization(e.to_string()))?;
 
-        let expires_at = Instant::now() + ttl;
+        let expires_at = Instant::now().checked_add(ttl);
         let entry = CacheEntry {
             value: serialized,
             expires_at,
@@ -402,5 +402,27 @@ mod tests {
                 assert_eq!(retrieved, Some(expected));
             }
         }
+    }
+
+    #[test]
+    /// What: SOL-V-01 reproduction: a TTL beyond `Instant`'s range never expires.
+    ///
+    /// Inputs:
+    /// - `set` with `Duration::MAX`, then `cleanup_expired` and `get`.
+    ///
+    /// Output:
+    /// - The value is kept and returned.
+    ///
+    /// Details:
+    /// - 0.3.0 computed `Instant::now() + ttl` and panicked on overflow.
+    fn solv_huge_ttl_does_not_panic() {
+        let cache = MemoryCache::new(4);
+        Cache::<&str, String>::set(&cache, &"key", &"value".to_string(), Duration::MAX)
+            .expect("set");
+        cache.cleanup_expired();
+        assert_eq!(
+            Cache::<&str, String>::get(&cache, &"key").as_deref(),
+            Some("value")
+        );
     }
 }
