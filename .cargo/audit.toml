@@ -1,0 +1,9 @@
+# cargo audit configuration (used by CI `audit` and dev/scripts/release.fish).
+# The gate runs `cargo audit --deny warnings`: vulnerabilities, unsound, yanked and
+# unmaintained advisories all fail, except the entries below.
+[advisories]
+ignore = [
+    # chrono is unmaintained. It is used only internally (aur/comments.rs, news/date.rs).
+    # TEMPORARY: wave 10 of the 0.4.0 plan replaces chrono (D8) and removes this entry.
+    "RUSTSEC-2026-0543",
+]
