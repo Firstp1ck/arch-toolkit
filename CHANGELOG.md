@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CacheWrapper::invalidate` and `CacheWrapper::clear` now return `Err(CacheError::Io)` when a disk file cannot be removed, as their documentation already stated. Removing an entry that does not exist is still `Ok`.
 - AUR operations release the archlinux.org request permit as soon as the HTTP response is read, before parsing comment HTML and before cache writes.
 - `ArchClientBuilder::with_env`/`from_env` log a warning naming the variable when an `ARCH_TOOLKIT_*` value is set but cannot be parsed (or is not valid UTF-8). The value is still ignored, and it is not included in the log.
+- Replaced the unmaintained `chrono` dependency (RUSTSEC-2026-0543) with `jiff` 1.0 for feed date normalization and AUR comment dates. Output is unchanged for all real dates: `normalize_feed_date` returns the same `YYYY-MM-DD` values, and `AurComment::date` keeps its `YYYY-MM-DD HH:MM (<TZ name or UTC±H[:MM]>)` form, still following `/etc/localtime` when `TZ` is invalid. Dates outside jiff's range are no longer parsed: years outside −9999..=9999, and instants after `9999-12-30T22:00:00Z` or before `-9999-01-02T01:59:59Z` on the RFC 2822 feed path and for AUR comment timestamps and local display. Feed dates fall back to the stripped input string, comment timestamps become `None` and the comment date is shown as written. No API change; crates that enable `aur` or `news` no longer pull in `chrono`.
 
 ### Deprecated
 
