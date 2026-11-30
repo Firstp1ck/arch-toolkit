@@ -6,10 +6,10 @@
 //! every unsatisfied spec verbatim and exits 127 when any is unsatisfied, 0 when
 //! all are, and 1 on operational errors. It needs no root and takes no lock.
 
-use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
+use crate::cli_operands::is_option_like;
 use crate::deps::parse::parse_dep_spec;
+use crate::process::ToolCommand;
 use std::collections::{BTreeSet, HashSet};
-use std::process::{Command, Stdio};
 
 /// Maximum number of specs passed to one `pacman -T` invocation.
 const MAX_SPECS_PER_CALL: usize = 128;
@@ -137,15 +137,7 @@ fn chunk_specs(specs: &[String]) -> Vec<&[String]> {
 /// - Missing pacman is logged at debug level, other failures at warn level.
 fn run_chunk(chunk: &[String], asked: &HashSet<String>, unsatisfied: &mut HashSet<String>) -> bool {
     tracing::debug!("Running: pacman -T -- ({} specs)", chunk.len());
-    let output = Command::new("pacman")
-        .args(["-T", END_OF_OPTIONS])
-        .args(chunk)
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+    let output = ToolCommand::pacman().args(["-T"]).operands(chunk).run();
     let output = match output {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

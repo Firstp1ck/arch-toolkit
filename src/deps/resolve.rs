@@ -3,7 +3,7 @@
 //! This module provides functions to resolve dependencies for packages, determine
 //! dependency status, and handle batch operations for efficient dependency resolution.
 
-use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
+use crate::cli_operands::is_option_like;
 use crate::deps::graph::{
     DependencyMetadataProvider, intersect_requirement, resolve_dependency_graph,
 };
@@ -17,13 +17,13 @@ use crate::deps::run_deptest;
 use crate::deps::source::{determine_dependency_source, is_system_package};
 use crate::deps::version::version_satisfies;
 use crate::error::Result;
+use crate::process::ToolCommand;
 use crate::types::dependency::{
     Dependency, DependencyConstraintRange, DependencyGraphConfig, DependencyGraphResolution,
     DependencySource, DependencyStatus, PackageRef, PackageSource, ResolverConfig,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
-use std::process::{Command, Stdio};
 
 /// Type alias for PKGBUILD cache callback function.
 type PkgbuildCacheFn = dyn Fn(&str) -> Option<String> + Send + Sync;
@@ -161,16 +161,10 @@ pub fn batch_fetch_official_deps(names: &[&str]) -> HashMap<String, Vec<String>>
         if operands.is_empty() {
             continue;
         }
-        let mut args = vec!["-Si", END_OF_OPTIONS];
-        args.extend(operands);
-        match Command::new("pacman")
-            .args(&args)
-            .env("LC_ALL", "C")
-            .env("LANG", "C")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
+        match ToolCommand::pacman()
+            .args(["-Si"])
+            .operands(&operands)
+            .run()
         {
             Ok(output) if output.status.success() => {
                 let text = String::from_utf8_lossy(&output.stdout);
@@ -226,12 +220,10 @@ pub fn batch_fetch_official_deps(names: &[&str]) -> HashMap<String, Vec<String>>
 /// Details:
 /// - Uses a simple version check to verify command availability.
 fn is_command_available(cmd: &str) -> bool {
-    Command::new(cmd)
+    ToolCommand::tool(cmd)
         .args(["--version"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+        .discard_stderr()
+        .run()
         .is_ok()
 }
 
@@ -359,14 +351,10 @@ fn resolve_local_package_deps<S: BuildHasher>(
         return Ok(Vec::new());
     }
     tracing::debug!("Running: pacman -Qi {} (local package)", name);
-    let output = Command::new("pacman")
-        .args(["-Qi", END_OF_OPTIONS, name])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let output = ToolCommand::pacman()
+        .args(["-Qi"])
+        .operands([name])
+        .run()
         .map_err(|e| {
             tracing::error!("Failed to execute pacman -Qi {}: {}", name, e);
             crate::error::ArchToolkitError::Parse(format!("pacman -Qi failed: {e}"))
@@ -425,14 +413,10 @@ fn resolve_official_package_deps<S: BuildHasher>(
         )));
     }
     tracing::debug!("Running: pacman -Si {} (repo: {})", name, repo);
-    let output = Command::new("pacman")
-        .args(["-Si", END_OF_OPTIONS, name])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let output = ToolCommand::pacman()
+        .args(["-Si"])
+        .operands([name])
+        .run()
         .map_err(|e| {
             tracing::error!("Failed to execute pacman -Si {}: {}", name, e);
             crate::error::ArchToolkitError::Parse(format!("pacman -Si failed: {e}"))
@@ -491,14 +475,10 @@ fn try_helper_resolution<S: BuildHasher>(
         return None;
     }
     tracing::debug!("Trying {} -Si {} for dependency resolution", helper, name);
-    let output = Command::new(helper)
-        .args(["-Si", END_OF_OPTIONS, name])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let output = ToolCommand::helper(helper)
+        .args(["-Si"])
+        .operands([name])
+        .run()
         .ok()?;
 
     if !output.status.success() {
@@ -800,14 +780,7 @@ fn fetch_package_conflict_specs(name: &str, source: &PackageSource) -> Vec<Strin
             // Handle local packages specially - use pacman -Qi instead of -Si
             if repo == "local" {
                 tracing::debug!("Running: pacman -Qi {} (local package, conflicts)", name);
-                if let Ok(output) = Command::new("pacman")
-                    .args(["-Qi", END_OF_OPTIONS, name])
-                    .env("LC_ALL", "C")
-                    .env("LANG", "C")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()
+                if let Ok(output) = ToolCommand::pacman().args(["-Qi"]).operands([name]).run()
                     && output.status.success()
                 {
                     let text = String::from_utf8_lossy(&output.stdout);
@@ -818,14 +791,7 @@ fn fetch_package_conflict_specs(name: &str, source: &PackageSource) -> Vec<Strin
 
             // Use pacman -Si to get conflicts
             tracing::debug!("Running: pacman -Si {} (conflicts)", name);
-            if let Ok(output) = Command::new("pacman")
-                .args(["-Si", END_OF_OPTIONS, name])
-                .env("LC_ALL", "C")
-                .env("LANG", "C")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
+            if let Ok(output) = ToolCommand::pacman().args(["-Si"]).operands([name]).run()
                 && output.status.success()
             {
                 let text = String::from_utf8_lossy(&output.stdout);
@@ -839,14 +805,10 @@ fn fetch_package_conflict_specs(name: &str, source: &PackageSource) -> Vec<Strin
 
             if has_paru {
                 tracing::debug!("Trying paru -Si {} for conflicts", name);
-                if let Ok(output) = Command::new("paru")
-                    .args(["-Si", END_OF_OPTIONS, name])
-                    .env("LC_ALL", "C")
-                    .env("LANG", "C")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()
+                if let Ok(output) = ToolCommand::helper("paru")
+                    .args(["-Si"])
+                    .operands([name])
+                    .run()
                     && output.status.success()
                 {
                     let text = String::from_utf8_lossy(&output.stdout);
@@ -859,14 +821,10 @@ fn fetch_package_conflict_specs(name: &str, source: &PackageSource) -> Vec<Strin
 
             if has_yay {
                 tracing::debug!("Trying yay -Si {} for conflicts", name);
-                if let Ok(output) = Command::new("yay")
-                    .args(["-Si", END_OF_OPTIONS, name])
-                    .env("LC_ALL", "C")
-                    .env("LANG", "C")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()
+                if let Ok(output) = ToolCommand::helper("yay")
+                    .args(["-Si"])
+                    .operands([name])
+                    .run()
                     && output.status.success()
                 {
                     let text = String::from_utf8_lossy(&output.stdout);
@@ -1855,5 +1813,40 @@ mod tests {
             println!("Found {} dependencies", result.dependencies.len());
             assert!(!result.dependencies.is_empty());
         }
+    }
+
+    /// What: T-AST16-6, `resolve` returns when the AUR helper stalls.
+    ///
+    /// Inputs:
+    /// - Fake `pacman` (empty system), `paru` answering `--version` but sleeping on `-Si`,
+    ///   no `yay`, deadline 300 ms.
+    ///
+    /// Output:
+    /// - `Ok` within 10 s with no dependencies.
+    ///
+    /// Details:
+    /// - Before the runner the call never returned.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_returns_when_helper_stalls() {
+        use crate::test_support::{FakeReply, FakeTools};
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[("-Qq", FakeReply::ok(""))],
+            &FakeReply::fail(1, ""),
+        );
+        tools.script(
+            "paru",
+            r#"[ "$1" = --version ] && { echo paru; exit 0; }; exec sleep 3600"#,
+        );
+        let _path = tools.isolate_path();
+        let _timeout = crate::process::override_timeouts(std::time::Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        let resolution = DependencyResolver::new()
+            .resolve(&[PackageRef::aur("stalled", "1-1")])
+            .expect("resolve");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(resolution.dependencies.is_empty());
     }
 }

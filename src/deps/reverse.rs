@@ -4,15 +4,15 @@
 //! that depend on packages being removed. It uses breadth-first search (BFS) traversal
 //! with `pacman -Qi` queries to build a complete dependency graph.
 
-use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
+use crate::cli_operands::is_option_like;
 use crate::deps::query::get_installed_packages;
 use crate::error::{ArchToolkitError, Result};
+use crate::process::ToolCommand;
 use crate::types::dependency::{
     Dependency, DependencySource, DependencyStatus, PackageRef, ReverseDependencyReport,
     ReverseDependencySummary,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
-use std::process::{Command, Stdio};
 
 /// Reverse dependency analyzer for removal operations.
 ///
@@ -617,14 +617,10 @@ fn fetch_pkg_info(name: &str) -> Result<PkgInfoLookup> {
         return Ok(PkgInfoLookup::NotFound);
     }
     tracing::debug!("Running: pacman -Qi {}", name);
-    let output = Command::new("pacman")
-        .args(["-Qi", END_OF_OPTIONS, name])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let output = ToolCommand::pacman()
+        .args(["-Qi"])
+        .operands([name])
+        .run()
         .map_err(|e| ArchToolkitError::Parse(format!("pacman -Qi {name} failed: {e}")))?;
 
     if !output.status.success() {

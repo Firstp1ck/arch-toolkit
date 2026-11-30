@@ -270,7 +270,9 @@ pub enum IndexError {
         tool: String,
     },
 
-    /// The tool could not be started for another reason (permissions, resource limits).
+    /// The tool could not be started for another reason (permissions, resource limits), or
+    /// was stopped because it exceeded its deadline or output cap; `source.kind()` is
+    /// `std::io::ErrorKind::TimedOut` for a deadline.
     #[error("failed to run `{command}`: {source}")]
     #[non_exhaustive]
     Spawn {

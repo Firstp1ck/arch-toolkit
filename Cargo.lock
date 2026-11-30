@@ -31,6 +31,7 @@ dependencies = [
  "lru",
  "rand 0.9.5",
  "reqwest",
+ "rustix",
  "scraper",
  "serde",
  "serde_json",

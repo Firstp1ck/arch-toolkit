@@ -7,12 +7,12 @@
 //! checks ask `pacman -T`. All functions gracefully degrade when pacman is unavailable,
 //! returning empty sets or None as appropriate.
 
-use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
+use crate::cli_operands::is_option_like;
 use crate::deps::run_deptest;
 use crate::error::{ArchToolkitError, Result};
+use crate::process::ToolCommand;
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
-use std::process::{Command, Stdio};
 
 /// What: Enumerate all currently installed packages on the system.
 ///
@@ -43,14 +43,7 @@ use std::process::{Command, Stdio};
 /// ```
 pub fn get_installed_packages() -> Result<HashSet<String>> {
     tracing::debug!("Running: pacman -Qq");
-    let output = Command::new("pacman")
-        .args(["-Qq"])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+    let output = ToolCommand::pacman().args(["-Qq"]).run();
 
     match output {
         Ok(output) => {
@@ -113,14 +106,7 @@ pub fn get_installed_packages() -> Result<HashSet<String>> {
 /// ```
 pub fn get_upgradable_packages() -> Result<HashSet<String>> {
     tracing::debug!("Running: pacman -Qu");
-    let output = Command::new("pacman")
-        .args(["-Qu"])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+    let output = ToolCommand::pacman().args(["-Qu"]).run();
 
     match output {
         Ok(output) => {
@@ -286,14 +272,10 @@ pub(super) fn query_installed_package(name: &str) -> Result<(String, String)> {
             package: name.to_string(),
         });
     }
-    let output = Command::new("pacman")
-        .args(["-Q", END_OF_OPTIONS, name])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let output = ToolCommand::pacman()
+        .args(["-Q"])
+        .operands([name])
+        .run()
         .map_err(|e| ArchToolkitError::Parse(format!("pacman -Q failed: {e}")))?;
 
     if !output.status.success() {
@@ -393,14 +375,7 @@ fn strip_pkgrel_legacy(version: &str) -> String {
 #[must_use]
 pub fn get_installed_full_versions() -> HashMap<String, String> {
     tracing::debug!("Running: pacman -Q");
-    let output = Command::new("pacman")
-        .args(["-Q"])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+    let output = ToolCommand::pacman().args(["-Q"]).run();
 
     match output {
         Ok(output) if output.status.success() => {
@@ -486,14 +461,7 @@ pub fn get_installed_versions() -> HashMap<String, String> {
 #[must_use]
 pub fn get_foreign_packages() -> HashSet<String> {
     tracing::debug!("Running: pacman -Qqm");
-    let output = Command::new("pacman")
-        .args(["-Qqm"])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+    let output = ToolCommand::pacman().args(["-Qqm"]).run();
 
     match output {
         Ok(output) if output.status.success() => {
@@ -542,14 +510,10 @@ pub fn get_available_full_version(name: &str) -> Option<String> {
         tracing::debug!("Skipping pacman -Si {}: operand starts with '-'", name);
         return None;
     }
-    let output = Command::new("pacman")
-        .args(["-Si", END_OF_OPTIONS, name])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let output = ToolCommand::pacman()
+        .args(["-Si"])
+        .operands([name])
+        .run()
         .ok()?;
 
     if !output.status.success() {

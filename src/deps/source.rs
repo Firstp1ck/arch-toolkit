@@ -3,11 +3,11 @@
 //! This module provides functions to determine where a dependency package comes from
 //! (official repository, AUR, or local) and to identify critical system packages.
 
-use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
+use crate::cli_operands::is_option_like;
+use crate::process::ToolCommand;
 use crate::types::dependency::DependencySource;
 use std::collections::HashSet;
 use std::hash::BuildHasher;
-use std::process::{Command, Stdio};
 
 /// What: Infer the origin repository for a dependency currently under analysis.
 ///
@@ -48,14 +48,11 @@ pub fn determine_dependency_source<S: BuildHasher>(
         }
         // Not installed - check if it exists in official repos first
         // Only default to AUR if it's not found in official repos
-        let output = Command::new("pacman")
-            .args(["-Si", END_OF_OPTIONS, name])
-            .env("LC_ALL", "C")
-            .env("LANG", "C")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output();
+        let output = ToolCommand::pacman()
+            .args(["-Si"])
+            .operands([name])
+            .discard_stderr()
+            .run();
 
         if let Ok(output) = output
             && output.status.success()
@@ -101,16 +98,8 @@ pub fn determine_dependency_source<S: BuildHasher>(
     if is_option_like(name) {
         tracing::debug!("Skipping pacman -Qi {}: operand starts with '-'", name);
     }
-    let output = (!is_option_like(name)).then(|| {
-        Command::new("pacman")
-            .args(["-Qi", END_OF_OPTIONS, name])
-            .env("LC_ALL", "C")
-            .env("LANG", "C")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-    });
+    let output =
+        (!is_option_like(name)).then(|| ToolCommand::pacman().args(["-Qi"]).operands([name]).run());
 
     match output {
         Some(Ok(output)) if output.status.success() => {

@@ -1,9 +1,9 @@
 //! Installed package query functions for the index module.
 
+use crate::process::ToolCommand;
 use std::collections::HashSet;
-use std::process::{Command, Stdio};
 
-use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
+use crate::cli_operands::is_option_like;
 use crate::error::{ArchToolkitError, IndexError, Result};
 
 /// What: Run `pacman <args>` and collect one trimmed, non-empty name per stdout line.
@@ -27,26 +27,18 @@ pub(super) fn query_package_names(
 ) -> std::result::Result<HashSet<String>, IndexError> {
     let command = format!("pacman {}", args.join(" "));
     tracing::debug!("Running: {}", command);
-    let output = Command::new("pacman")
-        .args(args)
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|source| {
-            if source.kind() == std::io::ErrorKind::NotFound {
-                IndexError::ToolMissing {
-                    tool: "pacman".to_string(),
-                }
-            } else {
-                IndexError::Spawn {
-                    command: command.clone(),
-                    source,
-                }
+    let output = ToolCommand::pacman().args(args).run().map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            IndexError::ToolMissing {
+                tool: "pacman".to_string(),
             }
-        })?;
+        } else {
+            IndexError::Spawn {
+                command: command.clone(),
+                source,
+            }
+        }
+    })?;
 
     if !output.status.success() {
         return Err(IndexError::ToolFailed {
@@ -310,14 +302,7 @@ pub fn is_installed(name: &str, cache: Option<&HashSet<String>>) -> bool {
 
     // Query pacman directly if no cache
     tracing::debug!("Running: pacman -Q {}", name);
-    let output = Command::new("pacman")
-        .args(["-Q", END_OF_OPTIONS, name])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+    let output = ToolCommand::pacman().args(["-Q"]).operands([name]).run();
 
     match output {
         Ok(output) => output.status.success(),

@@ -1,10 +1,10 @@
 //! Explicit package query functions for the index module.
 
+use crate::process::ToolCommand;
 use std::collections::HashSet;
-use std::process::{Command, Stdio};
 
 use super::installed::query_package_names;
-use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
+use crate::cli_operands::is_option_like;
 use crate::error::{ArchToolkitError, IndexError, Result};
 use crate::types::index::InstalledPackagesMode;
 
@@ -289,25 +289,17 @@ pub fn is_explicit(
     }
 
     // Query pacman directly if no cache
-    let args: &[&str] = match mode {
-        InstalledPackagesMode::LeafOnly => &["-Qet", END_OF_OPTIONS, name],
-        InstalledPackagesMode::AllExplicit => &["-Qe", END_OF_OPTIONS, name],
+    let flag = match mode {
+        InstalledPackagesMode::LeafOnly => "-Qet",
+        InstalledPackagesMode::AllExplicit => "-Qe",
     };
+    let command = ToolCommand::pacman().args([flag]).operands([name]);
 
-    tracing::debug!("Running: pacman {:?}", args);
-    let output = Command::new("pacman")
-        .args(args)
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
-
-    match output {
+    tracing::debug!("Running: {}", command.display());
+    match command.run() {
         Ok(output) => output.status.success(),
         Err(e) => {
-            tracing::error!("Failed to execute pacman {:?}: {}", args, e);
+            tracing::error!("Failed to execute {}: {}", command.display(), e);
             false
         }
     }

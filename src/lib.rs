@@ -164,6 +164,9 @@ mod http;
 #[cfg(any(feature = "deps", feature = "index"))]
 mod cli_operands;
 
+#[cfg(any(feature = "deps", feature = "index"))]
+mod process;
+
 #[cfg(feature = "deps")]
 pub mod deps;
 

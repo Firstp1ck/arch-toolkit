@@ -1,9 +1,9 @@
 //! Official repository index fetching functions for the index module.
 
+use crate::process::ToolCommand;
 use std::collections::HashSet;
-use std::process::{Command, Stdio};
 
-use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
+use crate::cli_operands::is_option_like;
 use crate::error::{ArchToolkitError, IndexError, Result};
 use crate::types::index::{
     IndexFetchOptions, IndexFetchReport, OfficialIndex, OfficialPackage, RepoFailureKind,
@@ -400,14 +400,7 @@ fn list_repo(repo: &str) -> std::io::Result<RepoListing> {
         return Ok(RepoListing::InvalidName);
     }
     tracing::debug!("Running: pacman -Sl {}", repo);
-    let output = Command::new("pacman")
-        .args(["-Sl", END_OF_OPTIONS, repo])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()?;
+    let output = ToolCommand::pacman().args(["-Sl"]).operands([repo]).run()?;
 
     if !output.status.success() {
         return Ok(RepoListing::Rejected {
