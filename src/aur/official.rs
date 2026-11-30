@@ -288,16 +288,23 @@ fn parse_official_package_detail(
 /// Details:
 /// - Missing non-name fields become empty strings, matching existing index
 ///   model conventions and allowing callers to distinguish absent enrichment.
+/// - `version` is `[epoch:]pkgver-pkgrel` as pacman prints it; see [`epoch_prefix`].
 fn parse_official_package(row: &serde_json::Value) -> Option<OfficialPackage> {
     let name = row.get("pkgname")?.as_str()?.to_string();
     let version = row
         .get("pkgver")
         .and_then(serde_json::Value::as_str)
         .map_or_else(String::new, |pkgver| {
-            row.get("pkgrel")
+            let version = row
+                .get("pkgrel")
                 .and_then(serde_json::Value::as_str)
                 .filter(|pkgrel| !pkgrel.is_empty())
-                .map_or_else(|| pkgver.to_string(), |pkgrel| format!("{pkgver}-{pkgrel}"))
+                .map_or_else(|| pkgver.to_string(), |pkgrel| format!("{pkgver}-{pkgrel}"));
+            if pkgver.is_empty() {
+                version
+            } else {
+                format!("{}{version}", epoch_prefix(row))
+            }
         });
     Some(OfficialPackage {
         name,
@@ -306,6 +313,33 @@ fn parse_official_package(row: &serde_json::Value) -> Option<OfficialPackage> {
         version,
         description: string_field(row, "pkgdesc"),
     })
+}
+
+/// What: Build the `epoch:` prefix of an official package version.
+///
+/// Inputs:
+/// - `row`: Candidate JSON object.
+///
+/// Output:
+/// - `"<epoch>:"` for a positive epoch, otherwise an empty string.
+///
+/// Details:
+/// - Accepts a JSON unsigned integer (the archweb format) or a string of ASCII digits. Zero,
+///   absent, null, negative, fractional and other values add no prefix, matching pacman, which
+///   omits a zero epoch.
+fn epoch_prefix(row: &serde_json::Value) -> String {
+    let epoch = match row.get("epoch") {
+        Some(serde_json::Value::Number(number)) => number.as_u64(),
+        Some(serde_json::Value::String(text))
+            if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            text.parse::<u64>().ok()
+        }
+        _ => None,
+    };
+    epoch
+        .filter(|epoch| *epoch > 0)
+        .map_or_else(String::new, |epoch| format!("{epoch}:"))
 }
 
 /// What: Read an optional JSON string field as an owned string.
@@ -598,9 +632,67 @@ fn bounded_detail(value: &str, maximum_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MetadataFetchLimits, MirrorHealthLimits, detail_request_url, validate_probe_request,
+        MetadataFetchLimits, MirrorHealthLimits, detail_request_url, parse_official_package,
+        validate_probe_request,
     };
     use crate::types::index::OfficialPackage;
+
+    #[test]
+    /// What: SOL-13: the epoch is part of the official package version.
+    ///
+    /// Inputs:
+    /// - JSON rows with numeric, string, zero, absent and invalid epochs, and one without `pkgver`.
+    ///
+    /// Output:
+    /// - `[epoch:]pkgver-pkgrel` as pacman prints it; invalid or zero epochs add no prefix; no
+    ///   `pkgver` gives an empty version.
+    ///
+    /// Details:
+    /// - The archweb API reports `epoch` as a number.
+    fn sol13_epoch_is_part_of_version() {
+        let cases = [
+            (
+                serde_json::json!({"pkgname":"x","pkgver":"1.0","pkgrel":"1","epoch":2}),
+                "2:1.0-1",
+            ),
+            (
+                serde_json::json!({"pkgname":"x","pkgver":"1.0","pkgrel":"1","epoch":"3"}),
+                "3:1.0-1",
+            ),
+            (
+                serde_json::json!({"pkgname":"x","pkgver":"1.0","pkgrel":"1","epoch":0}),
+                "1.0-1",
+            ),
+            (
+                serde_json::json!({"pkgname":"x","pkgver":"1.0","pkgrel":"1"}),
+                "1.0-1",
+            ),
+            (
+                serde_json::json!({"pkgname":"x","pkgver":"1.0","pkgrel":"1","epoch":"abc"}),
+                "1.0-1",
+            ),
+            (
+                serde_json::json!({"pkgname":"x","pkgver":"1.0","pkgrel":"1","epoch":-1}),
+                "1.0-1",
+            ),
+            (
+                serde_json::json!({"pkgname":"x","pkgver":"1.0","pkgrel":"1","epoch":1.5}),
+                "1.0-1",
+            ),
+            (
+                serde_json::json!({"pkgname":"x","pkgver":"1.0","pkgrel":"1","epoch":null}),
+                "1.0-1",
+            ),
+            (
+                serde_json::json!({"pkgname":"x","pkgrel":"1","epoch":2}),
+                "",
+            ),
+        ];
+        for (row, expected) in cases {
+            let package = parse_official_package(&row).expect("row has pkgname");
+            assert_eq!(package.version, expected, "{row}");
+        }
+    }
 
     #[test]
     /// What: Encode official selector values in the caller endpoint query.
