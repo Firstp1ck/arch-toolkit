@@ -394,7 +394,8 @@ struct ArrayLexer<'a> {
 /// - Tells the scanner which character closes the innermost construct.
 ///
 /// Details:
-/// - Single-quoted spans are copied in one step and need no frame.
+/// - Single-quoted, ANSI-C (`$'…'`) and backtick spans are copied in one step and need no
+///   frame.
 #[derive(Clone, Copy)]
 enum ExpansionFrame {
     /// `${…}` or an unquoted `{…}` inside one; closed by `}`.
@@ -516,7 +517,9 @@ impl ArrayLexer<'_> {
     ///
     /// Details:
     /// - Whitespace ends a word, `#` at a word start begins a comment, quotes change state,
-    ///   `\` escapes the next character (and joins lines before a newline).
+    ///   `\` escapes the next character (and joins lines before a newline). `$'…'` and
+    ///   `` `…` `` are copied verbatim with their own escape rules, so `$'it\'s'` does not
+    ///   leave a quote open; such words are dropped later by the name filter.
     fn unquoted(&mut self, character: char) -> bool {
         match character {
             '\'' => {
@@ -530,6 +533,15 @@ impl ArrayLexer<'_> {
             '#' if !self.word_started => self.state = LexState::Comment,
             '\\' => self.unquoted_escape(),
             '$' if self.next_is('{') => self.braced_expansion(),
+            '$' if self.next_is('\'') => {
+                self.push('$');
+                self.push('\'');
+                self.copy_escaped_span('\'');
+            }
+            '`' => {
+                self.push('`');
+                self.copy_escaped_span('`');
+            }
             '(' => {
                 self.depth += 1;
                 self.push('(');
@@ -575,7 +587,8 @@ impl ArrayLexer<'_> {
     /// Details:
     /// - Bash finds the end of `${…}` while honoring quotes, escapes and nested `${…}`/`$(…)`,
     ///   so `${name#'}'}` ends at the last `}`. Quote state inside the expansion stays local
-    ///   and never reaches the enclosing array. An explicit frame stack bounds memory use
+    ///   and never reaches the enclosing array. `$'…'` and `` `…` `` spans follow their own
+    ///   escape rules (see [`Self::copy_escaped_span`]). An explicit frame stack bounds memory use
     ///   without recursion. Nothing is expanded; the `$` filter drops the word later.
     fn braced_expansion(&mut self) {
         self.push('$');
@@ -588,7 +601,8 @@ impl ArrayLexer<'_> {
             self.word.push(character);
             match (frame, character) {
                 (_, '\\') => self.copy_escaped(),
-                (_, '$') => self.open_nested_expansion(&mut frames),
+                (_, '`') => self.copy_escaped_span('`'),
+                (_, '$') => self.open_nested_expansion(frame, &mut frames),
                 (ExpansionFrame::Double, '"')
                 | (ExpansionFrame::Brace, '}')
                 | (ExpansionFrame::Paren, ')') => {
@@ -639,23 +653,55 @@ impl ArrayLexer<'_> {
         }
     }
 
-    /// What: Enter a nested `${…}` or `$(…)` inside an expansion.
+    /// What: Copy a backtick or ANSI-C quoted span verbatim.
     ///
     /// Inputs:
+    /// - `close`: Closing character, `` ` `` or `'`; the opener was already copied.
+    ///
+    /// Output:
+    /// - Appends the span through the first unescaped `close`, or to EOF.
+    ///
+    /// Details:
+    /// - Inside both a legacy `` `…` `` substitution and a `$'…'` string, `\` escapes the next
+    ///   character (so `\'` or `` \` `` does not close the span) and quotes, braces and
+    ///   parentheses are not structural, as in bash's word scanner. Nothing is executed or
+    ///   unescaped.
+    fn copy_escaped_span(&mut self, close: char) {
+        while let Some((_, character)) = self.chars.next() {
+            self.push(character);
+            if character == '\\' {
+                if let Some((_, escaped)) = self.chars.next() {
+                    self.push(escaped);
+                }
+            } else if character == close {
+                return;
+            }
+        }
+    }
+
+    /// What: Enter a nested `${…}`, `$(…)` or `$'…'` inside an expansion.
+    ///
+    /// Inputs:
+    /// - `frame`: Innermost open frame.
     /// - `frames`: Open expansion frames; the `$` was already copied.
     ///
     /// Output:
-    /// - Copies `{` or `(` and pushes the matching frame; otherwise does nothing.
+    /// - Copies `{` or `(` and pushes the matching frame, or copies an ANSI-C span;
+    ///   otherwise does nothing.
     ///
     /// Details:
-    /// - A lone `$` (for example `$name`) has no boundary of its own.
-    fn open_nested_expansion(&mut self, frames: &mut Vec<ExpansionFrame>) {
+    /// - A lone `$` (for example `$name`) has no boundary of its own. Inside a double-quoted
+    ///   frame `$'` is literal, so the `'` is left to the caller.
+    fn open_nested_expansion(&mut self, frame: ExpansionFrame, frames: &mut Vec<ExpansionFrame>) {
         if self.next_is('{') {
             self.word.push('{');
             frames.push(ExpansionFrame::Brace);
         } else if self.next_is('(') {
             self.word.push('(');
             frames.push(ExpansionFrame::Paren);
+        } else if !matches!(frame, ExpansionFrame::Double) && self.next_is('\'') {
+            self.word.push('\'');
+            self.copy_escaped_span('\'');
         }
     }
 
@@ -687,11 +733,16 @@ impl ArrayLexer<'_> {
     ///
     /// Details:
     /// - `\` escapes only `$`, `` ` ``, `"`, `\` and newline, as in bash; `'`, `#`, `(` and
-    ///   `)` are literal.
+    ///   `)` are literal. A `` `…` `` substitution is copied verbatim, so a `"` inside it does
+    ///   not close the quote.
     fn double(&mut self, character: char) {
         match character {
             '"' => self.state = LexState::Unquoted,
             '\\' => self.double_escape(),
+            '`' => {
+                self.push('`');
+                self.copy_escaped_span('`');
+            }
             '\n' => self.fold_line(),
             _ => self.push(character),
         }
@@ -1716,5 +1767,90 @@ conflicts=('pkg1' 'pkg2' 'pkg1' 'pkg3')
     fn optdepends_keep_short_name_and_reject_plain_paren() {
         let (.., optdepends) = parse_pkgbuild_deps("optdepends=('r: R support' 'invalid)')\n");
         assert_eq!(optdepends, owned(&["r: R support"]));
+    }
+
+    /// What: An ANSI-C quoted default with an escaped apostrophe keeps later text intact.
+    ///
+    /// Inputs:
+    /// - `${name:-$'it\'s'}` followed by `zlib`, then `makedepends=(cmake)`.
+    ///
+    /// Output:
+    /// - `zlib` and `cmake` survive (bash/makepkg: glibc, zlib, cmake; bb9bddb: zlib, cmake).
+    ///
+    /// Details:
+    /// - W04-I2-1 regression: inside `$'…'` a `\` escapes the next character, so `\'` does
+    ///   not close the span. Ordinary `'…'` rules are unchanged.
+    #[test]
+    fn expansion_ansi_c_quote_escaped_apostrophe() {
+        assert_expansion_keeps_following_words("${name:-$'it\\'s'}");
+        assert_expansion_keeps_following_words("${name:-$'}\\\\'}");
+    }
+
+    /// What: A backtick substitution inside `${…}` uses legacy backslash rules.
+    ///
+    /// Inputs:
+    /// - `` ${name:-`printf \\"`} `` (two literal backslashes before `"`).
+    ///
+    /// Output:
+    /// - `zlib` and `cmake` survive (bash/makepkg: glibc, zlib, cmake; bb9bddb: zlib, cmake).
+    ///
+    /// Details:
+    /// - W04-I2-2 regression: inside backticks `\` escapes the next character and quotes are
+    ///   not structural, so the `"` does not open a double-quoted span. Nothing is executed.
+    #[test]
+    fn expansion_backtick_escape_rules() {
+        assert_expansion_keeps_following_words("${name:-`printf \\\\\"`}");
+        assert_expansion_keeps_following_words("${name:-`printf '}'`}");
+        assert_expansion_keeps_following_words("${name:-\"`printf }`\"}");
+    }
+
+    /// What: Unterminated expansion forms stop at EOF without losing earlier words.
+    ///
+    /// Inputs:
+    /// - `depends=(glibc ` followed by `${`, `${a:-$'x\'`, `` ${a:-`x\` `` or `${a:-"`.
+    ///
+    /// Output:
+    /// - `[glibc]` for each; the parser returns without panicking or hanging.
+    ///
+    /// Details:
+    /// - The unfinished word runs to EOF and is dropped by the `$` filter.
+    #[test]
+    fn expansion_unterminated_forms_end_at_eof() {
+        for tail in [
+            "${",
+            "${a:-$'x\\'",
+            "${a:-`x\\",
+            "${a:-`x",
+            "${a:-\"",
+            "${a:-$'",
+        ] {
+            let text = format!("depends=(glibc {tail}");
+            let (depends, ..) = parse_pkgbuild_deps(&text);
+            assert_eq!(depends, owned(&["glibc"]), "depends for {tail}");
+            assert_eq!(
+                parse_pkgbuild_conflicts(&format!("conflicts=(glibc {tail}")),
+                owned(&["glibc"]),
+                "conflicts for {tail}"
+            );
+        }
+    }
+
+    /// What: Top-level ANSI-C and backtick words do not leave a quote open.
+    ///
+    /// Inputs:
+    /// - `$'it\'s'`, `` `printf \\"` `` and `` "`printf '\"'`" `` as array elements before
+    ///   `zlib`.
+    ///
+    /// Output:
+    /// - `zlib` and the following `makedepends=(cmake)` survive; the unevaluated word itself
+    ///   is dropped (bash would yield `it's` or `"`).
+    ///
+    /// Details:
+    /// - Same span rules as inside `${…}`; contents are neither unescaped nor executed.
+    #[test]
+    fn top_level_ansi_c_and_backtick_keep_following_words() {
+        assert_expansion_keeps_following_words("$'it\\'s'");
+        assert_expansion_keeps_following_words("`printf \\\\\"`");
+        assert_expansion_keeps_following_words("\"`printf '\\\"'`\"");
     }
 }
