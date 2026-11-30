@@ -1,0 +1,223 @@
+roots: ["cycle-root"]
+nodes: [
+    DependencyGraphNode {
+        name: "cycle-child",
+        pkgbase: Some(
+            "cycle-child",
+        ),
+        version: Some(
+            "1-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "cycle-child",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 1,
+    },
+    DependencyGraphNode {
+        name: "cycle-root",
+        pkgbase: Some(
+            "cycle-root",
+        ),
+        version: Some(
+            "1-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "cycle-root",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 0,
+    },
+    DependencyGraphNode {
+        name: "malformed",
+        pkgbase: None,
+        version: None,
+        provenance: DependencyProvenance {
+            requested_name: "malformed",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Missing,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 1,
+    },
+    DependencyGraphNode {
+        name: "missing",
+        pkgbase: None,
+        version: None,
+        provenance: DependencyProvenance {
+            requested_name: "missing",
+            source: None,
+            provider: None,
+        },
+        status: Missing,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 1,
+    },
+    DependencyGraphNode {
+        name: "network-failure",
+        pkgbase: None,
+        version: None,
+        provenance: DependencyProvenance {
+            requested_name: "network-failure",
+            source: None,
+            provider: None,
+        },
+        status: Missing,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 1,
+    },
+    DependencyGraphNode {
+        name: "shared",
+        pkgbase: Some(
+            "shared",
+        ),
+        version: Some(
+            "1:3-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "shared",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: Some(
+                DependencyVersionBound {
+                    version: "1:3",
+                    inclusive: true,
+                },
+            ),
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 1,
+    },
+]
+edges: [
+    DependencyGraphEdge {
+        from: "cycle-child",
+        to: "cycle-root",
+        requested_name: "cycle-root",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "cycle-child",
+        to: "shared",
+        requested_name: "shared",
+        version_req: "<1:3",
+    },
+    DependencyGraphEdge {
+        from: "cycle-root",
+        to: "cycle-child",
+        requested_name: "cycle-child",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "cycle-root",
+        to: "malformed",
+        requested_name: "malformed",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "cycle-root",
+        to: "missing",
+        requested_name: "missing",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "cycle-root",
+        to: "network-failure",
+        requested_name: "network-failure",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "cycle-root",
+        to: "shared",
+        requested_name: "shared",
+        version_req: ">=1:3",
+    },
+]
+diagnostics: [
+    DependencyGraphDiagnostic {
+        kind: Cycle,
+        package: "cycle-root",
+        related_package: Some(
+            "cycle-child",
+        ),
+        message: "dependency cycle detected; branch expansion stopped",
+    },
+    DependencyGraphDiagnostic {
+        kind: IncompatibleConstraints,
+        package: "shared",
+        related_package: Some(
+            "cycle-child",
+        ),
+        message: "requirement '<1:3' has no compatible intersection",
+    },
+    DependencyGraphDiagnostic {
+        kind: MalformedSrcinfo,
+        package: "malformed",
+        related_package: Some(
+            "cycle-root",
+        ),
+        message: ".SRCINFO does not contain selected package output 'malformed'",
+    },
+    DependencyGraphDiagnostic {
+        kind: MetadataFailure,
+        package: "network-failure",
+        related_package: Some(
+            "cycle-root",
+        ),
+        message: "metadata retrieval failed: network helper failed",
+    },
+    DependencyGraphDiagnostic {
+        kind: MissingMetadata,
+        package: "missing",
+        related_package: Some(
+            "cycle-root",
+        ),
+        message: "metadata unavailable: not indexed",
+    },
+]
+requests: ["cycle-root", "cycle-child", "malformed", "missing", "network-failure", "shared"]

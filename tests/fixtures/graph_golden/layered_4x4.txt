@@ -1,0 +1,727 @@
+roots: ["root"]
+nodes: [
+    DependencyGraphNode {
+        name: "l1n0",
+        pkgbase: Some(
+            "l1n0",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "l1n0",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 1,
+    },
+    DependencyGraphNode {
+        name: "l1n1",
+        pkgbase: Some(
+            "l1n1",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "l1n1",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 1,
+    },
+    DependencyGraphNode {
+        name: "l1n2",
+        pkgbase: Some(
+            "l1n2",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "l1n2",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 1,
+    },
+    DependencyGraphNode {
+        name: "l1n3",
+        pkgbase: Some(
+            "l1n3",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "l1n3",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 1,
+    },
+    DependencyGraphNode {
+        name: "l2n0",
+        pkgbase: Some(
+            "l2n0",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "l2n0",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 2,
+    },
+    DependencyGraphNode {
+        name: "l2n1",
+        pkgbase: Some(
+            "l2n1",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "l2n1",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 2,
+    },
+    DependencyGraphNode {
+        name: "l2n2",
+        pkgbase: Some(
+            "l2n2",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "l2n2",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 2,
+    },
+    DependencyGraphNode {
+        name: "l2n3",
+        pkgbase: Some(
+            "l2n3",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "l2n3",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 2,
+    },
+    DependencyGraphNode {
+        name: "l3n0",
+        pkgbase: Some(
+            "l3n0",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "l3n0",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 3,
+    },
+    DependencyGraphNode {
+        name: "l3n1",
+        pkgbase: Some(
+            "l3n1",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "l3n1",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 3,
+    },
+    DependencyGraphNode {
+        name: "l3n2",
+        pkgbase: Some(
+            "l3n2",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "l3n2",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 3,
+    },
+    DependencyGraphNode {
+        name: "l3n3",
+        pkgbase: Some(
+            "l3n3",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "l3n3",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 3,
+    },
+    DependencyGraphNode {
+        name: "l4n0",
+        pkgbase: Some(
+            "l4n0",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "l4n0",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 4,
+    },
+    DependencyGraphNode {
+        name: "l4n1",
+        pkgbase: Some(
+            "l4n1",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "l4n1",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 4,
+    },
+    DependencyGraphNode {
+        name: "l4n2",
+        pkgbase: Some(
+            "l4n2",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "l4n2",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 4,
+    },
+    DependencyGraphNode {
+        name: "l4n3",
+        pkgbase: Some(
+            "l4n3",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "l4n3",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 4,
+    },
+    DependencyGraphNode {
+        name: "root",
+        pkgbase: Some(
+            "root",
+        ),
+        version: Some(
+            "1.0-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "root",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 0,
+    },
+]
+edges: [
+    DependencyGraphEdge {
+        from: "l1n0",
+        to: "l2n0",
+        requested_name: "l2n0",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l1n0",
+        to: "l2n1",
+        requested_name: "l2n1",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l1n0",
+        to: "l2n2",
+        requested_name: "l2n2",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l1n0",
+        to: "l2n3",
+        requested_name: "l2n3",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l1n1",
+        to: "l2n0",
+        requested_name: "l2n0",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l1n1",
+        to: "l2n1",
+        requested_name: "l2n1",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l1n1",
+        to: "l2n2",
+        requested_name: "l2n2",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l1n1",
+        to: "l2n3",
+        requested_name: "l2n3",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l1n2",
+        to: "l2n0",
+        requested_name: "l2n0",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l1n2",
+        to: "l2n1",
+        requested_name: "l2n1",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l1n2",
+        to: "l2n2",
+        requested_name: "l2n2",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l1n2",
+        to: "l2n3",
+        requested_name: "l2n3",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l1n3",
+        to: "l2n0",
+        requested_name: "l2n0",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l1n3",
+        to: "l2n1",
+        requested_name: "l2n1",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l1n3",
+        to: "l2n2",
+        requested_name: "l2n2",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l1n3",
+        to: "l2n3",
+        requested_name: "l2n3",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l2n0",
+        to: "l3n0",
+        requested_name: "l3n0",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l2n0",
+        to: "l3n1",
+        requested_name: "l3n1",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l2n0",
+        to: "l3n2",
+        requested_name: "l3n2",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l2n0",
+        to: "l3n3",
+        requested_name: "l3n3",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l2n1",
+        to: "l3n0",
+        requested_name: "l3n0",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l2n1",
+        to: "l3n1",
+        requested_name: "l3n1",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l2n1",
+        to: "l3n2",
+        requested_name: "l3n2",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l2n1",
+        to: "l3n3",
+        requested_name: "l3n3",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l2n2",
+        to: "l3n0",
+        requested_name: "l3n0",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l2n2",
+        to: "l3n1",
+        requested_name: "l3n1",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l2n2",
+        to: "l3n2",
+        requested_name: "l3n2",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l2n2",
+        to: "l3n3",
+        requested_name: "l3n3",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l2n3",
+        to: "l3n0",
+        requested_name: "l3n0",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l2n3",
+        to: "l3n1",
+        requested_name: "l3n1",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l2n3",
+        to: "l3n2",
+        requested_name: "l3n2",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l2n3",
+        to: "l3n3",
+        requested_name: "l3n3",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l3n0",
+        to: "l4n0",
+        requested_name: "l4n0",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l3n0",
+        to: "l4n1",
+        requested_name: "l4n1",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l3n0",
+        to: "l4n2",
+        requested_name: "l4n2",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l3n0",
+        to: "l4n3",
+        requested_name: "l4n3",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l3n1",
+        to: "l4n0",
+        requested_name: "l4n0",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l3n1",
+        to: "l4n1",
+        requested_name: "l4n1",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l3n1",
+        to: "l4n2",
+        requested_name: "l4n2",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l3n1",
+        to: "l4n3",
+        requested_name: "l4n3",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l3n2",
+        to: "l4n0",
+        requested_name: "l4n0",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l3n2",
+        to: "l4n1",
+        requested_name: "l4n1",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l3n2",
+        to: "l4n2",
+        requested_name: "l4n2",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l3n2",
+        to: "l4n3",
+        requested_name: "l4n3",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l3n3",
+        to: "l4n0",
+        requested_name: "l4n0",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l3n3",
+        to: "l4n1",
+        requested_name: "l4n1",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l3n3",
+        to: "l4n2",
+        requested_name: "l4n2",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "l3n3",
+        to: "l4n3",
+        requested_name: "l4n3",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "root",
+        to: "l1n0",
+        requested_name: "l1n0",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "root",
+        to: "l1n1",
+        requested_name: "l1n1",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "root",
+        to: "l1n2",
+        requested_name: "l1n2",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "root",
+        to: "l1n3",
+        requested_name: "l1n3",
+        version_req: "",
+    },
+]
+diagnostics: []
+requests: ["root", "l1n0", "l1n1", "l1n2", "l1n3", "l2n0", "l2n1", "l2n2", "l2n3", "l3n0", "l3n1", "l3n2", "l3n3", "l4n0", "l4n1", "l4n2", "l4n3"]

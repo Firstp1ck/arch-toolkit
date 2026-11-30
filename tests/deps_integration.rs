@@ -150,6 +150,179 @@ impl DependencyMetadataProvider for FixtureMetadataProvider {
     }
 }
 
+/// What: Outcomes of the transitive/provider/cache fixture.
+///
+/// Inputs:
+/// - None.
+///
+/// Output:
+/// - Outcomes by requested name.
+///
+/// Details:
+/// - Shared by the fixture test and the wave 5 determinism golden.
+fn transitive_outcomes() -> BTreeMap<String, FixtureMetadataOutcome> {
+    BTreeMap::from([
+        (
+            "aur-root".to_string(),
+            FixtureMetadataOutcome::Found {
+                package_name: "aur-root".to_string(),
+                source: DependencySource::Aur,
+                srcinfo: "pkgbase = aur-root\npkgname = aur-root\npkgver = 1\npkgrel = 1\ndepends = shared>=1:2.0-3\ndepends = virtual-lib>=1\n".to_string(),
+            },
+        ),
+        (
+            "other-root".to_string(),
+            FixtureMetadataOutcome::Found {
+                package_name: "other-root".to_string(),
+                source: DependencySource::Aur,
+                srcinfo: "pkgbase = other-root\npkgname = other-root\npkgver = 1\npkgrel = 1\ndepends = shared<=1:3.0-1\n".to_string(),
+            },
+        ),
+        (
+            "shared".to_string(),
+            FixtureMetadataOutcome::Found {
+                package_name: "shared".to_string(),
+                source: DependencySource::Aur,
+                srcinfo: "pkgbase = shared\npkgname = shared\npkgver = 1:2.5\npkgrel = 4\ndepends = leaf\n".to_string(),
+            },
+        ),
+        (
+            "virtual-lib".to_string(),
+            FixtureMetadataOutcome::Found {
+                package_name: "real-provider".to_string(),
+                source: DependencySource::Official {
+                    repo: "extra".to_string(),
+                },
+                srcinfo: "pkgbase = real-provider\npkgname = real-provider\npkgver = 1\npkgrel = 1\nprovides = virtual-lib=1\n".to_string(),
+            },
+        ),
+        (
+            "leaf".to_string(),
+            FixtureMetadataOutcome::Found {
+                package_name: "leaf".to_string(),
+                source: DependencySource::Aur,
+                srcinfo: "pkgbase = leaf\npkgname = leaf\npkgver = 1\npkgrel = 1\n".to_string(),
+            },
+        ),
+    ])
+}
+
+/// What: Outcomes of the diagnostics fixture (cycle, missing, malformed, failure, incompatible).
+///
+/// Inputs:
+/// - None.
+///
+/// Output:
+/// - Outcomes by requested name.
+///
+/// Details:
+/// - Shared by the fixture test and the wave 5 determinism golden.
+fn diagnostics_outcomes() -> BTreeMap<String, FixtureMetadataOutcome> {
+    BTreeMap::from([
+        (
+            "cycle-root".to_string(),
+            FixtureMetadataOutcome::Found {
+                package_name: "cycle-root".to_string(),
+                source: DependencySource::Aur,
+                srcinfo: "pkgbase = cycle-root\npkgname = cycle-root\npkgver = 1\npkgrel = 1\ndepends = cycle-child\ndepends = shared>=1:3\ndepends = missing\ndepends = malformed\ndepends = network-failure\n".to_string(),
+            },
+        ),
+        (
+            "cycle-child".to_string(),
+            FixtureMetadataOutcome::Found {
+                package_name: "cycle-child".to_string(),
+                source: DependencySource::Aur,
+                srcinfo: "pkgbase = cycle-child\npkgname = cycle-child\npkgver = 1\npkgrel = 1\ndepends = cycle-root\ndepends = shared<1:3\n".to_string(),
+            },
+        ),
+        (
+            "shared".to_string(),
+            FixtureMetadataOutcome::Found {
+                package_name: "shared".to_string(),
+                source: DependencySource::Aur,
+                srcinfo: "pkgbase = shared\npkgname = shared\npkgver = 1:3\npkgrel = 1\n".to_string(),
+            },
+        ),
+        (
+            "missing".to_string(),
+            FixtureMetadataOutcome::Missing {
+                reason: "not indexed".to_string(),
+            },
+        ),
+        (
+            "malformed".to_string(),
+            FixtureMetadataOutcome::Found {
+                package_name: "malformed".to_string(),
+                source: DependencySource::Aur,
+                srcinfo: "pkgbase = malformed\npkgver = 1\n".to_string(),
+            },
+        ),
+        (
+            "network-failure".to_string(),
+            FixtureMetadataOutcome::Failure {
+                message: "network helper failed".to_string(),
+            },
+        ),
+    ])
+}
+
+/// What: Outcomes of the split-package/conflict fixture.
+///
+/// Inputs:
+/// - None.
+///
+/// Output:
+/// - Outcomes by requested name.
+///
+/// Details:
+/// - Shared by the fixture test and the wave 5 determinism golden.
+fn split_outcomes() -> BTreeMap<String, FixtureMetadataOutcome> {
+    BTreeMap::from([
+        (
+            "root".to_string(),
+            FixtureMetadataOutcome::Found {
+                package_name: "root".to_string(),
+                source: DependencySource::Aur,
+                srcinfo: "pkgbase = root\npkgname = root\npkgver = 1\npkgrel = 1\nconflicts = conflict-target\ndepends = split-output\ndepends = conflict-target\n".to_string(),
+            },
+        ),
+        (
+            "split-output".to_string(),
+            FixtureMetadataOutcome::Found {
+                package_name: "split-output".to_string(),
+                source: DependencySource::Aur,
+                srcinfo: "pkgbase = split-base\ndepends = base-shared\npkgname = split-other\ndepends = other-only\npkgname = split-output\ndepends = output-only\npkgver = 1\npkgrel = 1\n".to_string(),
+            },
+        ),
+        (
+            "conflict-target".to_string(),
+            FixtureMetadataOutcome::Found {
+                package_name: "conflict-target".to_string(),
+                source: DependencySource::Local,
+                srcinfo: "pkgbase = conflict-target\npkgname = conflict-target\npkgver = 1\npkgrel = 1\n".to_string(),
+            },
+        ),
+        (
+            "base-shared".to_string(),
+            FixtureMetadataOutcome::Found {
+                package_name: "base-shared".to_string(),
+                source: DependencySource::Official {
+                    repo: "core".to_string(),
+                },
+                srcinfo: "pkgbase = base-shared\npkgname = base-shared\npkgver = 1\npkgrel = 1\n".to_string(),
+            },
+        ),
+        (
+            "output-only".to_string(),
+            FixtureMetadataOutcome::Found {
+                package_name: "output-only".to_string(),
+                source: DependencySource::Aur,
+                srcinfo: "pkgbase = output-only\npkgname = output-only\npkgver = 1\npkgrel = 1\n".to_string(),
+            },
+        ),
+    ])
+}
+
 /// Test that dependency resolver handles empty input gracefully.
 #[test]
 fn test_dependency_resolver_empty() -> Result<()> {
@@ -247,50 +420,7 @@ fn test_dependency_resolver_with_config() -> Result<()> {
 /// Test graph resolution with direct, transitive, duplicate, and provided dependencies.
 #[test]
 fn test_graph_resolver_fixture_transitive_provider_and_cache() -> Result<()> {
-    let outcomes = BTreeMap::from([
-        (
-            "aur-root".to_string(),
-            FixtureMetadataOutcome::Found {
-                package_name: "aur-root".to_string(),
-                source: DependencySource::Aur,
-                srcinfo: "pkgbase = aur-root\npkgname = aur-root\npkgver = 1\npkgrel = 1\ndepends = shared>=1:2.0-3\ndepends = virtual-lib>=1\n".to_string(),
-            },
-        ),
-        (
-            "other-root".to_string(),
-            FixtureMetadataOutcome::Found {
-                package_name: "other-root".to_string(),
-                source: DependencySource::Aur,
-                srcinfo: "pkgbase = other-root\npkgname = other-root\npkgver = 1\npkgrel = 1\ndepends = shared<=1:3.0-1\n".to_string(),
-            },
-        ),
-        (
-            "shared".to_string(),
-            FixtureMetadataOutcome::Found {
-                package_name: "shared".to_string(),
-                source: DependencySource::Aur,
-                srcinfo: "pkgbase = shared\npkgname = shared\npkgver = 1:2.5\npkgrel = 4\ndepends = leaf\n".to_string(),
-            },
-        ),
-        (
-            "virtual-lib".to_string(),
-            FixtureMetadataOutcome::Found {
-                package_name: "real-provider".to_string(),
-                source: DependencySource::Official {
-                    repo: "extra".to_string(),
-                },
-                srcinfo: "pkgbase = real-provider\npkgname = real-provider\npkgver = 1\npkgrel = 1\nprovides = virtual-lib=1\n".to_string(),
-            },
-        ),
-        (
-            "leaf".to_string(),
-            FixtureMetadataOutcome::Found {
-                package_name: "leaf".to_string(),
-                source: DependencySource::Aur,
-                srcinfo: "pkgbase = leaf\npkgname = leaf\npkgver = 1\npkgrel = 1\n".to_string(),
-            },
-        ),
-    ]);
+    let outcomes = transitive_outcomes();
     let provider = FixtureMetadataProvider::new(outcomes);
     let resolver = DependencyResolver::new();
     let roots = vec![
@@ -336,52 +466,7 @@ fn test_graph_resolver_fixture_transitive_provider_and_cache() -> Result<()> {
 /// Test structured fixture diagnostics for malformed, missing, failed, cyclic, and incompatible metadata.
 #[test]
 fn test_graph_resolver_fixture_diagnostics_and_bounds() -> Result<()> {
-    let outcomes = BTreeMap::from([
-        (
-            "cycle-root".to_string(),
-            FixtureMetadataOutcome::Found {
-                package_name: "cycle-root".to_string(),
-                source: DependencySource::Aur,
-                srcinfo: "pkgbase = cycle-root\npkgname = cycle-root\npkgver = 1\npkgrel = 1\ndepends = cycle-child\ndepends = shared>=1:3\ndepends = missing\ndepends = malformed\ndepends = network-failure\n".to_string(),
-            },
-        ),
-        (
-            "cycle-child".to_string(),
-            FixtureMetadataOutcome::Found {
-                package_name: "cycle-child".to_string(),
-                source: DependencySource::Aur,
-                srcinfo: "pkgbase = cycle-child\npkgname = cycle-child\npkgver = 1\npkgrel = 1\ndepends = cycle-root\ndepends = shared<1:3\n".to_string(),
-            },
-        ),
-        (
-            "shared".to_string(),
-            FixtureMetadataOutcome::Found {
-                package_name: "shared".to_string(),
-                source: DependencySource::Aur,
-                srcinfo: "pkgbase = shared\npkgname = shared\npkgver = 1:3\npkgrel = 1\n".to_string(),
-            },
-        ),
-        (
-            "missing".to_string(),
-            FixtureMetadataOutcome::Missing {
-                reason: "not indexed".to_string(),
-            },
-        ),
-        (
-            "malformed".to_string(),
-            FixtureMetadataOutcome::Found {
-                package_name: "malformed".to_string(),
-                source: DependencySource::Aur,
-                srcinfo: "pkgbase = malformed\npkgver = 1\n".to_string(),
-            },
-        ),
-        (
-            "network-failure".to_string(),
-            FixtureMetadataOutcome::Failure {
-                message: "network helper failed".to_string(),
-            },
-        ),
-    ]);
+    let outcomes = diagnostics_outcomes();
     let provider = FixtureMetadataProvider::new(outcomes);
     let graph = DependencyResolver::new().resolve_graph(
         &[PackageRef::aur("cycle-root", "1")],
@@ -410,50 +495,7 @@ fn test_graph_resolver_fixture_diagnostics_and_bounds() -> Result<()> {
 /// Test split-package selection, conflicts, and graph safety bounds through public fixtures.
 #[test]
 fn test_graph_resolver_fixture_split_conflicts_and_limits() -> Result<()> {
-    let outcomes = BTreeMap::from([
-        (
-            "root".to_string(),
-            FixtureMetadataOutcome::Found {
-                package_name: "root".to_string(),
-                source: DependencySource::Aur,
-                srcinfo: "pkgbase = root\npkgname = root\npkgver = 1\npkgrel = 1\nconflicts = conflict-target\ndepends = split-output\ndepends = conflict-target\n".to_string(),
-            },
-        ),
-        (
-            "split-output".to_string(),
-            FixtureMetadataOutcome::Found {
-                package_name: "split-output".to_string(),
-                source: DependencySource::Aur,
-                srcinfo: "pkgbase = split-base\ndepends = base-shared\npkgname = split-other\ndepends = other-only\npkgname = split-output\ndepends = output-only\npkgver = 1\npkgrel = 1\n".to_string(),
-            },
-        ),
-        (
-            "conflict-target".to_string(),
-            FixtureMetadataOutcome::Found {
-                package_name: "conflict-target".to_string(),
-                source: DependencySource::Local,
-                srcinfo: "pkgbase = conflict-target\npkgname = conflict-target\npkgver = 1\npkgrel = 1\n".to_string(),
-            },
-        ),
-        (
-            "base-shared".to_string(),
-            FixtureMetadataOutcome::Found {
-                package_name: "base-shared".to_string(),
-                source: DependencySource::Official {
-                    repo: "core".to_string(),
-                },
-                srcinfo: "pkgbase = base-shared\npkgname = base-shared\npkgver = 1\npkgrel = 1\n".to_string(),
-            },
-        ),
-        (
-            "output-only".to_string(),
-            FixtureMetadataOutcome::Found {
-                package_name: "output-only".to_string(),
-                source: DependencySource::Aur,
-                srcinfo: "pkgbase = output-only\npkgname = output-only\npkgver = 1\npkgrel = 1\n".to_string(),
-            },
-        ),
-    ]);
+    let outcomes = split_outcomes();
     let provider = FixtureMetadataProvider::new(outcomes);
     let resolver = DependencyResolver::new();
     let roots = [PackageRef::aur("root", "1")];
@@ -2149,5 +2191,521 @@ exit 1
                 &label,
             );
         }
+    }
+}
+
+/// Wave 5 graph admission (AST-06) and determinism goldens.
+mod graph_bounds_tests {
+    use super::{
+        DependencyGraphConfig, DependencyGraphDiagnosticKind, DependencyMetadata,
+        DependencyMetadataProvider, DependencyMetadataResponse, DependencyResolver,
+        DependencySource, Duration, FixtureMetadataProvider, Mutex, PackageRef, Result,
+        diagnostics_outcomes, split_outcomes, transitive_outcomes,
+    };
+    use arch_toolkit::types::dependency::DependencyGraphResolution;
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    /// Requested name -> `(selected package, .SRCINFO)`; `None` is missing metadata.
+    type MakeMetadata = Box<dyn Fn(&str) -> Option<(String, String)> + Send + Sync>;
+
+    /// Generates metadata on demand and logs every provider batch.
+    struct GenProvider {
+        /// Metadata generator.
+        make: MakeMetadata,
+        /// Provider batches in call order.
+        batches: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl GenProvider {
+        /// What: Provider from a generator function.
+        ///
+        /// Inputs:
+        /// - `make`: Requested name to `(selected package, .SRCINFO)`.
+        ///
+        /// Output:
+        /// - Provider with an empty batch log.
+        ///
+        /// Details:
+        /// - None.
+        fn new(make: impl Fn(&str) -> Option<(String, String)> + Send + Sync + 'static) -> Self {
+            Self {
+                make: Box::new(make),
+                batches: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// What: Provider batches in call order.
+        ///
+        /// Inputs:
+        /// - None.
+        ///
+        /// Output:
+        /// - Logged batches.
+        ///
+        /// Details:
+        /// - A poisoned mutex yields an empty log.
+        fn batches(&self) -> Vec<Vec<String>> {
+            self.batches
+                .lock()
+                .map_or_else(|_| Vec::new(), |b| b.clone())
+        }
+
+        /// What: Every requested name in request order.
+        ///
+        /// Inputs:
+        /// - None.
+        ///
+        /// Output:
+        /// - Flattened batch log.
+        ///
+        /// Details:
+        /// - None.
+        fn requests(&self) -> Vec<String> {
+            self.batches().concat()
+        }
+    }
+
+    impl DependencyMetadataProvider for GenProvider {
+        fn fetch_metadata(
+            &self,
+            requested_names: &[String],
+            _timeout: Duration,
+        ) -> Vec<DependencyMetadataResponse> {
+            if let Ok(mut batches) = self.batches.lock() {
+                batches.push(requested_names.to_vec());
+            }
+            requested_names
+                .iter()
+                .map(|name| match (self.make)(name) {
+                    Some((package, srcinfo)) => DependencyMetadataResponse::Found(
+                        DependencyMetadata::new(name, &package, DependencySource::Aur, srcinfo),
+                    ),
+                    None => DependencyMetadataResponse::Missing {
+                        requested_name: name.clone(),
+                        reason: "none".to_string(),
+                    },
+                })
+                .collect()
+        }
+    }
+
+    /// What: Minimal `.SRCINFO` for one package.
+    ///
+    /// Inputs:
+    /// - `name`: Package name.
+    /// - `deps`: Dependency names.
+    /// - `provides`: Provided names.
+    ///
+    /// Output:
+    /// - `.SRCINFO` text.
+    ///
+    /// Details:
+    /// - None.
+    fn srcinfo(name: &str, deps: &[&str], provides: &[&str]) -> String {
+        use std::fmt::Write as _;
+        let mut text = format!("pkgbase = {name}\n\tpkgver = 1.0\n\tpkgrel = 1\n");
+        for dep in deps {
+            let _ = writeln!(text, "\tdepends = {dep}");
+        }
+        for provide in provides {
+            let _ = writeln!(text, "\tprovides = {provide}");
+        }
+        let _ = writeln!(text, "pkgname = {name}");
+        text
+    }
+
+    /// What: AUR roots by name.
+    ///
+    /// Inputs:
+    /// - `names`: Root names.
+    ///
+    /// Output:
+    /// - `PackageRef`s.
+    ///
+    /// Details:
+    /// - None.
+    fn roots(names: &[&str]) -> Vec<PackageRef> {
+        names.iter().map(|n| PackageRef::aur(*n, "1")).collect()
+    }
+
+    /// What: Config with the given node and concurrency bounds.
+    ///
+    /// Inputs:
+    /// - `max_nodes`, `max_concurrency`: Bounds.
+    ///
+    /// Output:
+    /// - Config with default depth and timeout.
+    ///
+    /// Details:
+    /// - None.
+    fn config(max_nodes: usize, max_concurrency: usize) -> DependencyGraphConfig {
+        DependencyGraphConfig {
+            max_nodes,
+            max_concurrency,
+            ..DependencyGraphConfig::default()
+        }
+    }
+
+    /// What: Count `NodeLimit` diagnostics and list their packages.
+    ///
+    /// Inputs:
+    /// - `graph`: Resolution.
+    ///
+    /// Output:
+    /// - Packages of `NodeLimit` diagnostics, in diagnostic order.
+    ///
+    /// Details:
+    /// - None.
+    fn node_limits(graph: &DependencyGraphResolution) -> Vec<String> {
+        graph
+            .diagnostics
+            .iter()
+            .filter(|d| d.kind == DependencyGraphDiagnosticKind::NodeLimit)
+            .map(|d| d.package.clone())
+            .collect()
+    }
+
+    /// What: Node names of a resolution.
+    ///
+    /// Inputs:
+    /// - `graph`: Resolution.
+    ///
+    /// Output:
+    /// - Sorted node names.
+    ///
+    /// Details:
+    /// - None.
+    fn node_names(graph: &DependencyGraphResolution) -> Vec<String> {
+        graph.nodes.iter().map(|n| n.name.clone()).collect()
+    }
+
+    /// What: Root with 100 leaf dependencies `dep000`..`dep099`.
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - Provider.
+    ///
+    /// Details:
+    /// - Repro of AST-06.
+    fn wide_root() -> GenProvider {
+        GenProvider::new(|name| {
+            let deps: Vec<String> = if name == "root" {
+                (0..100).map(|i| format!("dep{i:03}")).collect()
+            } else {
+                Vec::new()
+            };
+            let refs: Vec<&str> = deps.iter().map(String::as_str).collect();
+            Some((name.to_string(), srcinfo(name, &refs, &[])))
+        })
+    }
+
+    /// What: T-AST06-1, `max_nodes 1` fetches only the root.
+    ///
+    /// Inputs:
+    /// - Root with 100 dependencies, `max_nodes 1`.
+    ///
+    /// Output:
+    /// - One provider request, one node, 100 `NodeLimit` diagnostics `dep000`..`dep099`.
+    ///
+    /// Details:
+    /// - Before AST-06: 101 requests.
+    #[test]
+    fn ast06_node_limit_bounds_fetches() -> Result<()> {
+        let provider = wide_root();
+        let graph =
+            DependencyResolver::new().resolve_graph(&roots(&["root"]), &provider, config(1, 1))?;
+        assert_eq!(provider.requests(), vec!["root".to_string()]);
+        assert_eq!(graph.nodes.len(), 1);
+        let expected: Vec<String> = (0..100).map(|i| format!("dep{i:03}")).collect();
+        assert_eq!(node_limits(&graph), expected);
+        Ok(())
+    }
+
+    /// What: T-AST06-2, fetches stay within `max_nodes` with lookahead.
+    ///
+    /// Inputs:
+    /// - Root with 100 dependencies, `max_nodes 10`, `max_concurrency 4`.
+    ///
+    /// Output:
+    /// - At most 10 requests, 10 nodes, 91 `NodeLimit` diagnostics.
+    ///
+    /// Details:
+    /// - Before AST-06 every dependency was fetched.
+    #[test]
+    fn ast06_lookahead_respects_remaining_capacity() -> Result<()> {
+        let provider = wide_root();
+        let graph =
+            DependencyResolver::new().resolve_graph(&roots(&["root"]), &provider, config(10, 4))?;
+        assert!(provider.requests().len() <= 10, "{:?}", provider.batches());
+        assert_eq!(graph.nodes.len(), 10);
+        assert_eq!(node_limits(&graph).len(), 91);
+        Ok(())
+    }
+
+    /// What: Multi-root graph `a..e`, `a -> z`, `e -> y`, optionally `b` providing `z`.
+    ///
+    /// Inputs:
+    /// - `b_provides_z`: Map request `z` to the existing node `b`.
+    ///
+    /// Output:
+    /// - Provider.
+    ///
+    /// Details:
+    /// - None.
+    fn multi_root(b_provides_z: bool) -> GenProvider {
+        GenProvider::new(move |name| match name {
+            "a" => Some(("a".into(), srcinfo("a", &["z"], &[]))),
+            "e" => Some(("e".into(), srcinfo("e", &["y"], &[]))),
+            "b" | "z" if b_provides_z => Some(("b".into(), srcinfo("b", &[], &["z"]))),
+            other => Some((other.into(), srcinfo(other, &[], &[]))),
+        })
+    }
+
+    /// What: T-AST06-4, admission order at the limit matches 0.3.0.
+    ///
+    /// Inputs:
+    /// - Roots `a..e`, `a -> z`, `e -> y`; `max_nodes 6`, `max_concurrency 4`.
+    ///
+    /// Output:
+    /// - Batches `[a,b,c,d]`, `[e,z]`, `[y]`; nodes `{a,b,c,d,e,y}`; one `NodeLimit` for `z`.
+    ///
+    /// Details:
+    /// - Expected values from the 0.3.0 processing order (`y` sorts before `z`); the node set
+    ///   was pinned on the pre-change tree.
+    #[test]
+    fn node_limit_multi_root_keeps_admission_order() -> Result<()> {
+        let provider = multi_root(false);
+        let graph = DependencyResolver::new().resolve_graph(
+            &roots(&["a", "b", "c", "d", "e"]),
+            &provider,
+            config(6, 4),
+        )?;
+        let batch = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            provider.batches(),
+            vec![
+                batch(&["a", "b", "c", "d"]),
+                batch(&["e", "z"]),
+                batch(&["y"])
+            ]
+        );
+        assert_eq!(node_names(&graph), batch(&["a", "b", "c", "d", "e", "y"]));
+        assert_eq!(node_limits(&graph), vec!["z".to_string()]);
+        Ok(())
+    }
+
+    /// What: T-AST06-5, a request that maps to an existing node is not rejected.
+    ///
+    /// Inputs:
+    /// - Same graph, but request `z` resolves to the provider node `b`.
+    ///
+    /// Output:
+    /// - `y` admitted, 6 nodes, no `NodeLimit`, 7 requests.
+    ///
+    /// Details:
+    /// - Guards against reservation designs that reject valid work.
+    #[test]
+    fn node_limit_reservation_does_not_reject_valid_work() -> Result<()> {
+        let provider = multi_root(true);
+        let graph = DependencyResolver::new().resolve_graph(
+            &roots(&["a", "b", "c", "d", "e"]),
+            &provider,
+            config(6, 4),
+        )?;
+        assert_eq!(
+            node_names(&graph),
+            vec!["a", "b", "c", "d", "e", "y"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(node_limits(&graph), Vec::<String>::new());
+        assert_eq!(provider.requests().len(), 7);
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|e| e.from == "a" && e.to == "b" && e.requested_name == "z")
+        );
+        Ok(())
+    }
+
+    /// What: T-AST06-6, wide multi-root graph stays within `max_nodes + max_concurrency - 1`.
+    ///
+    /// Inputs:
+    /// - `a -> z1,z2,z3`, `e -> y1,y2,y3`; `max_nodes 8`, `max_concurrency 4`.
+    ///
+    /// Output:
+    /// - At most 11 requests, 8 nodes, admitted set equal to the pre-change run.
+    ///
+    /// Details:
+    /// - Pre-change admitted set (captured on the wave 4 tree): `a b c d e y1 y2 y3`.
+    #[test]
+    fn node_limit_wide_multi_root_bound() -> Result<()> {
+        let provider = GenProvider::new(|name| match name {
+            "a" => Some(("a".into(), srcinfo("a", &["z1", "z2", "z3"], &[]))),
+            "e" => Some(("e".into(), srcinfo("e", &["y1", "y2", "y3"], &[]))),
+            other => Some((other.into(), srcinfo(other, &[], &[]))),
+        });
+        let graph = DependencyResolver::new().resolve_graph(
+            &roots(&["a", "b", "c", "d", "e"]),
+            &provider,
+            config(8, 4),
+        )?;
+        assert!(provider.requests().len() <= 11, "{:?}", provider.batches());
+        assert_eq!(
+            node_names(&graph),
+            ["a", "b", "c", "d", "e", "y1", "y2", "y3"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    /// What: Layered DAG provider (`root -> l1n*`, `l1nI -> l2n*`, ...).
+    ///
+    /// Inputs:
+    /// - `width`, `layers`: Shape.
+    ///
+    /// Output:
+    /// - Provider.
+    ///
+    /// Details:
+    /// - The finder repro `layered_provider`.
+    fn layered(width: usize, layers: usize) -> GenProvider {
+        GenProvider::new(move |name| {
+            let next = if name == "root" {
+                Some(1)
+            } else {
+                name.strip_prefix('l')
+                    .and_then(|rest| rest.split_once('n'))
+                    .and_then(|(layer, _)| layer.parse::<usize>().ok())
+                    .map(|layer| layer + 1)
+            };
+            let deps: Vec<String> = match next {
+                Some(layer) if layer <= layers => {
+                    (0..width).map(|i| format!("l{layer}n{i}")).collect()
+                }
+                _ => Vec::new(),
+            };
+            let refs: Vec<&str> = deps.iter().map(String::as_str).collect();
+            Some((name.to_string(), srcinfo(name, &refs, &[])))
+        })
+    }
+
+    /// What: Render nodes, edges, diagnostics and requests for a golden comparison.
+    ///
+    /// Inputs:
+    /// - `graph`: Resolution.
+    /// - `requests`: Provider request sequence.
+    ///
+    /// Output:
+    /// - Debug text.
+    ///
+    /// Details:
+    /// - `render_tree` is excluded: AST-01 changes it for shared nodes on purpose.
+    fn golden_text(graph: &DependencyGraphResolution, requests: &[String]) -> String {
+        format!(
+            "roots: {:?}\nnodes: {:#?}\nedges: {:#?}\ndiagnostics: {:#?}\nrequests: {:?}\n",
+            graph.roots, graph.nodes, graph.edges, graph.diagnostics, requests
+        )
+    }
+
+    /// What: Compare against `tests/fixtures/graph_golden/<name>.txt`.
+    ///
+    /// Inputs:
+    /// - `name`: Golden name.
+    /// - `actual`: Current text.
+    ///
+    /// Output:
+    /// - Panics on mismatch.
+    ///
+    /// Details:
+    /// - The goldens were captured on the wave 4 tree before AST-06 (T-AST06-3). Set
+    ///   `ATK_WRITE_GRAPH_GOLDEN=1` only to capture them on a reference tree.
+    fn assert_golden(name: &str, actual: &str) {
+        let path: PathBuf = [
+            env!("CARGO_MANIFEST_DIR"),
+            "tests",
+            "fixtures",
+            "graph_golden",
+            &format!("{name}.txt"),
+        ]
+        .iter()
+        .collect();
+        if std::env::var_os("ATK_WRITE_GRAPH_GOLDEN").is_some() {
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create golden dir");
+            std::fs::write(&path, actual).expect("write golden");
+            return;
+        }
+        let expected = std::fs::read_to_string(&path).expect("read golden");
+        assert_eq!(actual, expected, "graph golden {name} changed");
+    }
+
+    /// What: T-AST06-3, graphs that never reach `max_nodes` are unchanged.
+    ///
+    /// Inputs:
+    /// - The three fixture graphs and `layered(4, 4)`.
+    ///
+    /// Output:
+    /// - Nodes, edges, diagnostics and request sequence equal the pre-change capture.
+    ///
+    /// Details:
+    /// - Pins ordering of the new frontier against `sort_pending` + `remove(0)`.
+    #[test]
+    fn ast06_goldens_unchanged() -> Result<()> {
+        let resolver = DependencyResolver::new();
+        let cases = [
+            (
+                "transitive",
+                transitive_outcomes(),
+                vec![
+                    PackageRef::aur("other-root", "1"),
+                    PackageRef::aur("aur-root", "1"),
+                ],
+                DependencyGraphConfig {
+                    max_depth: 4,
+                    max_nodes: 16,
+                    metadata_timeout: Duration::from_secs(1),
+                    max_concurrency: 2,
+                },
+            ),
+            (
+                "diagnostics",
+                diagnostics_outcomes(),
+                vec![PackageRef::aur("cycle-root", "1")],
+                DependencyGraphConfig {
+                    max_depth: 4,
+                    max_nodes: 16,
+                    metadata_timeout: Duration::from_secs(1),
+                    max_concurrency: 1,
+                },
+            ),
+            (
+                "split",
+                split_outcomes(),
+                vec![PackageRef::aur("root", "1")],
+                DependencyGraphConfig::default(),
+            ),
+        ];
+        for (name, outcomes, roots, config) in cases {
+            let provider = FixtureMetadataProvider::new(outcomes);
+            let graph = resolver.resolve_graph(&roots, &provider, config)?;
+            assert_golden(name, &golden_text(&graph, &provider.requested_names()));
+        }
+        let provider = layered(4, 4);
+        let graph = resolver.resolve_graph(
+            &[PackageRef::aur("root", "1")],
+            &provider,
+            DependencyGraphConfig::default(),
+        )?;
+        assert_golden("layered_4x4", &golden_text(&graph, &provider.requests()));
+        let distinct: BTreeSet<&String> = graph.edges.iter().map(|e| &e.to).collect();
+        assert!(!distinct.is_empty());
+        Ok(())
     }
 }

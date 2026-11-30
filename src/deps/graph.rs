@@ -4,7 +4,7 @@
 //! can inject verified `.SRCINFO` metadata without enabling the `aur` feature.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::deps::host_architecture;
@@ -107,25 +107,81 @@ fn validate_graph_config(config: &DependencyGraphConfig) -> Result<()> {
     Ok(())
 }
 
-/// What: Sort pending requests into deterministic breadth-first lexical order.
+/// Frontier ordering key: `(depth, requested_name, parent, version_req, insertion sequence)`.
+type PendingKey = (usize, String, Option<String>, String, u64);
+
+/// What: Ordered frontier of requests waiting for metadata processing.
 ///
 /// Inputs:
-/// - `pending`: Requests waiting for cache lookup or metadata processing.
+/// - Requests pushed during traversal.
 ///
 /// Output:
-/// - Updates the vector in depth, requested-name, parent, and constraint order.
+/// - Yields requests in breadth-first lexical order.
 ///
 /// Details:
-/// - Stable ordering ensures provider batch order, diagnostics, graph edges, and rendering do not
-///   depend on caller root order or provider response order.
-fn sort_pending(pending: &mut [PendingRequest]) {
-    pending.sort_by(|left, right| {
-        left.depth
-            .cmp(&right.depth)
-            .then_with(|| left.requested_name.cmp(&right.requested_name))
-            .then_with(|| left.parent.cmp(&right.parent))
-            .then_with(|| left.version_req.cmp(&right.version_req))
-    });
+/// - Orders by depth, requested name, parent and constraint; the insertion sequence keeps equal
+///   keys in push order, as the stable sort of 0.3.0 did. `pop_first` replaces sort plus
+///   `remove(0)`, which was quadratic in the frontier size.
+#[derive(Debug, Default)]
+struct Frontier {
+    /// Requests keyed by processing order.
+    queue: BTreeMap<PendingKey, PendingRequest>,
+    /// Next insertion sequence number.
+    next_seq: u64,
+}
+
+impl Frontier {
+    /// What: Queue one request.
+    ///
+    /// Inputs:
+    /// - `request`: Request to process later.
+    ///
+    /// Output:
+    /// - Adds the request at its ordered position.
+    ///
+    /// Details:
+    /// - Never replaces an earlier request because the sequence number is unique.
+    fn push(&mut self, request: PendingRequest) {
+        let key = (
+            request.depth,
+            request.requested_name.clone(),
+            request.parent.clone(),
+            request.version_req.clone(),
+            self.next_seq,
+        );
+        self.next_seq += 1;
+        self.queue.insert(key, request);
+    }
+
+    /// What: Remove the next request in processing order.
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - The first request, or `None` when the frontier is empty.
+    ///
+    /// Details:
+    /// - None.
+    fn pop_first(&mut self) -> Option<PendingRequest> {
+        self.queue.pop_first().map(|(_, request)| request)
+    }
+
+    /// What: Requested names still queued, in processing order.
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - Iterator over queued requested names.
+    ///
+    /// Details:
+    /// - Used to fill provider batches with lookahead.
+    fn requested_names(&self) -> impl Iterator<Item = &str> {
+        self.queue
+            .values()
+            .map(|request| request.requested_name.as_str())
+    }
 }
 
 /// What: Return the requested name carried by a provider response.
@@ -911,7 +967,7 @@ fn process_found_metadata(
     roots: &mut BTreeSet<String>,
     config: &DependencyGraphConfig,
     diagnostics: &mut Vec<DependencyGraphDiagnostic>,
-    pending_requests: &mut Vec<PendingRequest>,
+    frontier: &mut Frontier,
     expanded_depths: &mut BTreeMap<String, usize>,
 ) {
     let Some((data, selected_name)) = select_srcinfo_package(&metadata, &pending, diagnostics)
@@ -1044,7 +1100,7 @@ fn process_found_metadata(
         if specification.name.is_empty() {
             continue;
         }
-        pending_requests.push(PendingRequest {
+        frontier.push(PendingRequest {
             parent: Some(selected_name.clone()),
             requested_name: specification.name,
             version_req: specification.version_req,
@@ -1180,6 +1236,91 @@ fn apply_conflicts(
     }
 }
 
+/// What: Choose the names for one provider batch.
+///
+/// Inputs:
+/// - `first`: Requested name being processed; always fetched.
+/// - `frontier`: Remaining requests, in processing order.
+/// - `cache`: Names whose metadata is already known.
+/// - `reserved`: Current nodes plus fetched names whose requests are still queued.
+/// - `config`: Batch and node bounds.
+///
+/// Output:
+/// - `first` followed by uncached lookahead names in frontier order.
+///
+/// Details:
+/// - Lookahead uses only capacity not yet admitted or reserved, so speculative fetches cannot
+///   exceed `max_nodes`. Reservations never reject `first`, so a request mapping to an existing
+///   node is still processed.
+fn plan_batch(
+    first: &str,
+    frontier: &Frontier,
+    cache: &BTreeMap<String, DependencyMetadataResponse>,
+    reserved: usize,
+    config: &DependencyGraphConfig,
+) -> Vec<String> {
+    let mut batch = vec![first.to_string()];
+    for name in frontier.requested_names() {
+        if batch.len() >= config.max_concurrency || reserved + batch.len() >= config.max_nodes {
+            break;
+        }
+        if !cache.contains_key(name) && !batch.iter().any(|queued| queued == name) {
+            batch.push(name.to_string());
+        }
+    }
+    batch
+}
+
+/// What: Fetch one provider batch into the metadata cache.
+///
+/// Inputs:
+/// - `provider`: Metadata provider.
+/// - `batch`: Unique uncached requested names.
+/// - `config`: Timeout bound.
+/// - `cache`: Per-run response cache.
+/// - `diagnostics`: Resolution diagnostics.
+///
+/// Output:
+/// - Caches one response per name.
+///
+/// Details:
+/// - A provider call that exceeds `metadata_timeout` turns the whole batch into failures with a
+///   `Timeout` diagnostic per name.
+fn fetch_batch<P: DependencyMetadataProvider>(
+    provider: &P,
+    batch: &[String],
+    config: &DependencyGraphConfig,
+    cache: &mut BTreeMap<String, DependencyMetadataResponse>,
+    diagnostics: &mut Vec<DependencyGraphDiagnostic>,
+) {
+    let started = Instant::now();
+    let responses = provider.fetch_metadata(batch, config.metadata_timeout);
+    if started.elapsed() <= config.metadata_timeout {
+        cache_batch_responses(batch, responses, cache, diagnostics);
+        return;
+    }
+    for name in batch {
+        push_diagnostic(
+            diagnostics,
+            DependencyGraphDiagnosticKind::Timeout,
+            name,
+            None,
+            format!(
+                "metadata provider exceeded timeout of {:?}",
+                config.metadata_timeout
+            ),
+        );
+    }
+    let failures = batch
+        .iter()
+        .map(|name| DependencyMetadataResponse::Failure {
+            requested_name: name.clone(),
+            message: "metadata provider timed out".to_string(),
+        })
+        .collect();
+    cache_batch_responses(batch, failures, cache, diagnostics);
+}
+
 /// What: Resolve a bounded dependency graph through injected `.SRCINFO` metadata.
 ///
 /// Inputs:
@@ -1205,68 +1346,48 @@ pub(super) fn resolve_dependency_graph<P: DependencyMetadataProvider>(
     include_checkdepends: bool,
 ) -> Result<DependencyGraphResolution> {
     validate_graph_config(&config)?;
-    let mut pending_requests = packages
-        .iter()
-        .map(|package| PendingRequest {
+    let mut frontier = Frontier::default();
+    for package in packages {
+        frontier.push(PendingRequest {
             parent: None,
             requested_name: package.name.clone(),
             version_req: String::new(),
             depth: 0,
             path: Vec::new(),
-        })
-        .collect::<Vec<_>>();
+        });
+    }
     let mut cache = BTreeMap::new();
     let mut nodes = BTreeMap::new();
     let mut edges = Vec::new();
     let mut roots = BTreeSet::new();
     let mut diagnostics = Vec::new();
     let mut expanded_depths = BTreeMap::new();
+    let mut prefetched = HashSet::new();
 
-    while !pending_requests.is_empty() {
-        sort_pending(&mut pending_requests);
-        let request = pending_requests.remove(0);
+    while let Some(request) = frontier.pop_first() {
+        prefetched.remove(&request.requested_name);
         if !cache.contains_key(&request.requested_name) {
-            let mut batch = Vec::new();
-            for pending in std::iter::once(&request).chain(pending_requests.iter()) {
-                if batch.len() == config.max_concurrency {
-                    break;
-                }
-                if !cache.contains_key(&pending.requested_name)
-                    && !batch.contains(&pending.requested_name)
-                {
-                    batch.push(pending.requested_name.clone());
-                }
-            }
-            let started = Instant::now();
-            let responses = provider.fetch_metadata(&batch, config.metadata_timeout);
-            if started.elapsed() > config.metadata_timeout {
-                for name in &batch {
-                    push_diagnostic(
-                        &mut diagnostics,
-                        DependencyGraphDiagnosticKind::Timeout,
-                        name,
-                        None,
-                        format!(
-                            "metadata provider exceeded timeout of {:?}",
-                            config.metadata_timeout
-                        ),
-                    );
-                }
-                cache_batch_responses(
-                    &batch,
-                    batch
-                        .iter()
-                        .map(|name| DependencyMetadataResponse::Failure {
-                            requested_name: name.clone(),
-                            message: "metadata provider timed out".to_string(),
-                        })
-                        .collect(),
-                    &mut cache,
+            // why: admission happens only while processing in frontier order and nodes are never
+            // removed, so an unfetched name that is not a node can never be admitted any more.
+            if nodes.len() >= config.max_nodes && !nodes.contains_key(&request.requested_name) {
+                push_diagnostic(
                     &mut diagnostics,
+                    DependencyGraphDiagnosticKind::NodeLimit,
+                    &request.requested_name,
+                    None,
+                    format!("dependency graph node limit ({}) reached", config.max_nodes),
                 );
-            } else {
-                cache_batch_responses(&batch, responses, &mut cache, &mut diagnostics);
+                continue;
             }
+            let batch = plan_batch(
+                &request.requested_name,
+                &frontier,
+                &cache,
+                nodes.len() + prefetched.len(),
+                &config,
+            );
+            fetch_batch(provider, &batch, &config, &mut cache, &mut diagnostics);
+            prefetched.extend(batch.into_iter().skip(1));
         }
         let Some(response) = cache.get(&request.requested_name).cloned() else {
             continue;
@@ -1283,7 +1404,7 @@ pub(super) fn resolve_dependency_graph<P: DependencyMetadataProvider>(
                 &mut roots,
                 &config,
                 &mut diagnostics,
-                &mut pending_requests,
+                &mut frontier,
                 &mut expanded_depths,
             ),
             unavailable => process_unavailable_metadata(
@@ -1335,100 +1456,208 @@ impl DependencyGraphResolution {
     /// - Returns a deterministic newline-terminated tree without performing metadata resolution.
     ///
     /// Details:
-    /// - Children are lexical, shared subgraphs are shown under each parent, and active-path cycles
-    ///   use `↺` rather than recursing indefinitely. Rendering does not mutate graph state.
+    /// - Children are lexical. A node whose dependencies were already printed is printed again as
+    ///   `name (*)` without repeating them (the convention of `cargo tree`), and active-path
+    ///   cycles use `↺`. The number of lines is linear in reachable nodes plus edges (bytes still
+    ///   grow with indentation depth and label length). Rendering is iterative, so deep graphs do
+    ///   not overflow the stack, and does not mutate graph state.
     #[must_use]
     pub fn render_tree(&self) -> String {
-        let mut output = String::new();
+        let mut renderer = TreeRenderer::new(self);
         for (index, root) in self.roots.iter().enumerate() {
-            let mut path = BTreeSet::new();
-            render_tree_node(
-                self,
-                root,
-                "",
-                true,
-                index + 1 < self.roots.len(),
-                &mut path,
-                &mut output,
-            );
+            renderer.render_root(root, index + 1 < self.roots.len());
         }
-        output
+        renderer.output
     }
 }
 
-/// What: Render one tree node and its lexical descendants.
+/// What: Label shown for a graph node in the rendered tree.
 ///
 /// Inputs:
-/// - Graph, node name, prefix state, active path, and output buffer.
+/// - `node`: Graph node.
 ///
 /// Output:
-/// - Appends the node and bounded descendants to the output buffer.
+/// - `name`, or `name (for requested)` for a provider selected by another name.
 ///
 /// Details:
-/// - This presentation helper consults only resolved graph data and uses an active-path set to
-///   prevent cycle expansion while retaining deterministic shared-subgraph output.
-#[allow(clippy::too_many_arguments)]
-fn render_tree_node(
-    graph: &DependencyGraphResolution,
-    name: &str,
-    prefix: &str,
-    is_child: bool,
-    has_next_root: bool,
-    path: &mut BTreeSet<String>,
-    output: &mut String,
-) {
-    let label = graph
-        .nodes
-        .iter()
-        .find(|node| node.name == name)
-        .map_or_else(
-            || name.to_string(),
-            |node| {
-                if node.provenance.requested_name == node.name {
-                    node.name.clone()
+/// - None.
+fn render_label(node: &DependencyGraphNode) -> String {
+    if node.provenance.requested_name == node.name {
+        node.name.clone()
+    } else {
+        format!("{} (for {})", node.name, node.provenance.requested_name)
+    }
+}
+
+/// One pending node in the iterative render.
+struct RenderFrame<'graph> {
+    /// Node name.
+    name: &'graph str,
+    /// Prefix written before this node's connector.
+    prefix: String,
+    /// Whether a sibling follows this node.
+    has_next: bool,
+    /// Index of the next child to visit, or `None` before the node line is written.
+    next_child: Option<usize>,
+}
+
+/// What: Iterative renderer state for `DependencyGraphResolution::render_tree`.
+///
+/// Inputs:
+/// - Graph borrowed for the duration of one render.
+///
+/// Output:
+/// - Accumulates the rendered text in `output`.
+///
+/// Details:
+/// - Labels and lexical child lists are built once. `expanded` is shared across roots so every
+///   node's children are printed at most once.
+struct TreeRenderer<'graph> {
+    /// Node labels by name; the first node with a name wins, as the 0.3.0 lookup did.
+    labels: HashMap<&'graph str, String>,
+    /// Lexical, deduplicated children by parent name.
+    children: HashMap<&'graph str, Vec<&'graph str>>,
+    /// Names on the active path (cycle detection).
+    on_path: HashSet<&'graph str>,
+    /// Names whose children were already printed.
+    expanded: HashSet<&'graph str>,
+    /// Rendered text.
+    output: String,
+}
+
+impl<'graph> TreeRenderer<'graph> {
+    /// What: Build the label and child indexes for one graph.
+    ///
+    /// Inputs:
+    /// - `graph`: Graph to render.
+    ///
+    /// Output:
+    /// - Renderer with empty output.
+    ///
+    /// Details:
+    /// - Runs in `O(nodes + edges log edges)`.
+    fn new(graph: &'graph DependencyGraphResolution) -> Self {
+        let mut labels = HashMap::new();
+        for node in &graph.nodes {
+            labels
+                .entry(node.name.as_str())
+                .or_insert_with(|| render_label(node));
+        }
+        let mut sets: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+        for edge in &graph.edges {
+            sets.entry(edge.from.as_str())
+                .or_default()
+                .insert(edge.to.as_str());
+        }
+        let children = sets
+            .into_iter()
+            .map(|(parent, set)| (parent, set.into_iter().collect()))
+            .collect();
+        Self {
+            labels,
+            children,
+            on_path: HashSet::new(),
+            expanded: HashSet::new(),
+            output: String::new(),
+        }
+    }
+
+    /// What: Render one root and its descendants.
+    ///
+    /// Inputs:
+    /// - `root`: Root name.
+    /// - `has_next`: Whether another root follows.
+    ///
+    /// Output:
+    /// - Appends lines to `output`.
+    ///
+    /// Details:
+    /// - Explicit stack instead of recursion; emits the same lines as the 0.3.0 recursive render
+    ///   except that a repeated expanded node is shown as `name (*)`.
+    fn render_root(&mut self, root: &'graph str, has_next: bool) {
+        let mut stack = vec![RenderFrame {
+            name: root,
+            prefix: String::new(),
+            has_next,
+            next_child: None,
+        }];
+        while let Some(frame) = stack.last_mut() {
+            let Some(index) = frame.next_child else {
+                if self.enter(frame) {
+                    frame.next_child = Some(0);
                 } else {
-                    format!("{} (for {})", node.name, node.provenance.requested_name)
+                    stack.pop();
                 }
-            },
-        );
-    if is_child {
-        output.push_str(prefix);
-        output.push_str(if has_next_root {
+                continue;
+            };
+            let kids = self.children.get(frame.name).map_or(&[][..], Vec::as_slice);
+            let Some(child) = kids.get(index).copied() else {
+                self.on_path.remove(frame.name);
+                stack.pop();
+                continue;
+            };
+            frame.next_child = Some(index + 1);
+            // why: roots also get a connector, so every child prefix extends its parent's
+            // prefix, as in 0.3.0.
+            let prefix = format!(
+                "{}{}",
+                frame.prefix,
+                if frame.has_next { "│   " } else { "    " }
+            );
+            let has_next = index + 1 < kids.len();
+            stack.push(RenderFrame {
+                name: child,
+                prefix,
+                has_next,
+                next_child: None,
+            });
+        }
+    }
+
+    /// What: Write a node line and decide whether to visit its children.
+    ///
+    /// Inputs:
+    /// - `frame`: Node being entered.
+    ///
+    /// Output:
+    /// - `true` when the children must be visited next.
+    ///
+    /// Details:
+    /// - Active-path nodes print `↺`; already expanded nodes with children print ` (*)`.
+    fn enter(&mut self, frame: &RenderFrame<'graph>) -> bool {
+        let has_children = self
+            .children
+            .get(frame.name)
+            .is_some_and(|kids| !kids.is_empty());
+        let repeated = has_children
+            && !self.on_path.contains(frame.name)
+            && self.expanded.contains(frame.name);
+        self.output.push_str(&frame.prefix);
+        self.output.push_str(if frame.has_next {
             "├── "
         } else {
             "└── "
         });
+        match self.labels.get(frame.name) {
+            Some(label) => self.output.push_str(label),
+            None => self.output.push_str(frame.name),
+        }
+        if repeated {
+            self.output.push_str(" (*)");
+        }
+        self.output.push('\n');
+        if self.on_path.contains(frame.name) {
+            self.output.push_str(&frame.prefix);
+            self.output.push_str("    ↺\n");
+            return false;
+        }
+        if repeated {
+            return false;
+        }
+        self.expanded.insert(frame.name);
+        self.on_path.insert(frame.name);
+        true
     }
-    output.push_str(&label);
-    output.push('\n');
-    if !path.insert(name.to_string()) {
-        output.push_str(prefix);
-        output.push_str("    ↺\n");
-        return;
-    }
-    let children = graph
-        .edges
-        .iter()
-        .filter(|edge| edge.from == name)
-        .map(|edge| edge.to.as_str())
-        .collect::<BTreeSet<_>>();
-    for (index, child) in children.iter().enumerate() {
-        let child_prefix = if is_child {
-            format!("{prefix}{}", if has_next_root { "│   " } else { "    " })
-        } else {
-            String::new()
-        };
-        render_tree_node(
-            graph,
-            child,
-            &child_prefix,
-            true,
-            index + 1 < children.len(),
-            path,
-            output,
-        );
-    }
-    path.remove(name);
 }
 
 #[cfg(test)]
@@ -1616,5 +1845,240 @@ mod tests {
         assert!(requirement_is_well_formed(">=1.0"));
         assert!(!requirement_is_well_formed("1.0"));
         assert!(!requirement_is_well_formed(">="));
+    }
+    /// What: Graph edge with an empty requirement.
+    ///
+    /// Inputs:
+    /// - `from`, `to`: Edge ends.
+    ///
+    /// Output:
+    /// - Edge whose requested name is `to`.
+    ///
+    /// Details:
+    /// - Render tests only.
+    fn render_edge(from: &str, to: &str) -> DependencyGraphEdge {
+        DependencyGraphEdge {
+            from: from.to_string(),
+            to: to.to_string(),
+            requested_name: to.to_string(),
+            version_req: String::new(),
+        }
+    }
+
+    /// What: Graph from roots and `(from, to)` pairs, without nodes.
+    ///
+    /// Inputs:
+    /// - `roots`: Root names.
+    /// - `edges`: Edge pairs.
+    ///
+    /// Output:
+    /// - Resolution whose labels fall back to plain names.
+    ///
+    /// Details:
+    /// - Render tests only.
+    fn render_graph(roots: &[&str], edges: &[(&str, &str)]) -> DependencyGraphResolution {
+        DependencyGraphResolution {
+            roots: roots.iter().map(ToString::to_string).collect(),
+            nodes: Vec::new(),
+            edges: edges.iter().map(|(f, t)| render_edge(f, t)).collect(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    /// What: T-AST01-3, a tree with two roots and a provider label renders unchanged.
+    ///
+    /// Inputs:
+    /// - Roots `alpha`, `beta`; `alpha -> {a1, a2}`, `a1 -> a1x`, `beta -> real` selected for
+    ///   `virt`.
+    ///
+    /// Output:
+    /// - The literal tree below, byte-identical to the 0.3.0 render.
+    ///
+    /// Details:
+    /// - Hand-written from the format rules and checked against the pre-change output.
+    #[test]
+    fn render_tree_golden_tree_unchanged() {
+        let mut graph = render_graph(
+            &["alpha", "beta"],
+            &[
+                ("alpha", "a1"),
+                ("alpha", "a2"),
+                ("a1", "a1x"),
+                ("beta", "real"),
+            ],
+        );
+        graph.edges[3].requested_name = "virt".to_string();
+        graph.nodes.push(DependencyGraphNode {
+            name: "real".to_string(),
+            pkgbase: None,
+            version: None,
+            provenance: DependencyProvenance {
+                requested_name: "virt".to_string(),
+                source: None,
+                provider: Some("real".to_string()),
+            },
+            status: DependencyGraphNodeStatus::Resolved,
+            constraints: DependencyConstraintRange::default(),
+            provides: vec!["virt".to_string()],
+            conflicts: Vec::new(),
+            depth: 1,
+        });
+        assert_eq!(
+            graph.render_tree(),
+            "├── alpha\n│   ├── a1\n│   │   └── a1x\n│   └── a2\n└── beta\n    └── real (for virt)\n"
+        );
+    }
+
+    /// What: T-AST01-4, cycle and single-node renders are unchanged.
+    ///
+    /// Inputs:
+    /// - `a -> b -> a`; a single root without edges.
+    ///
+    /// Output:
+    /// - The literal 0.3.0 renders.
+    ///
+    /// Details:
+    /// - Checked against the pre-change output.
+    #[test]
+    fn render_tree_cycle_and_single_node_unchanged() {
+        let cycle = render_graph(&["a"], &[("a", "b"), ("b", "a")]);
+        assert_eq!(
+            cycle.render_tree(),
+            "└── a\n    └── b\n        └── a\n            ↺\n"
+        );
+        assert_eq!(render_graph(&["a"], &[]).render_tree(), "└── a\n");
+    }
+
+    /// What: T-AST01-5, a shared subtree is printed once, later occurrences get ` (*)`.
+    ///
+    /// Inputs:
+    /// - `root -> {l, r}`, `l -> s`, `r -> s`, `s -> t`; and a shared leaf `x`.
+    ///
+    /// Output:
+    /// - Second `s` renders as `s (*)`; a shared leaf prints twice without `(*)`.
+    ///
+    /// Details:
+    /// - Only the `(*)` line differs from 0.3.0.
+    #[test]
+    fn render_tree_marks_repeated_subtree() {
+        let shared = render_graph(
+            &["root"],
+            &[
+                ("root", "l"),
+                ("root", "r"),
+                ("l", "s"),
+                ("r", "s"),
+                ("s", "t"),
+            ],
+        );
+        assert_eq!(
+            shared.render_tree(),
+            "└── root\n    ├── l\n    │   └── s\n    │       └── t\n    └── r\n        └── s (*)\n"
+        );
+        let leaf = render_graph(
+            &["root"],
+            &[("root", "l"), ("root", "r"), ("l", "x"), ("r", "x")],
+        );
+        assert_eq!(
+            leaf.render_tree(),
+            "└── root\n    ├── l\n    │   └── x\n    └── r\n        └── x\n"
+        );
+    }
+
+    /// What: T-AST01-1, render lines are linear in a layered DAG.
+    ///
+    /// Inputs:
+    /// - Root plus 6 layers of width 5, each node depending on every node of the next layer.
+    ///
+    /// Output:
+    /// - Line count equals roots plus distinct edges (131).
+    ///
+    /// Details:
+    /// - 0.3.0 printed 19,531 lines for this graph.
+    #[test]
+    fn render_tree_lines_linear_in_edges() {
+        let width = 5;
+        let layers = 6;
+        let mut pairs = Vec::new();
+        for i in 0..width {
+            pairs.push(("root".to_string(), format!("l1n{i}")));
+        }
+        for layer in 1..layers {
+            for from in 0..width {
+                for to in 0..width {
+                    pairs.push((format!("l{layer}n{from}"), format!("l{}n{to}", layer + 1)));
+                }
+            }
+        }
+        let graph = DependencyGraphResolution {
+            roots: vec!["root".to_string()],
+            nodes: Vec::new(),
+            edges: pairs.iter().map(|(f, t)| render_edge(f, t)).collect(),
+            diagnostics: Vec::new(),
+        };
+        let distinct = pairs.iter().collect::<BTreeSet<_>>().len();
+        assert_eq!(graph.render_tree().lines().count(), 1 + distinct);
+    }
+
+    /// What: Child half of T-AST01-2: render a 3,000-edge chain on a 256 KiB stack.
+    ///
+    /// Inputs:
+    /// - Chain `p0 -> p1 -> ... -> p3000`.
+    ///
+    /// Output:
+    /// - 3,001 lines; a recursive render overflows the stack and aborts the process.
+    ///
+    /// Details:
+    /// - Ignored: run only by `render_tree_deep_chain_is_iterative` in a separate process.
+    #[test]
+    #[ignore = "run in a child process by render_tree_deep_chain_is_iterative"]
+    fn render_tree_deep_chain_child() {
+        let edges = (0..3_000)
+            .map(|i| render_edge(&format!("p{i}"), &format!("p{}", i + 1)))
+            .collect();
+        let graph = DependencyGraphResolution {
+            roots: vec!["p0".to_string()],
+            nodes: Vec::new(),
+            edges,
+            diagnostics: Vec::new(),
+        };
+        let lines = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || graph.render_tree().lines().count())
+            .expect("spawn render thread")
+            .join()
+            .expect("render thread");
+        assert_eq!(lines, 3_001);
+    }
+
+    /// What: T-AST01-2, deep chains render without stack overflow.
+    ///
+    /// Inputs:
+    /// - Re-runs this test binary with only `render_tree_deep_chain_child`.
+    ///
+    /// Output:
+    /// - The child process exits successfully.
+    ///
+    /// Details:
+    /// - A separate process keeps a stack overflow from killing the whole test binary.
+    #[test]
+    fn render_tree_deep_chain_is_iterative() {
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(exe)
+            .args([
+                "deps::graph::tests::render_tree_deep_chain_child",
+                "--exact",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("run child test");
+        assert!(
+            output.status.success(),
+            "child failed: {:?}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     }
 }

@@ -1,0 +1,132 @@
+roots: ["root"]
+nodes: [
+    DependencyGraphNode {
+        name: "conflict-target",
+        pkgbase: Some(
+            "conflict-target",
+        ),
+        version: Some(
+            "1-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "conflict-target",
+            source: Some(
+                Local,
+            ),
+            provider: None,
+        },
+        status: Conflicting,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 1,
+    },
+    DependencyGraphNode {
+        name: "output-only",
+        pkgbase: Some(
+            "output-only",
+        ),
+        version: Some(
+            "1-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "output-only",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 2,
+    },
+    DependencyGraphNode {
+        name: "root",
+        pkgbase: Some(
+            "root",
+        ),
+        version: Some(
+            "1-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "root",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Conflicting,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [
+            "conflict-target",
+        ],
+        depth: 0,
+    },
+    DependencyGraphNode {
+        name: "split-output",
+        pkgbase: Some(
+            "split-base",
+        ),
+        version: Some(
+            "1-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "split-output",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 1,
+    },
+]
+edges: [
+    DependencyGraphEdge {
+        from: "root",
+        to: "conflict-target",
+        requested_name: "conflict-target",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "root",
+        to: "split-output",
+        requested_name: "split-output",
+        version_req: "",
+    },
+    DependencyGraphEdge {
+        from: "split-output",
+        to: "output-only",
+        requested_name: "output-only",
+        version_req: "",
+    },
+]
+diagnostics: [
+    DependencyGraphDiagnostic {
+        kind: Conflict,
+        package: "conflict-target",
+        related_package: Some(
+            "root",
+        ),
+        message: "declared package or virtual conflict matched another resolved graph node",
+    },
+]
+requests: ["root", "conflict-target", "split-output", "output-only"]

@@ -1,0 +1,167 @@
+roots: ["aur-root", "other-root"]
+nodes: [
+    DependencyGraphNode {
+        name: "aur-root",
+        pkgbase: Some(
+            "aur-root",
+        ),
+        version: Some(
+            "1-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "aur-root",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 0,
+    },
+    DependencyGraphNode {
+        name: "leaf",
+        pkgbase: Some(
+            "leaf",
+        ),
+        version: Some(
+            "1-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "leaf",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 2,
+    },
+    DependencyGraphNode {
+        name: "other-root",
+        pkgbase: Some(
+            "other-root",
+        ),
+        version: Some(
+            "1-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "other-root",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [],
+        conflicts: [],
+        depth: 0,
+    },
+    DependencyGraphNode {
+        name: "real-provider",
+        pkgbase: Some(
+            "real-provider",
+        ),
+        version: Some(
+            "1-1",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "virtual-lib",
+            source: Some(
+                Official {
+                    repo: "extra",
+                },
+            ),
+            provider: Some(
+                "real-provider",
+            ),
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: None,
+            upper: None,
+        },
+        provides: [
+            "virtual-lib=1",
+        ],
+        conflicts: [],
+        depth: 1,
+    },
+    DependencyGraphNode {
+        name: "shared",
+        pkgbase: Some(
+            "shared",
+        ),
+        version: Some(
+            "1:2.5-4",
+        ),
+        provenance: DependencyProvenance {
+            requested_name: "shared",
+            source: Some(
+                Aur,
+            ),
+            provider: None,
+        },
+        status: Resolved,
+        constraints: DependencyConstraintRange {
+            lower: Some(
+                DependencyVersionBound {
+                    version: "1:2.0-3",
+                    inclusive: true,
+                },
+            ),
+            upper: Some(
+                DependencyVersionBound {
+                    version: "1:3.0-1",
+                    inclusive: true,
+                },
+            ),
+        },
+        provides: [],
+        conflicts: [],
+        depth: 1,
+    },
+]
+edges: [
+    DependencyGraphEdge {
+        from: "aur-root",
+        to: "real-provider",
+        requested_name: "virtual-lib",
+        version_req: ">=1",
+    },
+    DependencyGraphEdge {
+        from: "aur-root",
+        to: "shared",
+        requested_name: "shared",
+        version_req: ">=1:2.0-3",
+    },
+    DependencyGraphEdge {
+        from: "other-root",
+        to: "shared",
+        requested_name: "shared",
+        version_req: "<=1:3.0-1",
+    },
+    DependencyGraphEdge {
+        from: "shared",
+        to: "leaf",
+        requested_name: "leaf",
+        version_req: "",
+    },
+]
+diagnostics: []
+requests: ["aur-root", "other-root", "shared", "virtual-lib", "leaf"]
