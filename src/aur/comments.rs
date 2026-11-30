@@ -12,6 +12,7 @@ use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
 use reqwest::Client as ReqwestClient;
 use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue};
 use scraper::{ElementRef, Html, Selector};
+use std::collections::{HashMap, HashSet};
 use tracing::debug;
 
 /// Maximum accepted AUR comments response body size in bytes.
@@ -19,18 +20,10 @@ const MAX_AUR_COMMENTS_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 
 /// Context for extracting comment data from HTML elements.
 struct CommentExtractionContext<'a> {
-    /// Parsed HTML document
-    document: &'a Html,
     /// Selector for date elements
     date_selector: &'a Selector,
     /// Package name for URL construction
     pkgname: &'a str,
-    /// Full HTML text for pinned detection
-    html_text: &'a str,
-    /// Whether pinned section exists
-    has_pinned_section: bool,
-    /// Position of "Latest Comments" heading
-    latest_comments_pos: Option<usize>,
 }
 
 /// What: Fetch AUR package comments by scraping the AUR package page.
@@ -47,7 +40,7 @@ struct CommentExtractionContext<'a> {
 /// - Uses `scraper` to parse HTML and extract comment elements
 /// - Parses dates to Unix timestamps for sorting
 /// - Sorts comments by date descending (latest first)
-/// - Handles pinned comments (appear before "Latest Comments" heading)
+/// - Marks comments under the "Pinned Comments" heading, before "Latest Comments", as pinned
 /// - Uses retry policy if enabled for comments operations.
 /// - Checks cache before making network request if caching is enabled.
 ///
@@ -174,6 +167,211 @@ async fn perform_comments_request(
     .await
 }
 
+/// What: Section of the comments page a comment header belongs to.
+///
+/// Inputs:
+/// - None (value type).
+///
+/// Output:
+/// - Used to decide `AurComment::pinned`.
+///
+/// Details:
+/// - `Unsectioned` covers headers before any recognized section heading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommentSection {
+    /// Before any recognized section heading.
+    Unsectioned,
+    /// After a "Pinned Comments" heading.
+    Pinned,
+    /// After a "Latest Comments" heading.
+    Latest,
+}
+
+/// What: Compiled selectors used while parsing a comments page.
+///
+/// Inputs:
+/// - Built by `compile_comment_selectors`.
+///
+/// Output:
+/// - Selectors shared by the page walk and the per-comment extraction.
+///
+/// Details:
+/// - `walk` limits the page walk to section headings and content divs.
+struct CommentSelectors {
+    /// `h4.comment-header`
+    header: Selector,
+    /// `a.date`
+    date: Selector,
+    /// `h2, h3, h4, div[id]`
+    walk: Selector,
+    /// `div.article-content`
+    content: Selector,
+}
+
+/// What: Everything `parse_comments_html` needs from one document walk.
+///
+/// Inputs:
+/// - Built by `index_comment_page`.
+///
+/// Output:
+/// - Headers in document order with their section, content divs by id, and
+///   which section headings exist.
+///
+/// Details:
+/// - `contents` keeps the first div for a duplicated id (matches the old
+///   `select(..).next()` behavior).
+struct CommentPageIndex<'a> {
+    /// Comment headers in tree order with the section they sit in.
+    headers: Vec<(ElementRef<'a>, CommentSection)>,
+    /// Content divs keyed by their `comment-<n>-content` id.
+    contents: HashMap<&'a str, ElementRef<'a>>,
+    /// Whether a "Pinned Comments" section heading exists.
+    has_pinned_heading: bool,
+    /// Whether a "Latest Comments" section heading exists.
+    has_latest_heading: bool,
+}
+
+/// What: Compile the selectors needed to parse a comments page.
+///
+/// Inputs:
+/// - `pkgname`: Package name for error context.
+///
+/// Output:
+/// - `Ok(CommentSelectors)`, or `Err(ArchToolkitError::Parse)` naming the selector.
+///
+/// Details:
+/// - The selectors are constants; an error here indicates a scraper regression.
+fn compile_comment_selectors(pkgname: &str) -> Result<CommentSelectors> {
+    let compile = |kind: &str, css: &str| {
+        Selector::parse(css).map_err(|error| {
+            ArchToolkitError::Parse(format!(
+                "failed to parse AUR comments for package '{pkgname}' {kind} selector: {error}"
+            ))
+        })
+    };
+    Ok(CommentSelectors {
+        header: compile("header", "h4.comment-header")?,
+        date: compile("date", "a.date")?,
+        walk: compile("heading", "h2, h3, h4, div[id]")?,
+        content: compile("content", "div.article-content")?,
+    })
+}
+
+/// What: Classify a heading's text as a comments section title.
+///
+/// Inputs:
+/// - `text`: Heading text.
+///
+/// Output:
+/// - `Some(Pinned)` / `Some(Latest)` for section titles, otherwise `None`.
+///
+/// Details:
+/// - Trimmed, ASCII-case-insensitive `contains`; "pinned comments" wins when
+///   both phrases appear.
+fn section_heading_kind(text: &str) -> Option<CommentSection> {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.contains("pinned comments") {
+        Some(CommentSection::Pinned)
+    } else if lower.contains("latest comments") {
+        Some(CommentSection::Latest)
+    } else {
+        None
+    }
+}
+
+/// What: Decide whether an element is a comments section heading.
+///
+/// Inputs:
+/// - `element`: Element matched by the walk selector.
+/// - `selectors`: Compiled page selectors.
+///
+/// Output:
+/// - The section the heading starts, or `None`.
+///
+/// Details:
+/// - Only `h2`/`h3`/`h4` count, and never one inside a comment body, so a
+///   markdown heading in a comment cannot switch sections.
+fn heading_section(
+    element: ElementRef<'_>,
+    selectors: &CommentSelectors,
+) -> Option<CommentSection> {
+    if !matches!(element.value().name(), "h2" | "h3" | "h4") {
+        return None;
+    }
+    let inside_content = element
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .any(|ancestor| selectors.content.matches(&ancestor));
+    if inside_content {
+        return None;
+    }
+    section_heading_kind(&element.text().collect::<String>())
+}
+
+/// What: Return the id of a comment content div.
+///
+/// Inputs:
+/// - `element`: Element matched by the walk selector.
+///
+/// Output:
+/// - `Some(id)` for a `div` whose id is `comment-…-content`, otherwise `None`.
+///
+/// Details:
+/// - Matches by id only, like the per-comment id selector it replaces.
+fn content_div_id(element: ElementRef<'_>) -> Option<&str> {
+    let value = element.value();
+    if value.name() != "div" {
+        return None;
+    }
+    value
+        .id()
+        .filter(|id| id.starts_with("comment-") && id.ends_with("-content"))
+}
+
+/// What: Walk the parsed page once and index headers, sections and contents.
+///
+/// Inputs:
+/// - `document`: Parsed comments page.
+/// - `selectors`: Compiled page selectors.
+///
+/// Output:
+/// - `CommentPageIndex` with headers in tree order and their sections.
+///
+/// Details:
+/// - Uses `tree.root().descendants()` (tree preorder). `Html::select` iterates
+///   in node insertion order, which differs from tree order after HTML table
+///   repair moves a node before an existing sibling.
+/// - A comment header is never treated as a section heading.
+fn index_comment_page<'a>(
+    document: &'a Html,
+    selectors: &CommentSelectors,
+) -> CommentPageIndex<'a> {
+    let mut index = CommentPageIndex {
+        headers: Vec::new(),
+        contents: HashMap::new(),
+        has_pinned_heading: false,
+        has_latest_heading: false,
+    };
+    let mut section = CommentSection::Unsectioned;
+    let elements = document
+        .tree
+        .root()
+        .descendants()
+        .filter_map(ElementRef::wrap);
+    for element in elements.filter(|element| selectors.walk.matches(element)) {
+        if let Some(id) = content_div_id(element) {
+            index.contents.entry(id).or_insert(element);
+        } else if selectors.header.matches(&element) {
+            index.headers.push((element, section));
+        } else if let Some(kind) = heading_section(element, selectors) {
+            section = kind;
+            index.has_pinned_heading |= kind == CommentSection::Pinned;
+            index.has_latest_heading |= kind == CommentSection::Latest;
+        }
+    }
+    index
+}
+
 /// What: Parse HTML and extract comments.
 ///
 /// Inputs:
@@ -186,77 +384,46 @@ async fn perform_comments_request(
 /// Details:
 /// - Internal helper function that parses HTML and extracts comments
 /// - Separated from request logic for reuse
+/// - Pinned status comes from the section heading a header sits under; a
+///   comment is pinned only when the page has both a "Pinned Comments" and a
+///   "Latest Comments" heading and the header sits under the former.
+/// - Duplicate comment ids keep their first occurrence.
 fn parse_comments_html(html_text: &str, pkgname: &str) -> Result<Vec<AurComment>> {
-    // Parse HTML
     let document = Html::parse_document(html_text);
 
     // AUR comments structure:
     // - Each comment has an <h4 class="comment-header"> with author and date
-    // - The content is in a following <div class="article-content"> with id "comment-{id}-content"
-    // - Pinned comments appear before "Latest Comments" heading
-    let comment_header_selector = Selector::parse("h4.comment-header").map_err(|error| {
-        ArchToolkitError::Parse(format!(
-            "failed to parse AUR comments for package '{pkgname}' header selector: {error}"
-        ))
-    })?;
+    // - The content is in a <div class="article-content"> with id "comment-{id}-content"
+    // - Section headings "Pinned Comments" / "Latest Comments" split the page
+    let selectors = compile_comment_selectors(pkgname)?;
+    let index = index_comment_page(&document, &selectors);
+    let pinning_enabled = index.has_pinned_heading && index.has_latest_heading;
+    let context = CommentExtractionContext {
+        date_selector: &selectors.date,
+        pkgname,
+    };
 
-    let date_selector = Selector::parse("a.date").map_err(|error| {
-        ArchToolkitError::Parse(format!(
-            "failed to parse AUR comments for package '{pkgname}' date selector: {error}"
-        ))
-    })?;
-
-    // Find the "Latest Comments" heading to separate pinned from regular comments
-    let heading_selector = Selector::parse("h3, h2, h4").map_err(|error| {
-        ArchToolkitError::Parse(format!(
-            "failed to parse AUR comments for package '{pkgname}' heading selector: {error}"
-        ))
-    })?;
-
-    // Check if there's a "Pinned Comments" section
-    let has_pinned_section = document.select(&heading_selector).any(|h| {
-        let text: String = h.text().collect();
-        text.contains("Pinned Comments")
-    });
-
-    // Find the "Latest Comments" heading position in the HTML text
-    let html_text_lower = html_text.to_lowercase();
-    let latest_comments_pos = html_text_lower.find("latest comments");
-
-    // Collect all headers
-    let all_headers: Vec<_> = document.select(&comment_header_selector).collect();
-
-    // Use a HashSet to track seen comment IDs to avoid duplicates
-    let mut seen_comment_ids = std::collections::HashSet::new();
+    let mut seen_comment_ids = HashSet::new();
     let mut comments = Vec::new();
-
-    // Process each header and find its corresponding content by ID
-    for (index, header) in all_headers.iter().enumerate() {
-        // Extract comment ID from header
+    for (header, section) in &index.headers {
         let comment_id = header.value().attr("id");
-
-        // Skip if we've already seen this comment ID (deduplication)
         if let Some(id) = comment_id
             && !seen_comment_ids.insert(id)
         {
-            continue; // Skip duplicate
+            continue;
         }
-
-        // Extract comment data from header
-        let context = CommentExtractionContext {
-            document: &document,
-            date_selector: &date_selector,
-            pkgname,
-            html_text,
-            has_pinned_section,
-            latest_comments_pos,
-        };
-        if let Some(comment) = extract_comment_from_header(header, comment_id, index, &context) {
+        let content_div = comment_id
+            .filter(|id| id.starts_with("comment-"))
+            .and_then(|id| index.contents.get(format!("{id}-content").as_str()))
+            .copied();
+        let pinned = pinning_enabled && *section == CommentSection::Pinned;
+        if let Some(comment) =
+            extract_comment_from_header(header, comment_id, content_div, pinned, &context)
+        {
             comments.push(comment);
         }
     }
 
-    // Separate, sort, and combine comments
     Ok(separate_and_sort_comments(comments))
 }
 
@@ -265,19 +432,21 @@ fn parse_comments_html(html_text: &str, pkgname: &str) -> Result<Vec<AurComment>
 /// Inputs:
 /// - `header`: Header element containing comment metadata
 /// - `comment_id`: Optional comment ID from header attribute
-/// - `index`: Index of header in collection
-/// - `context`: Extraction context with document, selectors, and metadata
+/// - `content_div`: The comment's content div, if one was found
+/// - `pinned`: Pinned status decided from the page's section headings
+/// - `context`: Extraction context with the date selector and package name
 ///
 /// Output:
 /// - `Some(AurComment)` if comment is valid; `None` if empty/invalid
 ///
 /// Details:
-/// - Extracts author, date, URL, content, and pinned status
+/// - Extracts author, date, URL and formatted content
 /// - Skips empty comments with unknown authors
 fn extract_comment_from_header(
     header: &ElementRef,
     comment_id: Option<&str>,
-    index: usize,
+    content_div: Option<ElementRef>,
+    pinned: bool,
     context: &CommentExtractionContext,
 ) -> Option<AurComment> {
     // Extract the full header text to parse author
@@ -318,17 +487,7 @@ fn extract_comment_from_header(
         },
     );
 
-    // Get content by finding the corresponding content div by ID
-    let comment_content = comment_id
-        .and_then(|id| id.strip_prefix("comment-"))
-        .and_then(|comment_id_str| {
-            Selector::parse(&format!("div#comment-{comment_id_str}-content")).ok()
-        })
-        .and_then(|content_id_selector| context.document.select(&content_id_selector).next())
-        .map_or_else(String::new, |div| {
-            // Parse HTML and extract formatted text
-            html_to_formatted_text(div)
-        });
+    let comment_content = content_div.map_or_else(String::new, html_to_formatted_text);
 
     // Skip empty comments
     if comment_content.is_empty() && author == "Unknown" {
@@ -349,9 +508,6 @@ fn extract_comment_from_header(
     // Convert UTC date to local timezone for display
     let local_date = convert_utc_to_local_date(&date_text);
 
-    // Determine if this comment is pinned
-    let is_pinned = determine_pinned_status(comment_id, index, context);
-
     let stable_id = comment_id.map(str::to_string).or_else(|| date_url.clone());
     Some(AurComment {
         id: stable_id,
@@ -360,40 +516,7 @@ fn extract_comment_from_header(
         date_timestamp,
         date_url,
         content: comment_content,
-        pinned: is_pinned,
-    })
-}
-
-/// What: Determine if a comment is pinned based on its position in the HTML.
-///
-/// Inputs:
-/// - `comment_id`: Optional comment ID
-/// - `index`: Index of comment in collection
-/// - `context`: Extraction context with HTML text and pinned section info
-///
-/// Output:
-/// - `true` if comment is pinned; `false` otherwise
-///
-/// Details:
-/// - Pinned comments appear before the "Latest Comments" heading
-fn determine_pinned_status(
-    comment_id: Option<&str>,
-    index: usize,
-    context: &CommentExtractionContext,
-) -> bool {
-    if !context.has_pinned_section {
-        return false;
-    }
-
-    let Some(latest_pos) = context.latest_comments_pos else {
-        return false;
-    };
-
-    comment_id.map_or(index < 10, |id| {
-        context
-            .html_text
-            .find(id)
-            .map_or(index < 10, |comment_pos| comment_pos < latest_pos)
+        pinned,
     })
 }
 
@@ -921,4 +1044,532 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(crate::client::archlinux_limiter_snapshot(), (500, 0));
     }
+
+    /// What: Render one aurweb-style comment header and content div.
+    ///
+    /// Inputs:
+    /// - `id`: Numeric comment id; `author`/`date`: header text; `body`: content HTML.
+    ///
+    /// Output:
+    /// - HTML fragment: comment header `h4` plus its content `div` (id `comment-<id>-content`).
+    ///
+    /// Details:
+    /// - Mirrors the markup `parse_comments_html` relies on.
+    fn comment_html(id: u32, author: &str, date: &str, body: &str) -> String {
+        format!(
+            "<h4 id=\"comment-{id}\" class=\"comment-header\">{author} commented on \
+             <a class=\"date\" href=\"#comment-{id}\">{date}</a></h4>\
+             <div id=\"comment-{id}-content\" class=\"article-content\">{body}</div>"
+        )
+    }
+
+    /// What: Wrap fragments in a minimal document.
+    ///
+    /// Inputs:
+    /// - `parts`: HTML fragments in document order.
+    ///
+    /// Output:
+    /// - Full HTML page string.
+    ///
+    /// Details:
+    /// - Keeps fixtures short and readable.
+    fn page_of(parts: &[String]) -> String {
+        format!("<html><body>{}</body></html>", parts.concat())
+    }
+
+    /// What: Project parsed comments onto `(id, pinned, content)` in result order.
+    ///
+    /// Inputs:
+    /// - `comments`: Parsed comments.
+    ///
+    /// Output:
+    /// - Tuples comparable with `assert_eq!`.
+    ///
+    /// Details:
+    /// - Omits `date` (local time, owned by wave 10).
+    fn summary(comments: &[AurComment]) -> Vec<(Option<&str>, bool, &str)> {
+        comments
+            .iter()
+            .map(|c| (c.id.as_deref(), c.pinned, c.content.as_str()))
+            .collect()
+    }
+
+    const PINNED_H: &str = "<h3>Pinned Comments</h3>";
+    const LATEST_H: &str = "<h3>Latest Comments</h3>";
+    const D1: &str = "2025-05-15 03:55 (UTC)";
+    const D2: &str = "2024-05-15 03:55 (UTC)";
+    const D3: &str = "2023-05-15 03:55 (UTC)";
+
+    #[test]
+    /// What: SOL-V-02: a pinned comment linking to a regular one does not pin it.
+    ///
+    /// Inputs:
+    /// - Pinned 900 links to `#comment-555`; 555 sits under Latest Comments.
+    ///
+    /// Output:
+    /// - 900 pinned, 555 regular.
+    ///
+    /// Details:
+    /// - 0.3.0 found `comment-555` first inside 900's link, before the heading.
+    fn pinned_comment_linking_to_regular_comment_does_not_pin_it() {
+        let html = page_of(&[
+            PINNED_H.into(),
+            comment_html(
+                900,
+                "m",
+                D1,
+                "<p>see <a href=\"https://aur.archlinux.org/packages/yay#comment-555\">this</a></p>",
+            ),
+            LATEST_H.into(),
+            comment_html(555, "b", D2, "<p>regular</p>"),
+        ]);
+        let parsed = parse_comments_html(&html, "yay").expect("parse");
+        assert_eq!(
+            summary(&parsed),
+            vec![
+                (
+                    Some("comment-900"),
+                    true,
+                    "see [this](https://aur.archlinux.org/packages/yay#comment-555)"
+                ),
+                (Some("comment-555"), false, "regular"),
+            ]
+        );
+    }
+
+    #[test]
+    /// What: SOL-V-02: an id that is a prefix of a pinned id is not pinned.
+    ///
+    /// Inputs:
+    /// - Pinned 1234, regular 123.
+    ///
+    /// Output:
+    /// - 1234 pinned, 123 regular.
+    ///
+    /// Details:
+    /// - 0.3.0 matched `comment-123` inside `comment-1234`.
+    fn regular_id_prefix_of_pinned_id_is_not_pinned() {
+        let html = page_of(&[
+            PINNED_H.into(),
+            comment_html(1234, "a", D1, "<p>pinned</p>"),
+            LATEST_H.into(),
+            comment_html(123, "b", D2, "<p>regular</p>"),
+        ]);
+        let parsed = parse_comments_html(&html, "yay").expect("parse");
+        assert_eq!(
+            summary(&parsed),
+            vec![
+                (Some("comment-1234"), true, "pinned"),
+                (Some("comment-123"), false, "regular"),
+            ]
+        );
+    }
+
+    #[test]
+    /// What: SOL-V-02: "latest comments" in pinned text keeps later pins.
+    ///
+    /// Inputs:
+    /// - Two pinned comments, the first mentioning "the latest comments".
+    ///
+    /// Output:
+    /// - Both pinned, the regular one not.
+    ///
+    /// Details:
+    /// - 0.3.0 took the first textual "latest comments" as the boundary.
+    fn latest_comments_text_in_pinned_content_keeps_later_pins() {
+        let html = page_of(&[
+            PINNED_H.into(),
+            comment_html(10, "a", D1, "<p>see the latest comments below</p>"),
+            comment_html(11, "b", D2, "<p>second pin</p>"),
+            LATEST_H.into(),
+            comment_html(12, "c", D3, "<p>regular</p>"),
+        ]);
+        let parsed = parse_comments_html(&html, "yay").expect("parse");
+        assert_eq!(
+            summary(&parsed),
+            vec![
+                (Some("comment-10"), true, "see the latest comments below"),
+                (Some("comment-11"), true, "second pin"),
+                (Some("comment-12"), false, "regular"),
+            ]
+        );
+    }
+
+    #[test]
+    /// What: SOL-V-02: a markdown heading inside a comment is not a section heading.
+    ///
+    /// Inputs:
+    /// - First pinned content contains `<h3>Latest Comments</h3>`.
+    ///
+    /// Output:
+    /// - Both pinned comments stay pinned; the regular one is not.
+    ///
+    /// Details:
+    /// - Headings inside `div.article-content` are ignored.
+    fn markdown_heading_in_comment_is_not_a_section_heading() {
+        let html = page_of(&[
+            PINNED_H.into(),
+            comment_html(10, "a", D1, "<h3>Latest Comments</h3><p>intro</p>"),
+            comment_html(11, "b", D2, "<p>second pin</p>"),
+            LATEST_H.into(),
+            comment_html(12, "c", D3, "<p>regular</p>"),
+        ]);
+        let parsed = parse_comments_html(&html, "yay").expect("parse");
+        let flags: Vec<_> = parsed.iter().map(|c| (c.id.as_deref(), c.pinned)).collect();
+        assert_eq!(
+            flags,
+            vec![
+                (Some("comment-10"), true),
+                (Some("comment-11"), true),
+                (Some("comment-12"), false),
+            ]
+        );
+    }
+
+    #[test]
+    /// What: W08-R1-1: section state follows the parsed tree, not insertion order.
+    ///
+    /// Inputs:
+    /// - A Latest heading inside a table after the comment; table repair moves it
+    ///   before the table.
+    ///
+    /// Output:
+    /// - `comment-1` is not pinned.
+    ///
+    /// Details:
+    /// - In the parsed tree the order is Pinned, Latest, comment-1.
+    fn reparented_latest_heading_is_respected() {
+        let html = "<h3>Pinned Comments</h3><table><tr><td><h4 class=\"comment-header\" id=\"comment-1\">u commented on <a class=\"date\" href=\"#comment-1\">2025-05-15 03:55 (UTC)</a></h4><div class=\"article-content\" id=\"comment-1-content\"><p>one</p></div></td></tr><h3>Latest Comments</h3></table>";
+        let parsed = parse_comments_html(html, "yay").expect("parse");
+        assert_eq!(summary(&parsed), vec![(Some("comment-1"), false, "one")]);
+    }
+
+    #[test]
+    /// What: SOL-V-02: non-ASCII text before the heading does not shift the boundary.
+    ///
+    /// Inputs:
+    /// - 64 × `İ` (2 bytes, lowercases to 3 bytes) in pinned content, then Latest
+    ///   heading directly followed by a regular header.
+    ///
+    /// Output:
+    /// - The regular comment is not pinned.
+    ///
+    /// Details:
+    /// - 0.3.0 compared offsets from the lowercased copy with the original text.
+    fn non_ascii_before_heading_does_not_shift_boundary() {
+        let html = page_of(&[
+            PINNED_H.into(),
+            comment_html(1, "a", D1, &format!("<p>{}</p>", "İ".repeat(64))),
+            LATEST_H.into(),
+            comment_html(2, "b", D2, "<p>regular</p>"),
+        ]);
+        let parsed = parse_comments_html(&html, "yay").expect("parse");
+        let flags: Vec<_> = parsed.iter().map(|c| (c.id.as_deref(), c.pinned)).collect();
+        assert_eq!(
+            flags,
+            vec![(Some("comment-1"), true), (Some("comment-2"), false)]
+        );
+    }
+
+    #[test]
+    /// What: Without a "Pinned Comments" heading nothing is pinned.
+    ///
+    /// Inputs:
+    /// - Latest heading and three comments.
+    ///
+    /// Output:
+    /// - All `pinned == false`, newest first.
+    ///
+    /// Details:
+    /// - Regression pin for 0.3.0 behavior.
+    fn no_pinned_heading_pins_nothing() {
+        let html = page_of(&[
+            LATEST_H.into(),
+            comment_html(1, "a", D3, "<p>one</p>"),
+            comment_html(2, "b", D1, "<p>two</p>"),
+            comment_html(3, "c", D2, "<p>three</p>"),
+        ]);
+        let parsed = parse_comments_html(&html, "yay").expect("parse");
+        assert_eq!(
+            summary(&parsed),
+            vec![
+                (Some("comment-2"), false, "two"),
+                (Some("comment-3"), false, "three"),
+                (Some("comment-1"), false, "one"),
+            ]
+        );
+    }
+
+    #[test]
+    /// What: OPEN-1: a Pinned heading without a Latest heading pins nothing.
+    ///
+    /// Inputs:
+    /// - Pinned heading and two comments, no Latest heading.
+    ///
+    /// Output:
+    /// - All `pinned == false`.
+    ///
+    /// Details:
+    /// - Keeps the 0.3.0 result for this unobserved page shape.
+    fn pinned_heading_without_latest_heading_pins_nothing() {
+        let html = page_of(&[
+            PINNED_H.into(),
+            comment_html(1, "a", D1, "<p>one</p>"),
+            comment_html(2, "b", D2, "<p>two</p>"),
+        ]);
+        let parsed = parse_comments_html(&html, "yay").expect("parse");
+        assert_eq!(
+            summary(&parsed),
+            vec![
+                (Some("comment-1"), false, "one"),
+                (Some("comment-2"), false, "two"),
+            ]
+        );
+    }
+
+    #[test]
+    /// What: A pinned comment repeated under Latest is reported once, pinned.
+    ///
+    /// Inputs:
+    /// - Comment 7 under Pinned, again under Latest with different content.
+    ///
+    /// Output:
+    /// - One `comment-7`, pinned, content of the first div.
+    ///
+    /// Details:
+    /// - Regression pin for first-occurrence dedup and first content div.
+    fn pinned_comment_repeated_in_latest_section_is_kept_once() {
+        let html = page_of(&[
+            PINNED_H.into(),
+            comment_html(7, "a", D1, "<p>first</p>"),
+            LATEST_H.into(),
+            comment_html(7, "a", D1, "<p>second</p>"),
+            comment_html(8, "b", D2, "<p>regular</p>"),
+        ]);
+        let parsed = parse_comments_html(&html, "yay").expect("parse");
+        assert_eq!(
+            summary(&parsed),
+            vec![
+                (Some("comment-7"), true, "first"),
+                (Some("comment-8"), false, "regular"),
+            ]
+        );
+    }
+
+    #[test]
+    /// What: A comment header without `id` follows the section it sits in.
+    ///
+    /// Inputs:
+    /// - Both headings, then a header without `id` under Latest.
+    ///
+    /// Output:
+    /// - That comment is not pinned.
+    ///
+    /// Details:
+    /// - 0.3.0 pinned any id-less header among the first ten.
+    fn header_without_id_follows_its_section() {
+        let html = page_of(&[
+            PINNED_H.into(),
+            comment_html(1, "a", D1, "<p>pinned</p>"),
+            LATEST_H.into(),
+            format!(
+                "<h4 class=\"comment-header\">nobody commented on \
+                 <a class=\"date\" href=\"#x\">{D2}</a></h4>"
+            ),
+        ]);
+        let parsed = parse_comments_html(&html, "yay").expect("parse");
+        let flags: Vec<_> = parsed
+            .iter()
+            .map(|c| (c.author.as_str(), c.pinned))
+            .collect();
+        assert_eq!(flags, vec![("a", true), ("nobody", false)]);
+    }
+
+    #[test]
+    /// What: Golden output for a realistic page (captured from 0.3.0 parsing).
+    ///
+    /// Inputs:
+    /// - Two pinned and three regular comments with bold, code, relative links
+    ///   and fragment date links.
+    ///
+    /// Output:
+    /// - Exact ids, pinned flags, contents, timestamps and date URLs.
+    ///
+    /// Details:
+    /// - Values match the `html_to_formatted_text` rules; `date` is not asserted.
+    fn realistic_page_exact_output() {
+        let html = page_of(&[
+            "<div id=\"pkgdetails\"><h2>Package Details: foo 1.0-1</h2></div>".into(),
+            "<div class=\"comments package-comments\"><div class=\"comments-header\">".into(),
+            PINNED_H.into(),
+            "</div>".into(),
+            comment_html(
+                41,
+                "maint",
+                "2025-01-02 10:00 (UTC)",
+                "<p>Please read <strong>before</strong> reporting.</p><p>Use <code>makepkg -si</code>.</p>",
+            ),
+            comment_html(
+                40,
+                "maint",
+                "2025-03-04 11:30 (UTC)",
+                "<p>See <a href=\"/packages/foo\">foo</a> for details.</p>",
+            ),
+            "</div><div class=\"comments package-comments\"><div class=\"comments-header\">".into(),
+            LATEST_H.into(),
+            "</div>".into(),
+            comment_html(
+                52,
+                "alice",
+                "2025-06-01 08:15 (UTC)",
+                "<p>Build fails with <code>gcc 15</code>.</p>",
+            ),
+            comment_html(
+                51,
+                "bob",
+                "2025-05-20 23:59 (UTC)",
+                "<p><strong>Works</strong> for me.</p>",
+            ),
+            comment_html(
+                50,
+                "carol",
+                "2024-12-31 00:00 (UTC)",
+                "<p>Patch at <a href=\"/packages/foo-git\">foo-git</a>.</p>",
+            ),
+            "</div>".into(),
+        ]);
+        let parsed = parse_comments_html(&html, "foo").expect("parse");
+        assert_eq!(summary(&parsed), GOLDEN_SUMMARY.to_vec());
+        let times: Vec<_> = parsed
+            .iter()
+            .map(|c| (c.date_timestamp, c.date_url.as_deref()))
+            .collect();
+        assert_eq!(times, GOLDEN_TIMES.to_vec());
+    }
+
+    #[test]
+    /// What: SOL-19: each of 500 comments gets its own content div.
+    ///
+    /// Inputs:
+    /// - Generated page: both headings first, then 500 headers, then 500 divs.
+    ///
+    /// Output:
+    /// - 500 regular comments, `comment-{i}` has content `c{i}`.
+    ///
+    /// Details:
+    /// - Pins content matching through the id map; no timing assertion.
+    fn many_comments_each_get_their_own_content() {
+        let html = scaling_page(500);
+        let parsed = parse_comments_html(&html, "yay").expect("parse");
+        assert_eq!(parsed.len(), 500);
+        for comment in &parsed {
+            let id = comment.id.as_deref().expect("id");
+            let index = id.strip_prefix("comment-").expect("prefix");
+            assert_eq!(comment.content, format!("c{index}"));
+            assert!(!comment.pinned, "{id} pinned");
+        }
+    }
+
+    /// What: Build the SOL-19 scaling page.
+    ///
+    /// Inputs:
+    /// - `count`: Number of comments.
+    ///
+    /// Output:
+    /// - Page with both headings, then all headers, then all content divs.
+    ///
+    /// Details:
+    /// - Ported from the verifier repro `page(count)`, with distinct contents.
+    fn scaling_page(count: usize) -> String {
+        use std::fmt::Write as _;
+        let mut html = String::from("<html><body>");
+        html.push_str(PINNED_H);
+        html.push_str(LATEST_H);
+        for index in 0..count {
+            let _ = write!(
+                html,
+                "<h4 id=\"comment-{index}\" class=\"comment-header\">u commented on <a class=\"date\" href=\"#comment-{index}\">2025-05-15 03:55 (UTC)</a></h4>"
+            );
+        }
+        for index in 0..count {
+            let _ = write!(
+                html,
+                "<div id=\"comment-{index}-content\" class=\"article-content\"><p>c{index}</p></div>"
+            );
+        }
+        html.push_str("</body></html>");
+        html
+    }
+
+    #[test]
+    #[ignore = "measurement; run with --release --ignored --nocapture"]
+    /// What: SOL-19 measurement: parse time for growing comment counts.
+    ///
+    /// Inputs:
+    /// - Scaling pages with 2000..16000 comments.
+    ///
+    /// Output:
+    /// - Timings on stderr; no assertion on time.
+    ///
+    /// Details:
+    /// - Expect roughly linear growth after the one-pass index.
+    fn sol19_comment_parse_scaling() {
+        for count in [2_000usize, 4_000, 8_000, 16_000] {
+            let html = scaling_page(count);
+            assert!(html.len() <= MAX_AUR_COMMENTS_RESPONSE_BYTES);
+            let start = std::time::Instant::now();
+            let parsed = parse_comments_html(&html, "yay").expect("parse");
+            eprintln!(
+                "comments n={count} bytes={} parsed={} elapsed={:?}",
+                html.len(),
+                parsed.len(),
+                start.elapsed()
+            );
+        }
+    }
+
+    /// Captured from the 0.3.0 parser; checked by hand against the
+    /// `html_to_formatted_text` rules (relative hrefs are kept verbatim).
+    const GOLDEN_SUMMARY: [(Option<&str>, bool, &str); 5] = [
+        (
+            Some("comment-40"),
+            true,
+            "See [foo](/packages/foo) for details.",
+        ),
+        (
+            Some("comment-41"),
+            true,
+            "Please read **before** reporting.\n\nUse `makepkg -si`.",
+        ),
+        (Some("comment-52"), false, "Build fails with `gcc 15`."),
+        (Some("comment-51"), false, "**Works** for me."),
+        (
+            Some("comment-50"),
+            false,
+            "Patch at [foo-git](/packages/foo-git).",
+        ),
+    ];
+    /// UTC timestamps computed independently from the fixture dates.
+    const GOLDEN_TIMES: [(Option<i64>, Option<&str>); 5] = [
+        (
+            Some(1_741_087_800),
+            Some("https://aur.archlinux.org/packages/foo#comment-40"),
+        ),
+        (
+            Some(1_735_812_000),
+            Some("https://aur.archlinux.org/packages/foo#comment-41"),
+        ),
+        (
+            Some(1_748_765_700),
+            Some("https://aur.archlinux.org/packages/foo#comment-52"),
+        ),
+        (
+            Some(1_747_785_540),
+            Some("https://aur.archlinux.org/packages/foo#comment-51"),
+        ),
+        (
+            Some(1_735_603_200),
+            Some("https://aur.archlinux.org/packages/foo#comment-50"),
+        ),
+    ];
 }
