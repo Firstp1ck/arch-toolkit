@@ -73,7 +73,7 @@ pub async fn search(client: &ArchClient, query: &str) -> Result<Vec<AurPackage>>
     debug!(query = trimmed_query, url = %url, "searching AUR");
 
     // Apply rate limiting for archlinux.org
-    let _permit = if is_archlinux_url(&url) {
+    let permit = if is_archlinux_url(&url) {
         rate_limit_archlinux().await
     } else {
         // For non-archlinux.org URLs, we don't need rate limiting
@@ -95,6 +95,8 @@ pub async fn search(client: &ArchClient, query: &str) -> Result<Vec<AurPackage>>
     } else {
         perform_search_request(http_client, &url, trimmed_query).await
     }?;
+    // The permit only serializes HTTP requests; release it before parsing and cache I/O.
+    drop(permit);
 
     // Store in cache if enabled
     if let Some(cache_config) = client.cache_config()

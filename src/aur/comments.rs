@@ -79,7 +79,7 @@ pub async fn comments(client: &ArchClient, pkgname: &str) -> Result<Vec<AurComme
     debug!(pkgname = %pkgname, url = %url, "fetching AUR comments");
 
     // Apply rate limiting for archlinux.org
-    let _permit = if is_archlinux_url(&url) {
+    let permit = if is_archlinux_url(&url) {
         rate_limit_archlinux().await
     } else {
         return Err(ArchToolkitError::InvalidInput(format!(
@@ -99,6 +99,8 @@ pub async fn comments(client: &ArchClient, pkgname: &str) -> Result<Vec<AurComme
     } else {
         perform_comments_request(http_client, &url, pkgname).await?
     };
+    // The permit only serializes HTTP requests; release it before parsing and cache I/O.
+    drop(permit);
 
     // Parse HTML
     let result = parse_comments_html(&html_text, pkgname)?;

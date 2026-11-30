@@ -79,7 +79,7 @@ pub async fn info(client: &ArchClient, names: &[&str]) -> Result<Vec<AurPackageD
     debug!(names = ?names, url = %url, "fetching AUR package info");
 
     // Apply rate limiting for archlinux.org
-    let _permit = if is_archlinux_url(&url) {
+    let permit = if is_archlinux_url(&url) {
         rate_limit_archlinux().await
     } else {
         return Err(ArchToolkitError::InvalidInput(format!(
@@ -99,6 +99,8 @@ pub async fn info(client: &ArchClient, names: &[&str]) -> Result<Vec<AurPackageD
     } else {
         perform_info_request(http_client, &url, names).await
     }?;
+    // The permit only serializes HTTP requests; release it before parsing and cache I/O.
+    drop(permit);
 
     // Store in cache if enabled
     if let Some(cache_config) = client.cache_config()

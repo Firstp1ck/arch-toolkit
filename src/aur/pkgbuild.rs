@@ -87,7 +87,7 @@ pub async fn pkgbuild(client: &ArchClient, package: &str) -> Result<String> {
     }
 
     // Apply rate limiting for archlinux.org
-    let _permit = if is_archlinux_url(&url) {
+    let permit = if is_archlinux_url(&url) {
         rate_limit_archlinux().await
     } else {
         return Err(ArchToolkitError::InvalidInput(format!(
@@ -107,6 +107,8 @@ pub async fn pkgbuild(client: &ArchClient, package: &str) -> Result<String> {
     } else {
         perform_pkgbuild_request(http_client, &url, package).await?
     };
+    // The permit only serializes HTTP requests; release it before parsing and cache I/O.
+    drop(permit);
 
     debug!(package = %package, len = text.len(), "PKGBUILD fetched successfully");
 
