@@ -205,7 +205,7 @@ pub use mirrors::{
 };
 
 // Re-export cancellable background refresh
-pub use refresh::{IndexRefreshHandle, spawn_index_refresh};
+pub use refresh::{IndexRefreshHandle, spawn_index_refresh, try_spawn_index_refresh};
 
 // Re-export fetch functions
 #[cfg(feature = "index")]

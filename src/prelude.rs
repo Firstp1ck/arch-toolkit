@@ -142,6 +142,7 @@ pub use crate::index::{
     IndexError, IndexFetchOptions, IndexFetchReport, IndexRefreshHandle, detect_enabled_repos,
     fetch_arch_mirrors, fetch_mirrors_from, fetch_official_index_with, generate_mirrorlist,
     load_from_disk, load_from_disk_or_default, save_to_disk, search_official, spawn_index_refresh,
+    try_spawn_index_refresh,
 };
 #[cfg(feature = "index")]
 #[allow(deprecated)]
