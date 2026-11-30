@@ -9,12 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `deps::get_installed_full_version`, `deps::get_installed_full_versions` and `deps::get_available_full_version`, which return `[epoch:]pkgver-pkgrel` exactly as pacman prints it.
+
 ### Changed
 
 - Development: lint toolchain pinned in `rust-toolchain.toml`. CI runs tests independently of clippy and adds semver-checks (against the published release), RustSec audit and rustdoc `-D warnings` gates. `release.fish` runs the same gates plus MSRV checks.
 - Option-like names now give "not found" answers: `deps::get_installed_version` returns `PackageNotFound`, `get_available_version` returns `None`, and `batch_fetch_official_deps` skips them. Test doubles for pacman that read operands by position must expect `--` before them (for example `pacman -Sl -- core`).
+- `DependencyStatus::Installed { version }`, `ToUpgrade { current, required }` and `DependencyDelta.installed_version` now carry the full version including pkgrel (`1.2-1` instead of `1.2`).
+- `sandbox` analysis now reports foreign (AUR/local) installed dependencies like every other dependency, including their version constraints. Before, they were left out of the result.
 
 ### Deprecated
+
+- `deps::get_installed_version` → use `deps::get_installed_full_version`; the old function strips the pkgrel, so `>=1.2-2` cannot be checked. Migration: `get_installed_version(name)` → `get_installed_full_version(name)`.
+- `deps::get_installed_versions` → `deps::get_installed_full_versions`. Migration: `get_installed_versions()` → `get_installed_full_versions()`.
+- `deps::get_available_version` → `deps::get_available_full_version`. Migration: `get_available_version(name)` → `get_available_full_version(name)`.
 
 ### Removed
 
@@ -28,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A cache TTL too large for `Instant` (for example `Duration::MAX`) now means "never expires" instead of panicking; disk-cache expiry no longer overflows.
 - Retry and backoff delays saturate and are capped instead of overflowing; huge `initial_delay_ms` or `Retry-After` values no longer panic in debug builds or wrap to an immediate retry in release builds.
 - Mirror probe paths whose first segment contains `:` are now requested under the mirror base URL.
+- `deps::compare_versions` and `deps::version_satisfies` now follow libalpm `vercmp` exactly. Examples of changed answers (vercmp result): `1.0` < `1.0.0`, `1.0rc2` < `1.0rc10`, `1_a` = `1.a`, `1.0-1.1` = `1.0`, `1.a` < `1.1`, `1.5.0` no longer satisfies `=1.5`. Very long numeric segments and epochs no longer overflow.
+- Installed-or-provided checks use `pacman -T`, so virtual dependencies are recognized through `provides` and file names such as `true` no longer count as installed. Provided dependencies without a version constraint are now reported as satisfied in sandbox analysis.
+- `determine_status` no longer reports `Installed` when a version requirement could not be checked, enforces pkgrel in requirements such as `>=1.2-2`, and no longer reports a provider's version (`pacman -Q rust` printing `rustup ...`) as the dependency's installed version.
+- Dependency resolution checks versioned conflicts (`foo<1`) against the installed version instead of treating them as unconditional.
+- Dependency resolution reports contradictory requirements from different packages (`bar>=2` and `bar<2`) as a conflict, independent of input order.
+- Dependency graph range merging compares bounds with alpm semantics, so equal spellings (`1.001`, `1.1`) and requirements without pkgrel (`=1.0` with `>1.0-1`) no longer give order-dependent or false incompatibilities.
+- Official package details include the epoch in `version` (`2:1.0-1`).
 
 ### Security
 
