@@ -1397,6 +1397,8 @@ pub struct ArchClientBuilder {
     validation_config: Option<ValidationConfig>,
     /// Health check timeout (default: 5 seconds).
     health_check_timeout: Option<Duration>,
+    /// Caller-built HTTP client (default: None, the builder creates one).
+    http_client: Option<ReqwestClient>,
 }
 
 #[cfg(feature = "aur")]
@@ -1420,6 +1422,7 @@ impl ArchClientBuilder {
             cache_config: None,
             validation_config: None,
             health_check_timeout: None,
+            http_client: None,
         }
     }
 
@@ -1713,6 +1716,28 @@ impl ArchClientBuilder {
         self
     }
 
+    /// What: Use a caller-built HTTP client for every request this client makes.
+    ///
+    /// Inputs:
+    /// - `client`: A `reqwest::Client` built with [`crate::http::reqwest`] (the same
+    ///   `reqwest` version arch-toolkit uses).
+    ///
+    /// Output:
+    /// - `Self` for method chaining
+    ///
+    /// Details:
+    /// - Lets the caller own network policy that the builder does not expose, such as
+    ///   the address family (IPv4/IPv6) through a custom DNS resolver, a proxy, local
+    ///   address binding or extra root certificates.
+    /// - The supplied client is used as is: `timeout` and `user_agent` set on this
+    ///   builder are not applied to it, so set them on the client. Retry, cache,
+    ///   validation and health-check settings still apply.
+    #[must_use]
+    pub fn http_client(mut self, client: ReqwestClient) -> Self {
+        self.http_client = Some(client);
+        self
+    }
+
     /// What: Build the `ArchClient` with the configured settings.
     ///
     /// Inputs: None
@@ -1722,7 +1747,8 @@ impl ArchClientBuilder {
     ///
     /// Details:
     /// - Uses configured values or defaults if not set
-    /// - Creates underlying `reqwest::Client` with timeout and user agent
+    /// - Creates the underlying `reqwest::Client` with timeout and user agent, unless one
+    ///   was supplied with [`ArchClientBuilder::http_client`]
     /// - Rate limiting is handled automatically by existing static functions
     ///
     /// # Errors
@@ -1740,11 +1766,14 @@ impl ArchClientBuilder {
             .health_check_timeout
             .unwrap_or_else(|| Duration::from_secs(DEFAULT_HEALTH_CHECK_TIMEOUT_SECS));
 
-        let http_client = ReqwestClient::builder()
-            .timeout(timeout)
-            .user_agent(&user_agent)
-            .build()
-            .map_err(ArchToolkitError::Network)?;
+        let http_client = match self.http_client {
+            Some(client) => client,
+            None => ReqwestClient::builder()
+                .timeout(timeout)
+                .user_agent(&user_agent)
+                .build()
+                .map_err(ArchToolkitError::Network)?,
+        };
 
         // Create cache if config is provided
         let cache = self
@@ -1780,6 +1809,80 @@ impl Default for ArchClientBuilder {
 mod tests {
     use super::*;
     use crate::env::test_support::{capture_warnings, lock_env};
+
+    /// What: Accept one connection on a loopback "proxy" and return its first request line.
+    ///
+    /// Inputs:
+    /// - `listener`: Bound loopback listener.
+    ///
+    /// Output:
+    /// - The bytes the client sent, or `None` if nothing connected within 10 seconds.
+    ///
+    /// Details:
+    /// - Answers `403` so the client fails fast; polls so a missing connection cannot hang the test.
+    fn accept_one_proxy_request(listener: &std::net::TcpListener) -> Option<String> {
+        use std::io::{Read, Write};
+        listener.set_nonblocking(true).ok()?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() > deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        };
+        stream.set_nonblocking(false).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        let mut buf = [0_u8; 1024];
+        let n = stream.read(&mut buf).ok()?;
+        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+    }
+
+    #[tokio::test]
+    /// What: AUR requests go through the client supplied with `http_client`.
+    ///
+    /// Inputs:
+    /// - A caller-built client whose only route is a loopback HTTP proxy.
+    ///
+    /// Output:
+    /// - The proxy receives `CONNECT aur.archlinux.org:443`, and the search fails with its 403.
+    ///
+    /// Details:
+    /// - Offline: the proxy never forwards. A builder that ignored the supplied client would
+    ///   connect directly and the proxy would see nothing.
+    async fn supplied_http_client_is_used_for_aur_requests() {
+        let _limiter = LimiterReset::new();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind proxy fixture");
+        let addr = listener.local_addr().expect("proxy address");
+        let proxy = std::thread::spawn(move || accept_one_proxy_request(&listener));
+        let http = ReqwestClient::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{addr}")).expect("proxy url"))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("caller client");
+        let client = ArchClient::builder()
+            .http_client(http)
+            .retry_enabled(false)
+            .build()
+            .expect("arch client");
+
+        let result = client.aur().search("yay").await;
+
+        let request = proxy.join().expect("proxy thread");
+        assert!(
+            request
+                .as_deref()
+                .is_some_and(|r| r.starts_with("CONNECT aur.archlinux.org:443")),
+            "{request:?}"
+        );
+        assert!(result.is_err());
+    }
 
     #[test]
     fn test_arch_client_new() {
