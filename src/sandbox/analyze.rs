@@ -302,6 +302,8 @@ mod tests {
     /// Details:
     /// - Membership comes from the caller-provided installed set.
     fn membership() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         let (installed, provided) = sets(&["glibc"]);
         let deps = vec![
             "glibc".to_string(),
@@ -327,6 +329,8 @@ mod tests {
     /// Details:
     /// - Uses a fixture-only virtual name so host pacman state cannot make the test pass accidentally.
     fn provided_counts_as_installed() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         let installed: HashSet<String> = HashSet::new();
         let provided: HashSet<String> = HashSet::from(["arch-toolkit-virtual-fixture".to_string()]);
         let deltas = analyze_dependencies(
@@ -368,6 +372,8 @@ mod tests {
     /// Details:
     /// - Exercises the Phase 2 parser integration end to end.
     fn pkgbuild_analysis() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         let pkgbuild = r"
 depends=('glibc' 'missing-dep-xyz')
 makedepends=('cmake')
@@ -395,6 +401,8 @@ optdepends=('cups: printing support')
     /// Details:
     /// - Missing optdepends must not affect readiness.
     fn srcinfo_analysis() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         let srcinfo = "pkgbase = demo\n\tdepends = glibc\n\tmakedepends = rust\n\toptdepends = cups: printing";
         let (installed, provided) = sets(&["glibc", "rust"]);
         let info = analyze_srcinfo("demo", srcinfo, &installed, &provided);
@@ -418,6 +426,8 @@ optdepends=('cups: printing support')
     /// Details:
     /// - Degenerate inputs must not panic.
     fn empty_input() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         let (installed, provided) = sets(&[]);
         let info = analyze_pkgbuild("empty", "", &installed, &provided);
         assert!(

@@ -124,6 +124,8 @@ mod tests {
     /// - Cannot assert specific tools exist (CI environments differ), so this
     ///   validates internal consistency and preference ordering instead.
     fn detection_consistency() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         if let Some(helper) = detect_aur_helper() {
             assert!(is_aur_helper_available(helper));
             // Preference: if paru is available, it must be chosen over yay.

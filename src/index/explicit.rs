@@ -225,6 +225,8 @@ mod tests {
     /// Details:
     /// - Tests that cache parameter is updated correctly for both modes.
     fn refresh_explicit_cache_updates_cache() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         let mut cache = HashSet::new();
         let _result = refresh_explicit_cache(InstalledPackagesMode::AllExplicit, Some(&mut cache));
         // Cache should be updated (may be empty if pacman unavailable, which is OK)
@@ -242,6 +244,8 @@ mod tests {
     /// Details:
     /// - Tests that function works correctly when no cache is provided.
     fn refresh_explicit_cache_without_cache() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         let result_leaf = refresh_explicit_cache(InstalledPackagesMode::LeafOnly, None);
         assert!(result_leaf.is_ok());
 
@@ -291,6 +295,8 @@ mod tests {
     /// Details:
     /// - Tests that function falls back to direct pacman query for both modes.
     fn is_explicit_without_cache() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         // This will query pacman directly
         // Result depends on system state, but should not panic
         let _result_leaf = is_explicit("vim", InstalledPackagesMode::LeafOnly, None);
@@ -310,6 +316,8 @@ mod tests {
     /// Details:
     /// - Tests that async version works correctly for both modes.
     async fn refresh_explicit_cache_async_works() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         let mut cache = HashSet::new();
         let result =
             refresh_explicit_cache_async(InstalledPackagesMode::AllExplicit, Some(&mut cache))

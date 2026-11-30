@@ -578,6 +578,8 @@ mod tests {
 
     #[test]
     fn test_is_package_installed_or_provided_direct_install() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         let installed = HashSet::from(["pacman".to_string(), "vim".to_string()]);
         let provided = HashSet::from(["arch-toolkit-virtual-fixture".to_string()]);
         assert!(is_package_installed_or_provided(
@@ -602,6 +604,8 @@ mod tests {
     #[test]
     #[ignore = "Requires pacman to be available"]
     fn test_get_installed_packages_integration() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         if let Ok(packages) = get_installed_packages() {
             // Should have at least some packages on a real system
             // But we can't assert exact count since it varies
@@ -612,6 +616,8 @@ mod tests {
     #[test]
     #[ignore = "Requires pacman to be available"]
     fn test_get_upgradable_packages_integration() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         if let Ok(packages) = get_upgradable_packages() {
             // May be empty if system is up to date
             println!("Found {} upgradable packages", packages.len());
@@ -621,6 +627,8 @@ mod tests {
     #[test]
     #[ignore = "Requires pacman to be available and package to be installed"]
     fn test_get_installed_version_integration() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         // Test with a package that should be installed (pacman itself)
         if let Ok(version) = get_installed_version("pacman") {
             assert_ne!(version, "");
@@ -631,6 +639,8 @@ mod tests {
     #[test]
     #[ignore = "Requires pacman to be available and package in repos"]
     fn test_get_available_version_integration() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         // Test with a package that should be in repos
         if let Some(version) = get_available_version("pacman") {
             assert_ne!(version, "");

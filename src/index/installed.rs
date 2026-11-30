@@ -231,6 +231,8 @@ mod tests {
     /// Details:
     /// - Tests that cache parameter is updated correctly.
     fn refresh_installed_cache_updates_cache() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         let mut cache = HashSet::new();
         let _result = refresh_installed_cache(Some(&mut cache));
         // Cache should be updated (may be empty if pacman unavailable, which is OK)
@@ -249,6 +251,8 @@ mod tests {
     /// Details:
     /// - Tests that function works correctly when no cache is provided.
     fn refresh_installed_cache_without_cache() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         let result = refresh_installed_cache(None);
         assert!(result.is_ok());
         // Result may be empty if pacman unavailable, which is graceful degradation
@@ -284,6 +288,8 @@ mod tests {
     /// Details:
     /// - Tests that function falls back to direct pacman query.
     fn is_installed_without_cache() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         // This will query pacman directly
         // Result depends on system state, but should not panic
         let _result = is_installed("vim", None);
@@ -301,6 +307,8 @@ mod tests {
     /// Details:
     /// - Tests that function returns correct type and handles errors gracefully.
     fn get_installed_packages_returns_hashset() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         let result = get_installed_packages();
         assert!(result.is_ok());
         // Result may be empty if pacman unavailable, which is graceful degradation
@@ -319,6 +327,8 @@ mod tests {
     /// Details:
     /// - Tests that async version works correctly.
     async fn refresh_installed_cache_async_works() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         let mut cache = HashSet::new();
         let result = refresh_installed_cache_async(Some(&mut cache)).await;
         assert!(result.is_ok());

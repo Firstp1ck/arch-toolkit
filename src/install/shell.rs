@@ -305,6 +305,8 @@ mod tests {
     /// Details:
     /// - Keeps the check portable across CI environments.
     fn path_lookup() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         assert!(command_on_path("sh"));
         assert!(!command_on_path("definitely-not-a-real-binary-xyz"));
     }

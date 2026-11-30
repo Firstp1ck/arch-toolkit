@@ -206,6 +206,8 @@ mod tests {
     /// Details:
     /// - Tests that function returns correct type and handles errors gracefully.
     fn get_installed_packages_returns_hashset() {
+        #[cfg(unix)]
+        let _tools = super::common::fake_tools::ToolPathGuard::host();
         let result = get_installed_packages();
         assert!(result.is_ok());
         // Result may be empty if pacman unavailable, which is graceful degradation

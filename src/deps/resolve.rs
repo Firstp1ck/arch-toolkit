@@ -1308,6 +1308,8 @@ mod tests {
 
     #[test]
     fn test_determine_status_not_installed() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         let installed = HashSet::new();
         let provided = HashSet::new();
         let upgradable = HashSet::new();
@@ -1405,6 +1407,8 @@ mod tests {
     #[test]
     #[ignore = "Requires pacman to be available"]
     fn test_dependency_resolver_resolve_integration() {
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         let resolver = DependencyResolver::new();
         let packages = vec![PackageRef {
             name: "pacman".to_string(),

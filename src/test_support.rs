@@ -7,8 +7,9 @@
 //! - [`FakeTools::isolate_path`] sets `PATH` to the fake directory only, so host
 //!   `pacman`/`paru`/`yay`/`sudo`/`doas` are invisible. An empty [`FakeTools`]
 //!   simulates "tool not installed" (every spawn fails with `NotFound`).
-//! - Every test that spawns `pacman`, `paru` or `yay` (fake or real) holds a
-//!   [`ToolPathGuard`] for its whole duration, also across `.await`.
+//! - Every test that spawns `pacman`, `paru` or `yay` (fake or real), or looks up
+//!   `PATH`, holds a [`ToolPathGuard`] for its whole duration, also across `.await`.
+//!   Tests using the host tools take it with [`ToolPathGuard::host`].
 //! - Each test binary has its own lock, so the guard serializes tests within one
 //!   binary only (the lib unit tests, or one integration-test file).
 
@@ -298,7 +299,7 @@ impl FakeTools {
 /// What: RAII guard owning `PATH` for one test.
 ///
 /// Inputs:
-/// - Created by [`FakeTools::isolate_path`].
+/// - Created by [`FakeTools::isolate_path`] or [`ToolPathGuard::host`].
 ///
 /// Output:
 /// - Restores the previous `PATH` (or unsets it) on drop, also after a panic.
@@ -313,6 +314,29 @@ pub struct ToolPathGuard {
 }
 
 impl ToolPathGuard {
+    /// What: Hold the tool lock while a test uses the host `PATH` unchanged.
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - Guard that keeps the current `PATH` and restores that same value on drop.
+    ///
+    /// Details:
+    /// - For tests that spawn host tools (`pacman`, `paru`, `yay`, ...) or look up `PATH`
+    ///   without a fake. Without it they can run while a parallel fake test has isolated
+    ///   `PATH`, then call the fake tool (polluting its invocation log) or miss host binaries.
+    pub fn host() -> Self {
+        let lock = TOOL_PATH_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let original = std::env::var_os("PATH");
+        Self {
+            _lock: lock,
+            original,
+        }
+    }
+
     /// What: Take the lock and replace `PATH`.
     ///
     /// Inputs:

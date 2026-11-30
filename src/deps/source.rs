@@ -404,6 +404,8 @@ mod tests {
     /// - Integration test that requires pacman to be available.
     fn test_determine_dependency_source_integration() {
         use crate::deps::get_installed_packages;
+        #[cfg(unix)]
+        let _tools = crate::test_support::ToolPathGuard::host();
         // Test with a package that should be installed (pacman itself)
         if let Ok(installed) = get_installed_packages()
             && installed.contains("pacman")
