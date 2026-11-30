@@ -168,6 +168,7 @@
 //! - [`examples/resolve_example.rs`](https://github.com/Firstp1ck/arch-toolkit/blob/main/examples/resolve_example.rs) - Dependency resolution examples
 //! - [`examples/reverse_example.rs`](https://github.com/Firstp1ck/arch-toolkit/blob/main/examples/reverse_example.rs) - Reverse dependency analysis examples
 
+mod deptest;
 mod graph;
 mod parse;
 mod pkgbuild;
@@ -178,15 +179,19 @@ mod source;
 mod srcinfo;
 mod version;
 
+pub(crate) use deptest::{DepTest, run_deptest};
+
 // Re-export parsing functions
 pub use graph::DependencyMetadataProvider;
 pub use parse::{parse_dep_spec, parse_pacman_si_conflicts, parse_pacman_si_deps};
 pub use pkgbuild::{parse_pkgbuild_conflicts, parse_pkgbuild_deps};
 pub use query::{
-    get_available_version, get_foreign_packages, get_installed_packages, get_installed_version,
-    get_installed_versions, get_provided_packages, get_upgradable_packages,
-    is_package_installed_or_provided,
+    get_available_full_version, get_foreign_packages, get_installed_full_version,
+    get_installed_full_versions, get_installed_packages, get_provided_packages,
+    get_upgradable_packages, is_package_installed_or_provided,
 };
+#[allow(deprecated)]
+pub use query::{get_available_version, get_installed_version, get_installed_versions};
 pub use resolve::{
     DependencyResolver, batch_fetch_official_deps, determine_status, fetch_package_conflicts,
 };

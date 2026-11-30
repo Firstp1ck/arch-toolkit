@@ -8,9 +8,10 @@ use crate::deps::graph::{DependencyMetadataProvider, resolve_dependency_graph};
 use crate::deps::parse::{parse_dep_spec, parse_pacman_si_conflicts, parse_pacman_si_deps};
 use crate::deps::pkgbuild::parse_pkgbuild_deps;
 use crate::deps::query::{
-    get_available_version, get_installed_packages, get_installed_version, get_provided_packages,
-    get_upgradable_packages, is_package_installed_or_provided,
+    get_available_full_version, get_installed_full_version, get_installed_packages,
+    get_provided_packages, get_upgradable_packages,
 };
+use crate::deps::run_deptest;
 use crate::deps::source::{determine_dependency_source, is_system_package};
 use crate::deps::version::version_satisfies;
 use crate::error::Result;
@@ -38,10 +39,17 @@ type PkgbuildCacheFn = dyn Fn(&str) -> Option<String> + Send + Sync;
 /// - Returns a `DependencyStatus` describing whether installation, upgrade, or no action is needed.
 ///
 /// Details:
-/// - Combines local database queries with helper functions to capture upgrade requirements.
-/// - Uses `is_package_installed_or_provided()` to check if package is available.
-/// - Uses `get_installed_version()` and `get_available_version()` for version checking.
-/// - Uses `version_satisfies()` for version requirement validation.
+/// - Reads the full installed version (`[epoch:]pkgver-pkgrel`) with
+///   [`get_installed_full_version`](crate::deps::get_installed_full_version) and checks the
+///   requirement with [`version_satisfies`](crate::deps::version_satisfies) (alpm rules).
+/// - Asks one batched `pacman -T` only for what local data cannot decide: presence of a name
+///   that is neither in the caller sets nor installed under that name, and a requirement the
+///   installed version does not satisfy (another package may provide it).
+/// - A requirement that neither the installed version nor `pacman -T` confirms yields
+///   `ToUpgrade { current, required }`, never `Installed`; `current` is `"installed"` when no
+///   package of that exact name is installed.
+/// - Upgradable dependencies report the full repository version from
+///   [`get_available_full_version`](crate::deps::get_available_full_version).
 ///
 /// # Example
 ///
@@ -63,68 +71,45 @@ pub fn determine_status<S: BuildHasher>(
     provided: &HashSet<String, S>,
     upgradable: &HashSet<String, S>,
 ) -> DependencyStatus {
-    // Check if package is installed or provided by an installed package
-    if !is_package_installed_or_provided(name, installed, provided) {
+    let in_sets = installed.contains(name) || provided.contains(name);
+    let installed_version = get_installed_full_version(name).ok();
+    let spec = format!("{name}{version_req}");
+    let locally_satisfied = version_req.is_empty()
+        || installed_version
+            .as_deref()
+            .is_some_and(|version| version_satisfies(version, version_req));
+
+    let mut ask = Vec::new();
+    if !in_sets && installed_version.is_none() {
+        ask.push(name.to_string());
+    }
+    if !locally_satisfied {
+        ask.push(spec.clone());
+    }
+    let deptest = run_deptest(&ask);
+
+    let present = in_sets || installed_version.is_some() || deptest.satisfied(name) == Some(true);
+    if !present {
         return DependencyStatus::ToInstall;
     }
-
-    // Check if package is upgradable (even without version requirement)
-    let is_upgradable = upgradable.contains(name);
-
-    // If version requirement is specified, check if it matches
-    if !version_req.is_empty() {
-        // Try to get installed version
-        if let Ok(installed_version) = get_installed_version(name) {
-            // Check if version requirement is satisfied
-            if !version_satisfies(&installed_version, version_req) {
-                return DependencyStatus::ToUpgrade {
-                    current: installed_version,
-                    required: version_req.to_string(),
-                };
-            }
-            // Version requirement satisfied, but check if package is upgradable anyway
-            if is_upgradable {
-                // Get available version from pacman -Si if possible
-                let available_version =
-                    get_available_version(name).unwrap_or_else(|| "newer".to_string());
-                return DependencyStatus::ToUpgrade {
-                    current: installed_version,
-                    required: available_version,
-                };
-            }
-            return DependencyStatus::Installed {
-                version: installed_version,
-            };
-        }
+    let current = || {
+        installed_version
+            .clone()
+            .unwrap_or_else(|| "installed".to_string())
+    };
+    if !locally_satisfied && deptest.satisfied(&spec) != Some(true) {
+        return DependencyStatus::ToUpgrade {
+            current: current(),
+            required: version_req.to_string(),
+        };
     }
-
-    // Installed but no version check needed - check if upgradable
-    if is_upgradable {
-        match get_installed_version(name) {
-            Ok(current_version) => {
-                let available_version =
-                    get_available_version(name).unwrap_or_else(|| "newer".to_string());
-                return DependencyStatus::ToUpgrade {
-                    current: current_version,
-                    required: available_version,
-                };
-            }
-            Err(_) => {
-                return DependencyStatus::ToUpgrade {
-                    current: "installed".to_string(),
-                    required: "newer".to_string(),
-                };
-            }
-        }
+    if upgradable.contains(name) {
+        return DependencyStatus::ToUpgrade {
+            current: current(),
+            required: get_available_full_version(name).unwrap_or_else(|| "newer".to_string()),
+        };
     }
-
-    // Installed and up-to-date - get actual version
-    get_installed_version(name).map_or_else(
-        |_| DependencyStatus::Installed {
-            version: "installed".to_string(),
-        },
-        |version| DependencyStatus::Installed { version },
-    )
+    DependencyStatus::Installed { version: current() }
 }
 
 /// What: Batch fetch dependency lists for multiple official packages using `pacman -Si`.

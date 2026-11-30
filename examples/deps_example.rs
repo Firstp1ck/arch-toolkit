@@ -92,8 +92,8 @@ fn main() -> arch_toolkit::error::Result<()> {
     use arch_toolkit::deps::{
         DependencyGraphConfig, DependencyResolver, ReverseDependencyAnalyzer,
         batch_fetch_official_deps, compare_versions, determine_dependency_source, determine_status,
-        extract_major_component, fetch_package_conflicts, get_available_version,
-        get_installed_packages, get_installed_required_by, get_installed_version,
+        extract_major_component, fetch_package_conflicts, get_available_full_version,
+        get_installed_full_version, get_installed_packages, get_installed_required_by,
         get_provided_packages, get_upgradable_packages, has_installed_required_by,
         is_major_version_bump, is_package_installed_or_provided, is_system_package, parse_dep_spec,
         parse_pacman_si_conflicts, parse_pacman_si_deps, parse_pkgbuild_conflicts,
@@ -272,12 +272,12 @@ conflicts = conflicting-pkg
         Err(e) => println!("  Error getting upgradable packages: {}", e),
     }
 
-    match get_installed_version("pacman") {
+    match get_installed_full_version("pacman") {
         Ok(version) => println!("  Installed pacman version: {}", version),
         Err(e) => println!("  Error getting installed version: {}", e),
     }
 
-    if let Some(version) = get_available_version("pacman") {
+    if let Some(version) = get_available_full_version("pacman") {
         println!("  Available pacman version: {}", version);
     }
 

@@ -1,10 +1,14 @@
 //! Package querying functions for dependency resolution.
 //!
 //! This module provides functions to query the pacman database for installed packages,
-//! upgradable packages, provided packages, and package versions. All functions gracefully
-//! degrade when pacman is unavailable, returning empty sets or None as appropriate.
+//! upgradable packages, provided packages, and package versions. Full versions
+//! (`[epoch:]pkgver-pkgrel`) come from [`get_installed_full_version`],
+//! [`get_installed_full_versions`] and [`get_available_full_version`]; installed-or-provided
+//! checks ask `pacman -T`. All functions gracefully degrade when pacman is unavailable,
+//! returning empty sets or None as appropriate.
 
 use crate::cli_operands::{END_OF_OPTIONS, is_option_like};
+use crate::deps::run_deptest;
 use crate::error::{ArchToolkitError, Result};
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
@@ -186,51 +190,6 @@ pub fn get_provided_packages<S: BuildHasher + Default>(
     HashSet::default()
 }
 
-/// What: Check if a specific package name is provided by any installed package (lazy check).
-///
-/// Inputs:
-/// - `name`: Package name to check.
-/// - `installed`: Set of installed package names (unused, kept for API compatibility).
-///
-/// Output:
-/// - Returns `Some(package_name)` if the name is provided by an installed package, `None` otherwise.
-///
-/// Details:
-/// - Uses `pacman -Qqo` to efficiently check if any installed package provides the name.
-/// - This is much faster than querying all packages upfront.
-/// - Returns the name of the providing package for debugging purposes.
-fn check_if_provided<S: BuildHasher>(
-    name: &str,
-    _installed: &HashSet<String, S>,
-) -> Option<String> {
-    if is_option_like(name) {
-        tracing::debug!("Skipping pacman -Qqo {}: operand starts with '-'", name);
-        return None;
-    }
-    // Use pacman -Qqo to check which package provides this name
-    // This is efficient - pacman does the lookup internally
-    let output = Command::new("pacman")
-        .args(["-Qqo", END_OF_OPTIONS, name])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
-
-    match output {
-        Ok(output) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let providing_pkg = text.lines().next().map(|s| s.trim().to_string());
-            if let Some(providing_pkg) = &providing_pkg {
-                tracing::debug!("{} is provided by {}", name, providing_pkg);
-            }
-            providing_pkg
-        }
-        _ => None,
-    }
-}
-
 /// What: Check if a package is installed or provided by an installed package.
 ///
 /// Inputs:
@@ -243,8 +202,11 @@ fn check_if_provided<S: BuildHasher>(
 ///
 /// Details:
 /// - First checks the caller-supplied installed and provided sets.
-/// - Then lazily checks unresolved names using `pacman -Qqo`.
-/// - This preserves deterministic injected-set behavior while retaining efficient host fallback.
+/// - Then asks `pacman -T` whether an installed package is named `name` or provides it (alpm
+///   dependency semantics). `pacman -Qqo` (file ownership) is no longer used, so file names
+///   such as `true` do not count.
+/// - Names starting with `-` and names pacman cannot answer for (missing or failing pacman)
+///   are reported as not installed.
 ///
 /// # Example
 ///
@@ -266,41 +228,42 @@ pub fn is_package_installed_or_provided<S: BuildHasher>(
         return true;
     }
 
-    // Lazy host fallback avoids building the full provides set for normal callers.
-    check_if_provided(name, installed).is_some()
+    run_deptest(&[name.to_string()])
+        .satisfied(name)
+        .unwrap_or(false)
 }
 
-/// What: Retrieve the locally installed version of a package.
+/// What: Retrieve the full locally installed version (`[epoch:]pkgver-pkgrel`) of a package.
 ///
 /// Inputs:
-/// - `name`: Package to query via `pacman -Q`.
+/// - `name`: Package to query via `pacman -Q -- name`.
 ///
 /// Output:
-/// - Returns `Ok(String)` with the installed version string on success.
+/// - Returns `Ok(String)` with the version exactly as pacman prints it (e.g. `1:2.0-3`).
 /// - Returns `Err(ArchToolkitError::PackageNotFound)` if the package is not installed.
 /// - Returns `Err(ArchToolkitError::Parse)` if the version string cannot be parsed.
 ///
 /// Details:
-/// - Normalizes versions by removing revision suffixes to facilitate requirement comparisons.
-/// - Parses format: "name version" or "name version-revision".
-/// - Strips revision suffix (e.g., "1.2.3-1" -> "1.2.3").
+/// - Parses format: "name version"; the pkgrel is kept, so requirements such as `>=1.2-2`
+///   can be checked against the result.
+/// - Names starting with `-` return `PackageNotFound` without spawning pacman.
 /// - Sets `LC_ALL=C` and `LANG=C` for consistent locale-independent output.
 ///
 /// # Errors
 ///
-/// - Returns `PackageNotFound` when the package is not installed.
-/// - Returns `Parse` when the version string cannot be parsed from command output.
+/// - Returns `PackageNotFound` when the package is not installed (or the name starts with `-`).
+/// - Returns `Parse` when pacman cannot be run or its output has no version.
 ///
 /// # Example
 ///
 /// ```no_run
-/// use arch_toolkit::deps::get_installed_version;
+/// use arch_toolkit::deps::get_installed_full_version;
 ///
-/// let version = get_installed_version("pacman")?;
+/// let version = get_installed_full_version("pacman")?;
 /// println!("Installed version: {}", version);
 /// # Ok::<(), arch_toolkit::error::ArchToolkitError>(())
 /// ```
-pub fn get_installed_version(name: &str) -> Result<String> {
+pub fn get_installed_full_version(name: &str) -> Result<String> {
     if is_option_like(name) {
         tracing::debug!("Skipping pacman -Q {}: operand starts with '-'", name);
         return Err(ArchToolkitError::PackageNotFound {
@@ -327,10 +290,7 @@ pub fn get_installed_version(name: &str) -> Result<String> {
     if let Some(line) = text.lines().next() {
         // Format: "name version" or "name version-revision"
         if let Some(space_pos) = line.find(' ') {
-            let version = line[space_pos + 1..].trim();
-            // Remove revision suffix if present (e.g., "1.2.3-1" -> "1.2.3")
-            let version = version.split('-').next().unwrap_or(version);
-            return Ok(version.to_string());
+            return Ok(line[space_pos + 1..].trim().to_string());
         }
     }
 
@@ -339,34 +299,86 @@ pub fn get_installed_version(name: &str) -> Result<String> {
     )))
 }
 
-/// What: Retrieve the versions of all installed packages in one pacman invocation.
+/// What: Retrieve the locally installed version of a package.
+///
+/// Inputs:
+/// - `name`: Package to query via `pacman -Q`.
+///
+/// Output:
+/// - Returns `Ok(String)` with the installed version string on success.
+/// - Returns `Err(ArchToolkitError::PackageNotFound)` if the package is not installed.
+/// - Returns `Err(ArchToolkitError::Parse)` if the version string cannot be parsed.
+///
+/// Details:
+/// - Normalizes versions by removing revision suffixes to facilitate requirement comparisons.
+/// - Parses format: "name version" or "name version-revision".
+/// - Strips revision suffix (e.g., "1.2.3-1" -> "1.2.3").
+/// - Sets `LC_ALL=C` and `LANG=C` for consistent locale-independent output.
+/// - Deprecated since 0.4.0: use [`get_installed_full_version`], which keeps the pkgrel.
+///
+/// # Errors
+///
+/// - Returns `PackageNotFound` when the package is not installed.
+/// - Returns `Parse` when the version string cannot be parsed from command output.
+///
+/// # Example
+///
+/// ```no_run
+/// use arch_toolkit::deps::get_installed_full_version;
+///
+/// let version = get_installed_full_version("pacman")?;
+/// println!("Installed version: {}", version);
+/// # Ok::<(), arch_toolkit::error::ArchToolkitError>(())
+/// ```
+#[deprecated(
+    since = "0.4.0",
+    note = "use `arch_toolkit::deps::get_installed_full_version` instead; this function strips the pkgrel, so requirements such as `>=1.2-2` cannot be checked against its result"
+)]
+pub fn get_installed_version(name: &str) -> Result<String> {
+    get_installed_full_version(name).map(|version| strip_pkgrel_legacy(&version))
+}
+
+/// What: Reproduce the 0.3.0 pkgrel stripping of the deprecated version queries.
+///
+/// Inputs:
+/// - `version`: Full version as printed by pacman.
+///
+/// Output:
+/// - Text before the first `-` (`1:2.0-3` → `1:2.0`).
+///
+/// Details:
+/// - Kept byte-identical to the old inline `split('-')` so deprecated callers see no change.
+fn strip_pkgrel_legacy(version: &str) -> String {
+    version.split('-').next().unwrap_or(version).to_string()
+}
+
+/// What: Full versions of all installed packages from one `pacman -Q` call.
 ///
 /// Inputs:
 /// - (none): Invokes `pacman -Q` to list every installed package with its version.
 ///
 /// Output:
-/// - Map from package name to installed version (revision suffix stripped,
-///   e.g. `1.2.3-1` -> `1.2.3`, matching [`get_installed_version`]).
+/// - Map from package name to `[epoch:]pkgver-pkgrel` exactly as pacman prints it.
 /// - Empty map on failure (graceful degradation).
 ///
 /// Details:
 /// - One subprocess for the whole system — use this instead of calling
-///   [`get_installed_version`] in a loop (e.g. build-preflight analysis of a
+///   [`get_installed_full_version`] in a loop (e.g. build-preflight analysis of a
 ///   long dependency list).
 /// - Sets `LC_ALL=C` and `LANG=C` for consistent locale-independent output.
 ///
 /// # Example
 ///
 /// ```no_run
-/// use arch_toolkit::deps::get_installed_versions;
+/// use arch_toolkit::deps::get_installed_full_versions;
 ///
-/// let versions = get_installed_versions();
+/// let versions = get_installed_full_versions();
 /// if let Some(version) = versions.get("pacman") {
 ///     println!("pacman {version}");
 /// }
 /// ```
 #[must_use]
-pub fn get_installed_versions() -> HashMap<String, String> {
+pub fn get_installed_full_versions() -> HashMap<String, String> {
     tracing::debug!("Running: pacman -Q");
     let output = Command::new("pacman")
         .args(["-Q"])
@@ -383,9 +395,7 @@ pub fn get_installed_versions() -> HashMap<String, String> {
             text.lines()
                 .filter_map(|line| {
                     let (name, version) = line.trim().split_once(' ')?;
-                    let version = version.trim();
-                    let version = version.split('-').next().unwrap_or(version);
-                    Some((name.to_string(), version.to_string()))
+                    Some((name.to_string(), version.trim().to_string()))
                 })
                 .collect()
         }
@@ -399,6 +409,43 @@ pub fn get_installed_versions() -> HashMap<String, String> {
             HashMap::new()
         }
     }
+}
+
+/// What: Retrieve the versions of all installed packages in one pacman invocation.
+///
+/// Inputs:
+/// - (none): Invokes `pacman -Q` to list every installed package with its version.
+///
+/// Output:
+/// - Map from package name to installed version (revision suffix stripped,
+///   e.g. `1.2.3-1` -> `1.2.3`, matching the deprecated `get_installed_version`).
+/// - Empty map on failure (graceful degradation).
+///
+/// Details:
+/// - One subprocess for the whole system.
+/// - Sets `LC_ALL=C` and `LANG=C` for consistent locale-independent output.
+/// - Deprecated since 0.4.0: use [`get_installed_full_versions`], which keeps the pkgrel.
+///
+/// # Example
+///
+/// ```no_run
+/// use arch_toolkit::deps::get_installed_full_versions;
+///
+/// let versions = get_installed_full_versions();
+/// if let Some(version) = versions.get("pacman") {
+///     println!("pacman {version}");
+/// }
+/// ```
+#[deprecated(
+    since = "0.4.0",
+    note = "use `arch_toolkit::deps::get_installed_full_versions` instead; this function strips the pkgrel, so requirements such as `>=1.2-2` cannot be checked against its values"
+)]
+#[must_use]
+pub fn get_installed_versions() -> HashMap<String, String> {
+    get_installed_full_versions()
+        .into_iter()
+        .map(|(name, version)| (name, strip_pkgrel_legacy(&version)))
+        .collect()
 }
 
 /// What: Enumerate foreign (locally installed, not in any sync repo) packages.
@@ -452,17 +499,17 @@ pub fn get_foreign_packages() -> HashSet<String> {
     }
 }
 
-/// What: Query the repositories for the latest available version of a package.
+/// What: Full repository version (`[epoch:]pkgver-pkgrel`) of a package from `pacman -Si`.
 ///
 /// Inputs:
 /// - `name`: Package name looked up via `pacman -Si`.
 ///
 /// Output:
-/// - Returns `Some(String)` with the version string advertised in the repositories.
-/// - Returns `None` on failure (package not found in repos or command error).
+/// - Returns `Some(String)` with the version exactly as the repositories advertise it.
+/// - Returns `None` when not found, pacman is unavailable, or the name starts with `-`.
 ///
 /// Details:
-/// - Strips revision suffixes (e.g., `-1`) so comparisons focus on the base semantic version.
+/// - Keeps the pkgrel, so pkgrel-only updates are visible.
 /// - Parses "Version: x.y.z" line from pacman -Si output.
 /// - Sets `LC_ALL=C` and `LANG=C` for consistent locale-independent output.
 /// - Gracefully degrades by returning `None` if pacman is unavailable or package not found.
@@ -470,14 +517,14 @@ pub fn get_foreign_packages() -> HashSet<String> {
 /// # Example
 ///
 /// ```no_run
-/// use arch_toolkit::deps::get_available_version;
+/// use arch_toolkit::deps::get_available_full_version;
 ///
-/// if let Some(version) = get_available_version("pacman") {
+/// if let Some(version) = get_available_full_version("pacman") {
 ///     println!("Available version: {}", version);
 /// }
 /// ```
 #[must_use]
-pub fn get_available_version(name: &str) -> Option<String> {
+pub fn get_available_full_version(name: &str) -> Option<String> {
     if is_option_like(name) {
         tracing::debug!("Skipping pacman -Si {}: operand starts with '-'", name);
         return None;
@@ -501,13 +548,42 @@ pub fn get_available_version(name: &str) -> Option<String> {
         if line.starts_with("Version")
             && let Some(colon_pos) = line.find(':')
         {
-            let version = line[colon_pos + 1..].trim();
-            // Remove revision suffix if present
-            let version = version.split('-').next().unwrap_or(version);
-            return Some(version.to_string());
+            return Some(line[colon_pos + 1..].trim().to_string());
         }
     }
     None
+}
+
+/// What: Query the repositories for the latest available version of a package.
+///
+/// Inputs:
+/// - `name`: Package name looked up via `pacman -Si`.
+///
+/// Output:
+/// - Returns `Some(String)` with the version string advertised in the repositories.
+/// - Returns `None` on failure (package not found in repos or command error).
+///
+/// Details:
+/// - Strips revision suffixes (e.g., `-1`) so comparisons focus on the base semantic version.
+/// - Gracefully degrades by returning `None` if pacman is unavailable or package not found.
+/// - Deprecated since 0.4.0: use [`get_available_full_version`], which keeps the pkgrel.
+///
+/// # Example
+///
+/// ```no_run
+/// use arch_toolkit::deps::get_available_full_version;
+///
+/// if let Some(version) = get_available_full_version("pacman") {
+///     println!("Available version: {}", version);
+/// }
+/// ```
+#[deprecated(
+    since = "0.4.0",
+    note = "use `arch_toolkit::deps::get_available_full_version` instead; this function strips the pkgrel, so pkgrel-only updates are invisible"
+)]
+#[must_use]
+pub fn get_available_version(name: &str) -> Option<String> {
+    get_available_full_version(name).map(|version| strip_pkgrel_legacy(&version))
 }
 
 #[cfg(test)]
@@ -641,6 +717,7 @@ mod tests {
 
     #[test]
     #[ignore = "Requires pacman to be available and package to be installed"]
+    #[allow(deprecated)]
     fn test_get_installed_version_integration() {
         #[cfg(unix)]
         let _tools = crate::test_support::ToolPathGuard::host();
@@ -653,6 +730,7 @@ mod tests {
 
     #[test]
     #[ignore = "Requires pacman to be available and package in repos"]
+    #[allow(deprecated)]
     fn test_get_available_version_integration() {
         #[cfg(unix)]
         let _tools = crate::test_support::ToolPathGuard::host();

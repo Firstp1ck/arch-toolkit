@@ -689,9 +689,11 @@ mod operand_tests {
     use super::common::fake_tools::{FakeReply, FakeTools};
     use arch_toolkit::deps::{
         DependencyResolver, batch_fetch_official_deps, determine_dependency_source,
-        fetch_package_conflicts, get_available_version, get_installed_required_by,
-        get_installed_version, has_installed_required_by, is_package_installed_or_provided,
+        fetch_package_conflicts, get_installed_required_by, has_installed_required_by,
+        is_package_installed_or_provided,
     };
+    #[allow(deprecated)]
+    use arch_toolkit::deps::{get_available_version, get_installed_version};
     use arch_toolkit::error::ArchToolkitError;
     use arch_toolkit::{DependencySource, PackageRef, PackageSource};
     use std::collections::{HashMap, HashSet};
@@ -779,7 +781,7 @@ mod operand_tests {
     /// - `is_package_installed_or_provided("--help", ∅, ∅)` with a getopt-emulating pacman.
     ///
     /// Output:
-    /// - `false`; no `-Qqo` call.
+    /// - `false`; no pacman call (neither `-Qqo` nor `-T`).
     ///
     /// Details:
     /// - 0.3.0 ran `pacman -Qqo --help` (usage, exit 0) and answered `true`.
@@ -794,23 +796,19 @@ mod operand_tests {
     }
 
     #[test]
-    /// What: `-Qqo` receives `--` before the provided name.
+    /// What: `pacman -T` receives `--` before the provided name.
     ///
     /// Inputs:
-    /// - Fake pacman answering `-Qqo libfoo.so` with `libfoo`.
+    /// - Fake pacman answering `-T libfoo.so` with exit 0 (satisfied).
     ///
     /// Output:
-    /// - `true`; argv `["-Qqo", "--", "libfoo.so"]`.
+    /// - `true`; argv `["-T", "--", "libfoo.so"]`.
     ///
     /// Details:
-    /// - None.
+    /// - Wave 2 replaced the `-Qqo` file-owner probe with `pacman -T`.
     fn ast17_installed_or_provided_passes_end_of_options() {
         let tools = FakeTools::new();
-        getopt_tool(
-            &tools,
-            "pacman",
-            &[("-Qqo libfoo.so", FakeReply::ok("libfoo\n"))],
-        );
+        getopt_tool(&tools, "pacman", &[("-T libfoo.so", FakeReply::ok(""))]);
         let _path_guard = tools.isolate_path();
         let empty = HashSet::new();
 
@@ -821,7 +819,7 @@ mod operand_tests {
         ));
         assert_eq!(
             tools.invocations("pacman"),
-            vec![argv(&["-Qqo", "--", "libfoo.so"])]
+            vec![argv(&["-T", "--", "libfoo.so"])]
         );
     }
 
@@ -836,7 +834,8 @@ mod operand_tests {
     ///
     /// Details:
     /// - 0.3.0 parsed pacman's usage line and returned `Ok("pacman {")`-style garbage.
-    /// - Regression: the current pkgrel stripping is kept (wave 2 changes it).
+    /// - Regression: the deprecated function keeps its 0.3.0 pkgrel stripping.
+    #[allow(deprecated)]
     fn ast17_get_installed_version_option_like_is_not_found() {
         let tools = FakeTools::new();
         getopt_tool(
@@ -869,6 +868,7 @@ mod operand_tests {
     ///
     /// Details:
     /// - 0.3.0 ran `pacman -Si --help`, which exits 0 with usage text.
+    #[allow(deprecated)]
     fn ast17_get_available_version_passes_end_of_options() {
         let tools = FakeTools::new();
         getopt_tool(
@@ -1160,5 +1160,326 @@ mod operand_tests {
             }
         }
         Ok(())
+    }
+}
+
+/// Hermetic fake-pacman tests for version-correct dependency satisfaction (wave 2).
+#[cfg(unix)]
+mod satisfaction_tests {
+    use super::common::fake_tools::{FakeReply, FakeTools};
+    use arch_toolkit::deps::{
+        determine_status, get_available_full_version, get_installed_full_version,
+        get_installed_full_versions, is_package_installed_or_provided,
+    };
+    use arch_toolkit::types::DependencyStatus;
+    use std::collections::HashSet;
+
+    /// What: Owned set of names.
+    ///
+    /// Inputs:
+    /// - `names`: Set members.
+    ///
+    /// Output:
+    /// - `HashSet<String>`.
+    ///
+    /// Details:
+    /// - None.
+    fn set(names: &[&str]) -> HashSet<String> {
+        names.iter().map(ToString::to_string).collect()
+    }
+
+    /// What: Fake pacman with canned replies; any other call fails like "not found".
+    ///
+    /// Inputs:
+    /// - `tools`: Fake-tool directory.
+    /// - `replies`: Canned replies (standalone `--` removed before matching).
+    ///
+    /// Output:
+    /// - None.
+    ///
+    /// Details:
+    /// - None.
+    fn pacman(tools: &FakeTools, replies: &[(&str, FakeReply)]) {
+        tools.canned(
+            "pacman",
+            replies,
+            &FakeReply::fail(1, "error: package 'X' was not found\n"),
+        );
+    }
+
+    /// What: Calls whose first argument is `operation`.
+    ///
+    /// Inputs:
+    /// - `tools`: Fake-tool directory.
+    /// - `operation`: First argument, e.g. `-T`.
+    ///
+    /// Output:
+    /// - Number of matching pacman calls.
+    ///
+    /// Details:
+    /// - None.
+    fn calls_of(tools: &FakeTools, operation: &str) -> usize {
+        tools
+            .invocations("pacman")
+            .iter()
+            .filter(|args| args.first().map(String::as_str) == Some(operation))
+            .count()
+    }
+
+    /// What: Fake pacman answering the three AST-04 version queries.
+    ///
+    /// Inputs:
+    /// - `tools`: Fake-tool directory.
+    ///
+    /// Output:
+    /// - None.
+    ///
+    /// Details:
+    /// - `-Q foo` → `foo 1.2-1`, `-Q` lists `foo` and `bar 1:2.0-3`, `-Si foo` → `1:1.3-2`.
+    fn version_queries(tools: &FakeTools) {
+        pacman(
+            tools,
+            &[
+                ("-Q foo", FakeReply::ok("foo 1.2-1\n")),
+                ("-Q", FakeReply::ok("foo 1.2-1\nbar 1:2.0-3\n")),
+                (
+                    "-Si foo",
+                    FakeReply::ok(
+                        "Repository      : extra\nName            : foo\nVersion         : 1:1.3-2\nDepends On      : None\n\n",
+                    ),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    /// What: AST-04: the full-version queries keep epoch and pkgrel.
+    ///
+    /// Inputs:
+    /// - [`version_queries`] fake.
+    ///
+    /// Output:
+    /// - `1.2-1`, `1:2.0-3`, `1:1.3-2`; operand calls pass `--`.
+    ///
+    /// Details:
+    /// - None.
+    fn ast04_full_version_keeps_pkgrel() {
+        let tools = FakeTools::new();
+        version_queries(&tools);
+        let _path_guard = tools.isolate_path();
+
+        assert_eq!(
+            get_installed_full_version("foo").expect("foo installed"),
+            "1.2-1"
+        );
+        assert_eq!(
+            get_installed_full_versions().get("bar").map(String::as_str),
+            Some("1:2.0-3")
+        );
+        assert_eq!(
+            get_available_full_version("foo").as_deref(),
+            Some("1:1.3-2")
+        );
+        let calls = tools.invocations("pacman");
+        assert!(calls.contains(&vec!["-Q".to_string(), "--".to_string(), "foo".to_string()]));
+        assert!(calls.contains(&vec![
+            "-Si".to_string(),
+            "--".to_string(),
+            "foo".to_string()
+        ]));
+    }
+
+    #[test]
+    /// What: AST-04 regression pin: the deprecated queries keep their 0.3.0 output.
+    ///
+    /// Inputs:
+    /// - [`version_queries`] fake.
+    ///
+    /// Output:
+    /// - `1.2`, `1:2.0`, `1:1.3` (text before the first `-`).
+    ///
+    /// Details:
+    /// - Calls the deprecated functions on purpose.
+    #[allow(deprecated)]
+    fn ast04_deprecated_functions_unchanged() {
+        use arch_toolkit::deps::{
+            get_available_version, get_installed_version, get_installed_versions,
+        };
+        let tools = FakeTools::new();
+        version_queries(&tools);
+        let _path_guard = tools.isolate_path();
+
+        assert_eq!(get_installed_version("foo").expect("foo installed"), "1.2");
+        assert_eq!(
+            get_installed_versions().get("bar").map(String::as_str),
+            Some("1:2.0")
+        );
+        assert_eq!(get_available_version("foo").as_deref(), Some("1:1.3"));
+    }
+
+    #[test]
+    /// What: AST-04: `determine_status` enforces the pkgrel of a requirement.
+    ///
+    /// Inputs:
+    /// - Installed `{foo}`, `pacman -Q foo` → `foo 1.2-1`, `pacman -T foo>=1.2-2` → 127.
+    ///
+    /// Output:
+    /// - `ToUpgrade { current: "1.2-1", required: ">=1.2-2" }` (vercmp `1.2-1 1.2-2` = -1);
+    ///   `>=1.2` → `Installed { "1.2-1" }` without a `-T` call.
+    ///
+    /// Details:
+    /// - 0.3.0 stripped the pkgrel and returned `Installed { "1.2" }`.
+    fn ast04_determine_status_enforces_pkgrel() {
+        let tools = FakeTools::new();
+        pacman(
+            &tools,
+            &[
+                ("-Q foo", FakeReply::ok("foo 1.2-1\n")),
+                ("-T foo>=1.2-2", FakeReply::new(127, "foo>=1.2-2\n", "")),
+            ],
+        );
+        let _path_guard = tools.isolate_path();
+        let installed = set(&["foo"]);
+        let empty = set(&[]);
+
+        assert_eq!(
+            determine_status("foo", ">=1.2-2", &installed, &empty, &empty),
+            DependencyStatus::ToUpgrade {
+                current: "1.2-1".to_string(),
+                required: ">=1.2-2".to_string(),
+            }
+        );
+        let before = calls_of(&tools, "-T");
+        assert_eq!(
+            determine_status("foo", ">=1.2", &installed, &empty, &empty),
+            DependencyStatus::Installed {
+                version: "1.2-1".to_string()
+            }
+        );
+        assert_eq!(calls_of(&tools, "-T"), before, "local version decided");
+    }
+
+    #[test]
+    /// What: AST-02: provides count, file ownership does not.
+    ///
+    /// Inputs:
+    /// - Fake `-T rust-nightly` → 0, `-T true` → 127 `true`; every other call (including a
+    ///   `-Qqo` regression) prints `coreutils` and exits 0.
+    ///
+    /// Output:
+    /// - `rust-nightly` installed-or-provided, `true` not; no `-Qqo` call.
+    ///
+    /// Details:
+    /// - 0.3.0 asked `pacman -Qqo`, which reports the owner of `/usr/bin/true`.
+    fn ast02_provides_not_file_ownership() {
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[
+                ("-T rust-nightly", FakeReply::ok("")),
+                ("-T true", FakeReply::new(127, "true\n", "")),
+            ],
+            &FakeReply::ok("coreutils\n"),
+        );
+        let _path_guard = tools.isolate_path();
+        let empty = set(&[]);
+
+        assert!(is_package_installed_or_provided(
+            "rust-nightly",
+            &empty,
+            &empty
+        ));
+        assert!(!is_package_installed_or_provided("true", &empty, &empty));
+        assert_eq!(calls_of(&tools, "-Qqo"), 0);
+    }
+
+    #[test]
+    /// What: AST-02: an unconfirmed requirement is never `Installed`.
+    ///
+    /// Inputs:
+    /// - Empty sets, `-T true true>=99` → 127 both; then caller-injected `{virt}` with
+    ///   `-Q virt` failing and `-T virt>=99` → 127.
+    ///
+    /// Output:
+    /// - `ToInstall`; then `ToUpgrade { current: "installed", required: ">=99" }`.
+    ///
+    /// Details:
+    /// - 0.3.0 returned `Installed { "installed" }` for the second case.
+    fn ast02_determine_status_unknown_version_not_installed() {
+        let tools = FakeTools::new();
+        pacman(
+            &tools,
+            &[
+                (
+                    "-T true true>=99",
+                    FakeReply::new(127, "true\ntrue>=99\n", ""),
+                ),
+                ("-T virt>=99", FakeReply::new(127, "virt>=99\n", "")),
+            ],
+        );
+        let _path_guard = tools.isolate_path();
+        let empty = set(&[]);
+
+        assert_eq!(
+            determine_status("true", ">=99", &empty, &empty, &empty),
+            DependencyStatus::ToInstall
+        );
+        assert_eq!(
+            determine_status("virt", ">=99", &set(&["virt"]), &empty, &empty),
+            DependencyStatus::ToUpgrade {
+                current: "installed".to_string(),
+                required: ">=99".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    /// What: AST-02: a provider confirmed by `pacman -T` satisfies a versioned dependency.
+    ///
+    /// Inputs:
+    /// - Empty sets, `-Q rust` not found, `-T rust rust>=1.80` → 0.
+    ///
+    /// Output:
+    /// - `Installed { version: "installed" }`.
+    ///
+    /// Details:
+    /// - The provider's version is not the dependency's, so the placeholder stays.
+    fn ast02_determine_status_provider_satisfies() {
+        let tools = FakeTools::new();
+        pacman(&tools, &[("-T rust rust>=1.80", FakeReply::ok(""))]);
+        let _path_guard = tools.isolate_path();
+        let empty = set(&[]);
+
+        assert_eq!(
+            determine_status("rust", ">=1.80", &empty, &empty, &empty),
+            DependencyStatus::Installed {
+                version: "installed".to_string()
+            }
+        );
+    }
+
+    #[test]
+    /// What: AST-02: missing pacman degrades to caller sets.
+    ///
+    /// Inputs:
+    /// - No tools on `PATH`.
+    ///
+    /// Output:
+    /// - Unknown names are not installed; a caller-installed name is `Installed { "installed" }`.
+    ///
+    /// Details:
+    /// - No panic.
+    fn ast02_pacman_missing_degrades() {
+        let tools = FakeTools::new();
+        let _path_guard = tools.isolate_path();
+        let empty = set(&[]);
+
+        assert!(!is_package_installed_or_provided("x", &empty, &empty));
+        assert_eq!(
+            determine_status("glibc", "", &set(&["glibc"]), &empty, &empty),
+            DependencyStatus::Installed {
+                version: "installed".to_string()
+            }
+        );
     }
 }

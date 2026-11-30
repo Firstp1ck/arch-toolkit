@@ -21,7 +21,7 @@ fn main() {
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)] // Example file - comprehensive demonstration
 fn main() {
     use arch_toolkit::deps::{
-        get_available_version, get_installed_packages, get_installed_version,
+        get_available_full_version, get_installed_full_version, get_installed_packages,
         get_provided_packages, get_upgradable_packages, is_package_installed_or_provided,
     };
 
@@ -110,7 +110,7 @@ fn main() {
     let test_packages = ["pacman", "glibc", "bash", "nonexistent-package"];
 
     for pkg_name in &test_packages {
-        match get_installed_version(pkg_name) {
+        match get_installed_full_version(pkg_name) {
             Ok(version) => {
                 println!("  ✓ {pkg_name}: version {version}");
             }
@@ -120,8 +120,7 @@ fn main() {
         }
     }
 
-    println!("\nNote: Version strings are normalized (revision suffixes removed)");
-    println!("      Format: 'name version' or 'name version-revision' -> 'version'");
+    println!("\nNote: Versions are full '[epoch:]pkgver-pkgrel' strings as pacman prints them");
 
     // ========================================================================
     // Example 4: Get Available Version
@@ -133,7 +132,7 @@ fn main() {
     let test_packages = ["pacman", "glibc", "bash", "nonexistent-package"];
 
     for pkg_name in &test_packages {
-        match get_available_version(pkg_name) {
+        match get_available_full_version(pkg_name) {
             Some(version) => {
                 println!("  ✓ {pkg_name}: available version {version}");
             }
@@ -144,7 +143,7 @@ fn main() {
     }
 
     println!("\nNote: Returns None if package is not found or pacman is unavailable");
-    println!("      Version strings are normalized (revision suffixes removed)");
+    println!("      Versions keep epoch and pkgrel, so pkgrel-only updates are visible");
 
     // ========================================================================
     // Example 5: Compare Installed vs Available Versions
@@ -156,8 +155,8 @@ fn main() {
     let packages_to_check = ["pacman", "glibc", "bash"];
 
     for pkg_name in &packages_to_check {
-        let installed_ver = get_installed_version(pkg_name).ok();
-        let available_ver = get_available_version(pkg_name);
+        let installed_ver = get_installed_full_version(pkg_name).ok();
+        let available_ver = get_available_full_version(pkg_name);
 
         match (installed_ver, available_ver) {
             (Some(installed), Some(available)) => {
@@ -234,8 +233,8 @@ fn main() {
                 }
             }
 
-            println!("\nNote: This function uses lazy checking with 'pacman -Qqo'");
-            println!("      It first checks if directly installed, then checks if provided");
+            println!("\nNote: This function uses lazy checking with 'pacman -T'");
+            println!("      It first checks the given sets, then asks pacman (names and provides)");
             println!("      This is much faster than querying all packages upfront");
         }
         Err(e) => {
@@ -261,8 +260,8 @@ fn main() {
             for pkg_name in &critical_packages {
                 let is_installed =
                     is_package_installed_or_provided(pkg_name, &installed, &provided);
-                let installed_ver = get_installed_version(pkg_name).ok();
-                let available_ver = get_available_version(pkg_name);
+                let installed_ver = get_installed_full_version(pkg_name).ok();
+                let available_ver = get_available_full_version(pkg_name);
                 let needs_update = upgradable.contains(*pkg_name);
 
                 println!("\n  Package: {pkg_name}");
@@ -298,8 +297,8 @@ fn main() {
     println!("All query functions are designed to gracefully degrade:");
     println!("  - get_installed_packages(): returns empty set on error");
     println!("  - get_upgradable_packages(): returns empty set on error");
-    println!("  - get_installed_version(): returns PackageNotFound error");
-    println!("  - get_available_version(): returns None on error");
+    println!("  - get_installed_full_version(): returns PackageNotFound error");
+    println!("  - get_available_full_version(): returns None on error");
     println!("  - is_package_installed_or_provided(): returns false on error");
     println!("\nThis allows dependency resolution to continue even if pacman");
     println!("is temporarily unavailable or the system is in an unusual state.");
@@ -315,12 +314,12 @@ fn main() {
     println!("\n  Fast operations (single pacman call):");
     println!("    - get_installed_packages(): O(n) where n = installed packages");
     println!("    - get_upgradable_packages(): O(n) where n = upgradable packages");
-    println!("    - get_installed_version(pkg): O(1) single package query)");
-    println!("    - get_available_version(pkg): O(1) single package query)");
+    println!("    - get_installed_full_version(pkg): O(1) single package query)");
+    println!("    - get_available_full_version(pkg): O(1) single package query)");
     println!("\n  Lazy operations (on-demand checking):");
     println!("    - get_provided_packages(): O(1) returns empty set immediately");
     println!("    - is_package_installed_or_provided(): O(1) per check");
-    println!("      Uses 'pacman -Qqo' which is efficient");
+    println!("      Uses 'pacman -T' (alpm dependency check) which is efficient");
     println!("\n  Best practices:");
     println!("    - Cache get_installed_packages() result if checking multiple packages");
     println!("    - Use is_package_installed_or_provided() instead of building full provided set");
