@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use crate::deps::host_architecture;
 use crate::deps::parse::parse_dep_spec;
 use crate::deps::srcinfo::{GraphSrcinfoData, SrcinfoPackage, parse_srcinfo_graph};
 use crate::deps::version::{parse_evr, rpmvercmp, version_satisfies};
@@ -685,7 +686,7 @@ fn requirement_is_well_formed(requirement: &str) -> bool {
 /// - `version_req`: Requested version constraint.
 ///
 /// Output:
-/// - Adds the edge only when an identical edge is not already present.
+/// - Appends the edge; `resolve_graph` removes duplicates after its final edge sort.
 ///
 /// Details:
 /// - Multiple requirements for one package remain distinct edges when their constraints differ.
@@ -705,9 +706,7 @@ fn add_edge(
         requested_name: requested_name.to_string(),
         version_req: version_req.to_string(),
     };
-    if !edges.contains(&edge) {
-        edges.push(edge);
-    }
+    edges.push(edge);
 }
 
 /// What: Process an unavailable or failed metadata response.
@@ -782,7 +781,7 @@ fn select_srcinfo_package(
     pending: &PendingRequest,
     diagnostics: &mut Vec<DependencyGraphDiagnostic>,
 ) -> Option<(GraphSrcinfoData, String)> {
-    let data = parse_srcinfo_graph(&metadata.srcinfo);
+    let data = parse_srcinfo_graph(&metadata.srcinfo, host_architecture());
     if !data
         .packages
         .iter()
@@ -843,12 +842,12 @@ fn selected_dependencies(
 ) -> Vec<String> {
     let mut dependencies = package.depends.clone();
     if include_optdepends {
-        dependencies.extend(package.optdepends.iter().map(|dependency| {
-            dependency.split_once(':').map_or_else(
-                || dependency.clone(),
-                |(_, target)| target.trim().to_string(),
-            )
-        }));
+        dependencies.extend(
+            package
+                .optdepends
+                .iter()
+                .map(|entry| optdepend_spec(entry).to_string()),
+        );
     }
     if include_makedepends {
         dependencies.extend(package.makedepends.clone());
@@ -859,6 +858,32 @@ fn selected_dependencies(
     dependencies.sort();
     dependencies.dedup();
     dependencies
+}
+
+/// What: The package specification of an optional dependency entry.
+///
+/// Inputs:
+/// - `entry`: `.SRCINFO` optdepends value such as `cups: printing support`.
+///
+/// Output:
+/// - The trimmed text before the first `:` that is followed by whitespace, or the whole
+///   trimmed entry.
+///
+/// Details:
+/// - Same delimiter as makepkg (`${optdepend%%:[[:space:]]*}`), so an epoch in
+///   `foo>=1:2.0` stays part of the requirement.
+fn optdepend_spec(entry: &str) -> &str {
+    entry
+        .char_indices()
+        .find(|&(index, character)| {
+            character == ':'
+                && entry[index + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
+        })
+        .map_or(entry, |(index, _)| &entry[..index])
+        .trim()
 }
 
 /// What: Process verified metadata and enqueue its bounded child dependency requests.
@@ -1281,6 +1306,10 @@ pub(super) fn resolve_dependency_graph<P: DependencyMetadataProvider>(
             .then_with(|| left.requested_name.cmp(&right.requested_name))
             .then_with(|| left.version_req.cmp(&right.version_req))
     });
+    // why: `add_edge` appends without a membership scan (quadratic on large `.SRCINFO`
+    // files). Edges are never read before this point, and the sort compares every field, so
+    // equal edges are adjacent and `dedup` yields the same set in the same order as before.
+    edges.dedup();
     diagnostics.sort_by(|left, right| {
         format!("{:?}", left.kind)
             .cmp(&format!("{:?}", right.kind))

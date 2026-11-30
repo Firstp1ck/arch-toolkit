@@ -70,6 +70,22 @@ impl FixtureMetadataProvider {
         }
     }
 
+    /// What: Return every requested name in request order.
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - The request log.
+    ///
+    /// Details:
+    /// - A poisoned test mutex is treated as an empty log because the test must not panic.
+    fn requested_names(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .map_or_else(|_| Vec::new(), |requests| requests.clone())
+    }
+
     /// What: Count metadata fetches for one requested package.
     ///
     /// Inputs:
@@ -496,6 +512,194 @@ fn test_graph_resolver_fixture_split_conflicts_and_limits() -> Result<()> {
             .diagnostics
             .iter()
             .any(|diagnostic| diagnostic.kind == DependencyGraphDiagnosticKind::NodeLimit)
+    );
+    Ok(())
+}
+
+/// What: Build a found AUR metadata outcome from raw `.SRCINFO` text.
+///
+/// Inputs:
+/// - `package_name`: Selected package output.
+/// - `srcinfo`: Raw `.SRCINFO`.
+///
+/// Output:
+/// - `(requested name, outcome)` for a `BTreeMap`.
+///
+/// Details:
+/// - Requested name equals the selected package.
+fn aur_found(package_name: &str, srcinfo: &str) -> (String, FixtureMetadataOutcome) {
+    (
+        package_name.to_string(),
+        FixtureMetadataOutcome::Found {
+            package_name: package_name.to_string(),
+            source: DependencySource::Aur,
+            srcinfo: srcinfo.to_string(),
+        },
+    )
+}
+
+/// What: `(to, version_req)` of every graph edge leaving `from`.
+///
+/// Inputs:
+/// - `graph`: Resolved graph.
+/// - `from`: Parent package.
+///
+/// Output:
+/// - Edge targets with their constraints, in graph order.
+///
+/// Details:
+/// - Test helper only.
+fn edges_from(
+    graph: &arch_toolkit::deps::DependencyGraphResolution,
+    from: &str,
+) -> Vec<(String, String)> {
+    graph
+        .edges
+        .iter()
+        .filter(|edge| edge.from == from)
+        .map(|edge| (edge.to.clone(), edge.version_req.clone()))
+        .collect()
+}
+
+/// What: A field set in a `pkgname` section replaces the pkgbase value in the graph.
+///
+/// Inputs:
+/// - `pkgbase = base / depends = basedep / pkgname = foo / depends = foodep`.
+///
+/// Output:
+/// - Edges from `foo`: only `foodep`; `basedep` is never requested.
+///
+/// Details:
+/// - AST-V-01 reproduction; makepkg rule (the `suite-gui` builds do not inherit base
+///   `depends`).
+#[test]
+fn astv01_graph_override_replaces_base() -> Result<()> {
+    let outcomes = BTreeMap::from([
+        aur_found(
+            "foo",
+            "pkgbase = base\ndepends = basedep\npkgname = foo\ndepends = foodep\npkgver = 1\npkgrel = 1\n",
+        ),
+        aur_found(
+            "foodep",
+            "pkgbase = foodep\npkgname = foodep\npkgver = 1\npkgrel = 1\n",
+        ),
+        aur_found(
+            "basedep",
+            "pkgbase = basedep\npkgname = basedep\npkgver = 1\npkgrel = 1\n",
+        ),
+    ]);
+    let provider = FixtureMetadataProvider::new(outcomes);
+    let graph = DependencyResolver::new().resolve_graph(
+        &[PackageRef::aur("foo", "1")],
+        &provider,
+        DependencyGraphConfig::default(),
+    )?;
+    assert_eq!(
+        edges_from(&graph, "foo"),
+        vec![("foodep".to_string(), String::new())]
+    );
+    assert_eq!(provider.request_count("basedep"), 0);
+    Ok(())
+}
+
+/// What: An empty override line clears the pkgbase field.
+///
+/// Inputs:
+/// - `pkgbase = base / depends = basedep / pkgname = foo / depends = ` (empty).
+///
+/// Output:
+/// - No edge from `foo`; no request for `""` or `basedep`.
+///
+/// Details:
+/// - AST-V-01 reproduction; makepkg rule (`suite-docs` has no `depend`).
+#[test]
+fn astv01_graph_empty_override_clears() -> Result<()> {
+    let outcomes = BTreeMap::from([
+        aur_found(
+            "foo",
+            "pkgbase = base\ndepends = basedep\npkgname = foo\ndepends = \npkgver = 1\npkgrel = 1\n",
+        ),
+        aur_found(
+            "basedep",
+            "pkgbase = basedep\npkgname = basedep\npkgver = 1\npkgrel = 1\n",
+        ),
+    ]);
+    let provider = FixtureMetadataProvider::new(outcomes);
+    let graph = DependencyResolver::new().resolve_graph(
+        &[PackageRef::aur("foo", "1")],
+        &provider,
+        DependencyGraphConfig::default(),
+    )?;
+    assert_eq!(edges_from(&graph, "foo"), Vec::<(String, String)>::new());
+    assert_eq!(provider.request_count(""), 0);
+    assert_eq!(provider.request_count("basedep"), 0);
+    Ok(())
+}
+
+/// What: Graph optdepends request the package, not its description.
+///
+/// Inputs:
+/// - Root optdepends `cups: printing support`, `foo>=1:2.0`, `bar>=1:2.0: desc`;
+///   `include_optdepends: true`.
+///
+/// Output:
+/// - Requests contain `cups`, `foo`, `bar` and never `printing support`; edges `root→foo`
+///   and `root→bar` carry `>=1:2.0`.
+///
+/// Details:
+/// - AST-07 reproduction; makepkg `optdepends.sh` splits at `:` followed by whitespace.
+#[test]
+fn ast07_graph_requests_optdepend_package() -> Result<()> {
+    use arch_toolkit::ResolverConfig;
+
+    let leaf = |name: &str| {
+        aur_found(
+            name,
+            &format!("pkgbase = {name}\npkgname = {name}\npkgver = 1:2.5\npkgrel = 1\n"),
+        )
+    };
+    let outcomes = BTreeMap::from([
+        aur_found(
+            "root",
+            "pkgbase = root\npkgname = root\npkgver = 1\npkgrel = 1\noptdepends = cups: printing support\noptdepends = foo>=1:2.0\noptdepends = bar>=1:2.0: desc\n",
+        ),
+        leaf("cups"),
+        leaf("foo"),
+        leaf("bar"),
+    ]);
+    let provider = FixtureMetadataProvider::new(outcomes);
+    let resolver = DependencyResolver::with_config(ResolverConfig {
+        include_optdepends: true,
+        include_makedepends: false,
+        include_checkdepends: false,
+        max_depth: 0,
+        pkgbuild_cache: None,
+        check_aur: false,
+    });
+    let graph = resolver.resolve_graph(
+        &[PackageRef::aur("root", "1")],
+        &provider,
+        DependencyGraphConfig::default(),
+    )?;
+    let requested = provider.requested_names();
+    for name in ["cups", "foo", "bar"] {
+        assert!(
+            requested.iter().any(|r| r == name),
+            "{name} not in {requested:?}"
+        );
+    }
+    assert!(
+        !requested.iter().any(|r| r.contains("printing")),
+        "{requested:?}"
+    );
+    let edges = edges_from(&graph, "root");
+    assert!(
+        edges.contains(&("foo".to_string(), ">=1:2.0".to_string())),
+        "{edges:?}"
+    );
+    assert!(
+        edges.contains(&("bar".to_string(), ">=1:2.0".to_string())),
+        "{edges:?}"
     );
     Ok(())
 }
