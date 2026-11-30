@@ -58,6 +58,8 @@ pub fn search_official(index: &OfficialIndex, query: &str, fuzzy: bool) -> Vec<I
     #[cfg(feature = "fuzzy-search")]
     let use_fuzzy = fuzzy;
 
+    // why: lowercasing the query once instead of per package; only substring matching reads it.
+    let query_lower = ql.to_lowercase();
     for pkg in &index.pkgs {
         let match_score = if use_fuzzy {
             #[cfg(feature = "fuzzy-search")]
@@ -74,7 +76,6 @@ pub fn search_official(index: &OfficialIndex, query: &str, fuzzy: bool) -> Vec<I
         } else {
             // Case-insensitive substring matching
             let name_lower = pkg.name.to_lowercase();
-            let query_lower = ql.to_lowercase();
             if name_lower.contains(&query_lower) {
                 Some(0) // Use 0 as placeholder score for substring matches
             } else {
@@ -308,5 +309,41 @@ mod tests {
             all.is_empty(),
             "all_official result should be empty, got {all:?}"
         );
+    }
+    #[test]
+    /// What: Substring search is case-insensitive, including non-ASCII names (SON-10 pin).
+    ///
+    /// Inputs:
+    /// - `RipGrep`, `ripgrep-all`, `Vim`, `pkg-ö`; queries `RIP`, `rip`, `ö`, `Ö`.
+    ///
+    /// Output:
+    /// - The literal name lists below, equal to the output before the query was lowercased once.
+    ///
+    /// Details:
+    /// - Pins behavior across hoisting `query.to_lowercase()` out of the loop.
+    fn substring_search_mixed_case_unchanged() {
+        let index = OfficialIndex::from_packages(
+            ["RipGrep", "ripgrep-all", "Vim", "pkg-ö"]
+                .into_iter()
+                .map(|name| OfficialPackage {
+                    name: name.to_string(),
+                    repo: "extra".to_string(),
+                    arch: "x86_64".to_string(),
+                    version: "1-1".to_string(),
+                    description: String::new(),
+                })
+                .collect(),
+        );
+        let names = |query: &str| {
+            search_official(&index, query, false)
+                .into_iter()
+                .map(|result| result.package.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("RIP"), ["RipGrep", "ripgrep-all"]);
+        assert_eq!(names("rip"), ["RipGrep", "ripgrep-all"]);
+        assert_eq!(names("ö"), ["pkg-ö"]);
+        assert_eq!(names("Ö"), ["pkg-ö"]);
+        assert_eq!(names("vIm"), ["Vim"]);
     }
 }
