@@ -1,10 +1,37 @@
 //! Disk cache implementation for persistent caching.
 
 use super::{Cache, CacheError};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, ErrorKind, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Subdirectories of the cache root, one per operation type.
+const SUBDIRS: [&str; 4] = ["search", "info", "comments", "pkgbuild"];
+
+/// Every `DISK_SWEEP_INTERVAL_WRITES` successful writes, counted from 0, sweep expired files.
+/// Counting from 0 makes the first write of each process sweep, so a cache directory that is
+/// only written occasionally is still cleaned up.
+const DISK_SWEEP_INTERVAL_WRITES: u32 = 64;
+
+/// Temp files older than this are leftovers of crashed writers. A live writer renames its temp
+/// file within milliseconds, so the margin keeps another process's in-flight file safe.
+const STALE_TEMP_AGE: Duration = Duration::from_mins(10);
+
+/// Encoded names longer than this are replaced by a hash so the full temp file name
+/// (`<name>.<pid>-<counter>.tmp`, at most 236 bytes) stays under the 255-byte limit.
+const MAX_ENCODED_NAME_LEN: usize = 200;
+
+/// Attempts to find an unused temp file name before giving up.
+const TEMP_CREATE_ATTEMPTS: u32 = 8;
+
+/// Process-wide counter that makes temp file names unique within one process.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// What: Disk cache entry with serialized data and metadata.
 ///
@@ -14,10 +41,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// - `DiskCacheEntry` containing cached data and expiration info
 ///
 /// Details:
-/// - Stores serialized JSON data
-/// - Includes cached timestamp and TTL for expiration checking
+/// - Stores serialized JSON data, the full key, the cached timestamp and the TTL.
+/// - A lookup returns the entry only when `key` equals the requested key, so a filename
+///   collision or a hand-placed file can never answer for another key.
 #[derive(Serialize, Deserialize)]
 struct DiskCacheEntry {
+    /// Full cache key this entry was stored under; `None` for files written before 0.4.0.
+    #[serde(default)]
+    key: Option<String>,
     /// Serialized cache value as JSON string.
     data: String,
     /// Unix timestamp when entry was cached (seconds since epoch).
@@ -26,22 +57,47 @@ struct DiskCacheEntry {
     ttl_seconds: u64,
 }
 
-/// What: In-memory disk cache with file-based persistence.
+/// What: Metadata view of a disk cache file without its payload.
 ///
-/// Inputs: None (created via `DiskCache::new()`)
+/// Inputs: None (deserialized from a cache file)
+///
+/// Output:
+/// - Stored key, cached timestamp and TTL
+///
+/// Details:
+/// - serde skips the unknown `data` field, so reading it allocates no copy of the payload.
+/// - Used by the sweep and by `invalidate_matching`.
+#[derive(Deserialize)]
+struct DiskCacheMeta {
+    /// Full cache key; `None` for files written before 0.4.0.
+    #[serde(default)]
+    key: Option<String>,
+    /// Unix timestamp when entry was cached (seconds since epoch).
+    cached_at: u64,
+    /// TTL in seconds.
+    ttl_seconds: u64,
+}
+
+/// What: File-based cache with one JSON file per key.
+///
+/// Inputs: None (created via `DiskCache::new()` or `DiskCache::with_dir()`)
 ///
 /// Output:
 /// - `DiskCache` instance ready for use
 ///
 /// Details:
-/// - Stores cache entries as JSON files on disk
-/// - Cache directory: `~/.cache/arch-toolkit/`
-/// - Supports TTL-based expiration
-/// - Thread-safe via internal synchronization
+/// - Cache directory: `~/.cache/arch-toolkit/` with `search`, `info`, `comments` and
+///   `pkgbuild` subdirectories.
+/// - Supports TTL-based expiration; expired files are swept every
+///   `DISK_SWEEP_INTERVAL_WRITES` writes.
+/// - Safe for concurrent writers (threads or processes) through unique temp files and
+///   atomic rename.
 #[derive(Debug)]
 pub struct DiskCache {
     /// Base directory for cache files.
     pub(crate) cache_dir: PathBuf,
+    /// Successful writes so far; drives the sweep cadence (wraps on overflow).
+    writes_since_sweep: AtomicU32,
 }
 
 impl DiskCache {
@@ -56,12 +112,13 @@ impl DiskCache {
     /// - Creates cache directory if it doesn't exist
     /// - Uses `~/.cache/arch-toolkit/` as base directory
     /// - Returns error if directory creation fails
+    /// - Does no cleanup; expired files are swept by later writes
     pub fn new() -> Result<Self, std::io::Error> {
         let cache_dir = Self::get_cache_dir()?;
         fs::create_dir_all(&cache_dir)?;
 
         // Create subdirectories for each operation type
-        for subdir in ["search", "info", "comments", "pkgbuild"] {
+        for subdir in SUBDIRS {
             fs::create_dir_all(cache_dir.join(subdir))?;
         }
 
@@ -78,8 +135,12 @@ impl DiskCache {
     ///
     /// Details:
     /// - Creates no directories and touches no files; `new()` does the directory setup.
+    /// - The sweep counter starts at 0, so the first write sweeps.
     pub(crate) const fn with_dir(cache_dir: PathBuf) -> Self {
-        Self { cache_dir }
+        Self {
+            cache_dir,
+            writes_since_sweep: AtomicU32::new(0),
+        }
     }
 
     /// What: Get the cache directory path.
@@ -110,91 +171,437 @@ impl DiskCache {
     /// - `key`: Cache key
     ///
     /// Output:
-    /// - `PathBuf` with file path
+    /// - `PathBuf` of the form `<cache_dir>/<subdir>/<filename>.json`
     ///
     /// Details:
-    /// - Determines operation type from key prefix
-    /// - Creates safe filename from key (replaces invalid chars)
-    /// - Returns path in appropriate subdirectory
+    /// - The subdirectory comes from the key prefix (`search:`, `info:`, `comments:`,
+    ///   `pkgbuild:`); keys without a known prefix go to `search/`.
+    /// - See `file_stem_for_key` for the filename forms and why they never collide.
     fn get_file_path(&self, key: &str) -> PathBuf {
-        let (subdir, key_part) = key
-            .strip_prefix("search:")
-            .map(|rest| ("search", rest))
-            .or_else(|| key.strip_prefix("info:").map(|rest| ("info", rest)))
-            .or_else(|| key.strip_prefix("comments:").map(|rest| ("comments", rest)))
-            .or_else(|| key.strip_prefix("pkgbuild:").map(|rest| ("pkgbuild", rest)))
-            .unwrap_or(("search", key));
-
-        // Create safe filename (replace invalid chars with underscore)
-        let safe_filename = key_part
-            .chars()
-            .map(|c| {
-                if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect::<String>();
-
-        // Use hash for very long keys to avoid filesystem limits
-        let filename = if safe_filename.len() > 200 {
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            key.hash(&mut hasher);
-            format!("{:x}", hasher.finish())
-        } else {
-            safe_filename
-        };
-
-        self.cache_dir.join(subdir).join(format!("{filename}.json"))
+        let (subdir, _) = subdir_for_key(key);
+        self.cache_dir
+            .join(subdir)
+            .join(format!("{}.json", file_stem_for_key(key)))
     }
 
-    /// What: Check if a cache entry is expired.
+    /// What: Look up a key and return its value with the entry's remaining lifetime.
     ///
     /// Inputs:
-    /// - `entry`: Cache entry to check
+    /// - `key`: Full cache key
     ///
     /// Output:
-    /// - `true` if expired, `false` otherwise
+    /// - `Some((value, remaining))` on a hit; `None` when the file is missing, unreadable,
+    ///   stored under another key, written before 0.4.0, expired, or not a `V`.
     ///
     /// Details:
-    /// - Compares `cached_at` + `ttl_seconds` (saturating) with current time
-    fn is_expired(entry: &DiskCacheEntry) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        entry.cached_at.saturating_add(entry.ttl_seconds) < now
+    /// - A file with a different or missing stored key is left in place: the next `set`
+    ///   for this key overwrites it and the sweep removes it once expired.
+    /// - An expired file for this key is removed (best effort).
+    /// - `remaining` is zero at the expiry second and huge for never-expiring entries.
+    pub(crate) fn get_with_remaining_ttl<V: DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Option<(V, Duration)> {
+        let path = self.get_file_path(key);
+        let content = fs::read_to_string(&path).ok()?;
+        let entry: DiskCacheEntry = serde_json::from_str(&content).ok()?;
+        if entry.key.as_deref() != Some(key) {
+            return None;
+        }
+        let now = now_since_epoch();
+        if expired_at(entry.cached_at, entry.ttl_seconds, now.as_secs()) {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        let value = serde_json::from_str(&entry.data).ok()?;
+        Some((
+            value,
+            remaining_ttl(entry.cached_at, entry.ttl_seconds, now),
+        ))
     }
 
-    /// What: Clean up expired entries from disk cache.
+    /// What: Remove expired cache files and stale temp files from every subdirectory.
     ///
     /// Inputs: None
     ///
     /// Output: None
     ///
     /// Details:
-    /// - Scans all cache subdirectories
-    /// - Removes expired JSON files
-    /// - Logs errors but doesn't fail
-    #[allow(dead_code)] // Public API method for manual cleanup
-    pub fn cleanup_expired(&self) {
-        for subdir in ["search", "info", "comments", "pkgbuild"] {
-            let dir = self.cache_dir.join(subdir);
-            if let Ok(entries) = fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension() == Some(std::ffi::OsStr::new("json"))
-                        && let Ok(content) = fs::read_to_string(&path)
-                        && let Ok(cache_entry) = serde_json::from_str::<DiskCacheEntry>(&content)
-                        && Self::is_expired(&cache_entry)
-                    {
-                        let _ = fs::remove_file(&path);
-                    }
+    /// - `.json`: removed when expired or unparseable; keyless (0.3.0) files are kept
+    ///   until they expire.
+    /// - `.tmp`: removed when older than `STALE_TEMP_AGE`.
+    /// - Missing subdirectories are skipped; removal errors are logged at debug level and
+    ///   never fail the caller.
+    pub(crate) fn sweep_expired(&self) {
+        let now_secs = now_since_epoch().as_secs();
+        for subdir in SUBDIRS {
+            self.remove_files_where(
+                subdir,
+                |path| should_sweep(path, now_secs),
+                &mut |path, error| {
+                    tracing::debug!(
+                        path = %path.display(),
+                        %error,
+                        "disk cache sweep could not remove a file"
+                    );
+                },
+            );
+        }
+    }
+
+    /// What: Remove every `.json` file in one subdirectory whose stored key matches.
+    ///
+    /// Inputs:
+    /// - `subdir`: Subdirectory name (for example `"info"`)
+    /// - `matches`: Predicate over the stored full key
+    ///
+    /// Output:
+    /// - `Ok(())` when every matching file was removed or already gone
+    ///
+    /// Details:
+    /// - Keyless (0.3.0) and unparseable files are skipped; a 0.4.0 reader never serves them.
+    /// - A missing subdirectory is `Ok`.
+    ///
+    /// # Errors
+    /// - Returns `Err(CacheError::Io)` with the first listing or removal error; the
+    ///   remaining files are still processed.
+    pub(crate) fn invalidate_matching(
+        &self,
+        subdir: &str,
+        matches: impl Fn(&str) -> bool,
+    ) -> Result<(), CacheError> {
+        let mut first_error = None;
+        self.remove_files_where(
+            subdir,
+            |path| {
+                has_extension(path, "json")
+                    && read_meta(path)
+                        .and_then(|meta| meta.key)
+                        .is_some_and(|stored| matches(&stored))
+            },
+            &mut |_, error| {
+                first_error.get_or_insert(error);
+            },
+        );
+        first_error.map_or(Ok(()), |error| Err(CacheError::Io(error)))
+    }
+
+    /// What: Remove the files of one subdirectory that satisfy a predicate.
+    ///
+    /// Inputs:
+    /// - `subdir`: Subdirectory name
+    /// - `should_remove`: Decides per path
+    /// - `on_error`: Receives each listing or removal error with the path involved
+    ///
+    /// Output: None (errors go to `on_error`)
+    ///
+    /// Details:
+    /// - A missing subdirectory and files that vanish before removal are not errors.
+    /// - Continues past every error so one bad file never blocks the rest.
+    fn remove_files_where(
+        &self,
+        subdir: &str,
+        should_remove: impl Fn(&Path) -> bool,
+        on_error: &mut impl FnMut(&Path, std::io::Error),
+    ) {
+        let dir = self.cache_dir.join(subdir);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return,
+            Err(error) => return on_error(&dir, error),
+        };
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => {
+                    on_error(&dir, error);
+                    continue;
                 }
+            };
+            if should_remove(&path)
+                && let Err(error) = remove_ignoring_missing(&path)
+            {
+                on_error(&path, error);
             }
         }
+    }
+
+    /// What: Write a serialized entry to `path` through a unique temp file.
+    ///
+    /// Inputs:
+    /// - `path`: Final `.json` path
+    /// - `bytes`: File content
+    ///
+    /// Output:
+    /// - `Ok(())` once the file is published by rename
+    ///
+    /// Details:
+    /// - No `sync_all`: this is a cache, and a lost entry is only a miss.
+    /// - The temp file is removed when the write or the rename fails.
+    ///
+    /// # Errors
+    /// - Returns `Err(CacheError::Io)` if the temp file cannot be created or written, or
+    ///   the rename fails.
+    fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), CacheError> {
+        let (temp_path, mut file) = create_unique_temp(path).map_err(CacheError::Io)?;
+        let written = file.write_all(bytes);
+        drop(file);
+        if let Err(error) = written.and_then(|()| fs::rename(&temp_path, path)) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(CacheError::Io(error));
+        }
+        Ok(())
+    }
+}
+
+/// What: Split a cache key into its subdirectory and the part after the prefix.
+///
+/// Inputs:
+/// - `key`: Full cache key
+///
+/// Output:
+/// - `(subdir, Some(rest))` for the four known prefixes; `("search", None)` otherwise
+///
+/// Details:
+/// - `rest` may be empty (for example for `"search:"`).
+fn subdir_for_key(key: &str) -> (&'static str, Option<&str>) {
+    for subdir in SUBDIRS {
+        if let Some(rest) = key
+            .strip_prefix(subdir)
+            .and_then(|after| after.strip_prefix(':'))
+        {
+            return (subdir, Some(rest));
+        }
+    }
+    ("search", None)
+}
+
+/// What: Encode a key part as a filename injectively.
+///
+/// Inputs:
+/// - `part`: Arbitrary key text
+///
+/// Output:
+/// - Encoded string (empty for an empty input)
+///
+/// Details:
+/// - Bytes `a-z`, `0-9`, `-`, and `.` after the first position pass through; every other
+///   byte (uppercase letters and `_` included) becomes `_` plus two uppercase hex digits.
+/// - Escaping uppercase keeps names distinct on case-insensitive filesystems; escaping a
+///   leading `.` keeps names from being hidden or extension-less.
+/// - The output only ever contains `_` followed by `[0-9A-F]`, which leaves `_e`, `_h` and
+///   `_k` free as reserved prefixes.
+fn encode_key_part(part: &str) -> String {
+    let mut out = String::with_capacity(part.len());
+    for (index, byte) in part.bytes().enumerate() {
+        let plain = matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-') || (byte == b'.' && index > 0);
+        if plain {
+            out.push(char::from(byte));
+        } else {
+            // Writing to a String cannot fail.
+            let _ = write!(out, "_{byte:02X}");
+        }
+    }
+    out
+}
+
+/// What: Build the filename (without `.json`) for a full cache key.
+///
+/// Inputs:
+/// - `key`: Full cache key
+///
+/// Output:
+/// - Filename stem
+///
+/// Details:
+/// - Known prefix with empty rest: `_e`.
+/// - Known prefix: `encode_key_part(rest)`.
+/// - No known prefix: `_k` + `encode_key_part(key)` (so `foo` and `search:foo` differ).
+/// - Encoded names over `MAX_ENCODED_NAME_LEN` bytes: `_h` + 16 hex digits of the
+///   `DefaultHasher` hash of the full key. The hash may change between Rust releases; the
+///   stored-key check turns that into a miss, never a wrong hit.
+fn file_stem_for_key(key: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let encoded = match subdir_for_key(key) {
+        (_, Some("")) => "_e".to_string(),
+        (_, Some(rest)) => encode_key_part(rest),
+        (_, None) => format!("_k{}", encode_key_part(key)),
+    };
+    if encoded.len() <= MAX_ENCODED_NAME_LEN {
+        return encoded;
+    }
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    format!("_h{:016x}", hasher.finish())
+}
+
+/// What: Current time since the Unix epoch.
+///
+/// Inputs: None
+///
+/// Output:
+/// - Duration since the epoch, or zero if the clock is before 1970
+///
+/// Details:
+/// - A clock before 1970 makes nothing look expired, as in 0.3.0.
+fn now_since_epoch() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+}
+
+/// What: Decide whether an entry has expired.
+///
+/// Inputs:
+/// - `cached_at`: Unix seconds when cached
+/// - `ttl_seconds`: Lifetime in seconds
+/// - `now_secs`: Current Unix seconds
+///
+/// Output:
+/// - `true` when `cached_at + ttl_seconds < now_secs`
+///
+/// Details:
+/// - Saturating addition, so a huge TTL never wraps into "expired".
+const fn expired_at(cached_at: u64, ttl_seconds: u64, now_secs: u64) -> bool {
+    cached_at.saturating_add(ttl_seconds) < now_secs
+}
+
+/// What: Compute how long an entry stays valid.
+///
+/// Inputs:
+/// - `cached_at`: Unix seconds when cached
+/// - `ttl_seconds`: Lifetime in seconds
+/// - `now`: Current time since the epoch
+///
+/// Output:
+/// - Remaining lifetime; zero when already at or past expiry
+///
+/// Details:
+/// - A saturated expiry gives `Duration::from_secs(u64::MAX)`; the memory cache turns an
+///   unrepresentable deadline into "never expires".
+fn remaining_ttl(cached_at: u64, ttl_seconds: u64, now: Duration) -> Duration {
+    Duration::from_secs(cached_at.saturating_add(ttl_seconds)).saturating_sub(now)
+}
+
+/// What: Create a new, unique temp file next to `path`.
+///
+/// Inputs:
+/// - `path`: Final `.json` path
+///
+/// Output:
+/// - `(temp_path, file)` opened for writing, named `<stem>.<pid>-<n>.tmp`
+///
+/// Details:
+/// - Uses `create_new`, so it never opens a file another writer created.
+/// - Retries on `AlreadyExists` (a crashed process with a reused pid can leave one
+///   behind) up to `TEMP_CREATE_ATTEMPTS` times.
+///
+/// # Errors
+/// - Returns the last `AlreadyExists` error after all attempts, or any other open error.
+fn create_unique_temp(path: &Path) -> std::io::Result<(PathBuf, File)> {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let pid = std::process::id();
+    let mut last_error = std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "no unique cache temp file name was available",
+    );
+    for _ in 0..TEMP_CREATE_ATTEMPTS {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_path = path.with_file_name(format!("{stem}.{pid}-{counter}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => last_error = error,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error)
+}
+
+/// What: Check a path's extension.
+///
+/// Inputs:
+/// - `path`: File path; `extension`: Extension without the dot
+///
+/// Output:
+/// - `true` when the extension matches exactly
+///
+/// Details:
+/// - A name such as `.json` has no extension and never matches.
+fn has_extension(path: &Path, extension: &str) -> bool {
+    path.extension() == Some(OsStr::new(extension))
+}
+
+/// What: Read the metadata of a cache file without its payload.
+///
+/// Inputs:
+/// - `path`: Cache `.json` file
+///
+/// Output:
+/// - Parsed metadata, or `None` if the file cannot be opened or parsed
+///
+/// Details:
+/// - Streams the file; the `data` field is skipped, not copied.
+fn read_meta(path: &Path) -> Option<DiskCacheMeta> {
+    let file = File::open(path).ok()?;
+    serde_json::from_reader(BufReader::new(file)).ok()
+}
+
+/// What: Decide whether the sweep removes a file.
+///
+/// Inputs:
+/// - `path`: File in a cache subdirectory
+/// - `now_secs`: Current Unix seconds
+///
+/// Output:
+/// - `true` for expired or unparseable `.json` files and stale `.tmp` files
+///
+/// Details:
+/// - A `.json` file that cannot be opened is kept (it may be a permission problem).
+/// - A `.tmp` file with an unknown age is kept.
+fn should_sweep(path: &Path, now_secs: u64) -> bool {
+    if has_extension(path, "json") {
+        let Ok(file) = File::open(path) else {
+            return false;
+        };
+        return serde_json::from_reader::<_, DiskCacheMeta>(BufReader::new(file))
+            .map_or(true, |meta| {
+                expired_at(meta.cached_at, meta.ttl_seconds, now_secs)
+            });
+    }
+    has_extension(path, "tmp")
+        && fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > STALE_TEMP_AGE)
+}
+
+/// What: Remove a file, treating "not found" as success.
+///
+/// Inputs:
+/// - `path`: File to remove
+///
+/// Output:
+/// - `Ok(())` when the file is gone
+///
+/// Details:
+/// - Another process may have removed the file first.
+///
+/// # Errors
+/// - Returns any removal error other than `NotFound`.
+fn remove_ignoring_missing(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -212,22 +619,11 @@ where
     /// - `Option<V>` containing cached value if found and not expired, `None` otherwise
     ///
     /// Details:
-    /// - Reads JSON file from disk
-    /// - Checks if entry is expired
-    /// - Deserializes and returns value
+    /// - Returns a value only when the file's stored key equals `key`
+    /// - Removes the file when it has expired
     fn get(&self, key: &K) -> Option<V> {
-        let path = self.get_file_path(key.as_ref());
-        let content = fs::read_to_string(&path).ok()?;
-        let entry: DiskCacheEntry = serde_json::from_str(&content).ok()?;
-
-        // Check expiration
-        if Self::is_expired(&entry) {
-            let _ = fs::remove_file(&path);
-            return None;
-        }
-
-        // Deserialize value
-        serde_json::from_str(&entry.data).ok()
+        self.get_with_remaining_ttl(key.as_ref())
+            .map(|(value, _)| value)
     }
 
     /// What: Store a value in the disk cache.
@@ -241,11 +637,13 @@ where
     /// - `Result<(), CacheError>` indicating success or failure
     ///
     /// Details:
-    /// - Serializes value to JSON
-    /// - Creates cache entry with timestamp and TTL
-    /// - Writes to disk atomically (write to temp file, then rename)
+    /// - Serializes value to JSON and stores it with the full key, timestamp and TTL
+    /// - Writes a unique temp file, then renames it over the entry
+    /// - Every `DISK_SWEEP_INTERVAL_WRITES` successful writes (the first included) sweep
+    ///   expired files
     fn set(&self, key: &K, value: &V, ttl: Duration) -> Result<(), CacheError> {
-        let path = self.get_file_path(key.as_ref());
+        let key = key.as_ref();
+        let path = self.get_file_path(key);
         let data =
             serde_json::to_string(value).map_err(|e| CacheError::Serialization(e.to_string()))?;
 
@@ -254,6 +652,7 @@ where
             .map_err(|e| CacheError::Other(format!("System time error: {e}")))?;
 
         let entry = DiskCacheEntry {
+            key: Some(key.to_owned()),
             data,
             cached_at: cached_at.as_secs(),
             ttl_seconds: ttl.as_secs(),
@@ -261,12 +660,15 @@ where
 
         let json =
             serde_json::to_string(&entry).map_err(|e| CacheError::Serialization(e.to_string()))?;
+        Self::write_atomically(&path, json.as_bytes())?;
 
-        // Atomic write: write to temp file, then rename
-        let temp_path = path.with_extension("tmp");
-        fs::write(&temp_path, json).map_err(CacheError::Io)?;
-        fs::rename(&temp_path, &path).map_err(CacheError::Io)?;
-
+        if self
+            .writes_since_sweep
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(DISK_SWEEP_INTERVAL_WRITES)
+        {
+            self.sweep_expired();
+        }
         Ok(())
     }
 
@@ -280,13 +682,9 @@ where
     ///
     /// Details:
     /// - Removes the cache file from disk
-    /// - Safe to call if file doesn't exist
+    /// - A missing file is success
     fn invalidate(&self, key: &K) -> Result<(), CacheError> {
-        let path = self.get_file_path(key.as_ref());
-        if path.exists() {
-            fs::remove_file(&path).map_err(CacheError::Io)?;
-        }
-        Ok(())
+        remove_ignoring_missing(&self.get_file_path(key.as_ref())).map_err(CacheError::Io)
     }
 
     /// What: Clear all entries from the disk cache.
@@ -297,23 +695,20 @@ where
     /// - `Result<(), CacheError>` indicating success or failure
     ///
     /// Details:
-    /// - Removes all JSON files from cache subdirectories
+    /// - Removes all `.json` and `.tmp` files from the four subdirectories, regardless of age
+    /// - Missing subdirectories are skipped; continues past errors and returns the first
     fn clear(&self) -> Result<(), CacheError> {
-        for subdir in ["search", "info", "comments", "pkgbuild"] {
-            let dir = self.cache_dir.join(subdir);
-            if dir.exists() {
-                for entry in fs::read_dir(&dir).map_err(CacheError::Io)? {
-                    let entry = entry.map_err(CacheError::Io)?;
-                    let path = entry.path();
-                    if path.extension() == Some(std::ffi::OsStr::new("json"))
-                        || path.extension() == Some(std::ffi::OsStr::new("tmp"))
-                    {
-                        let _ = fs::remove_file(&path);
-                    }
-                }
-            }
+        let mut first_error = None;
+        for subdir in SUBDIRS {
+            self.remove_files_where(
+                subdir,
+                |path| has_extension(path, "json") || has_extension(path, "tmp"),
+                &mut |_, error| {
+                    first_error.get_or_insert(error);
+                },
+            );
         }
-        Ok(())
+        first_error.map_or(Ok(()), |error| Err(CacheError::Io(error)))
     }
 }
 
@@ -419,16 +814,8 @@ mod tests {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        assert!(!DiskCache::is_expired(&DiskCacheEntry {
-            data: "x".into(),
-            cached_at: now,
-            ttl_seconds: u64::MAX,
-        }));
-        assert!(DiskCache::is_expired(&DiskCacheEntry {
-            data: "x".into(),
-            cached_at: 0,
-            ttl_seconds: 1,
-        }));
+        assert!(!expired_at(now, u64::MAX, now));
+        assert!(expired_at(0, 1, now));
     }
 }
 
@@ -508,19 +895,23 @@ mod correctness_tests {
     }
 
     #[test]
-    /// What: W07-R1-1: entries for an empty key suffix are removed by `clear`.
+    /// What: W07-R1-1: entries for an empty key suffix use `_e.json` and are cleared and swept.
     ///
     /// Inputs:
     /// - One entry for each of `search:`, `info:`, `comments:`, `pkgbuild:`.
     ///
     /// Output:
-    /// - A fresh cache on the same directory misses every key after `clear()`.
+    /// - Each path ends in `_e.json` with extension `json`; set/get round-trips; a fresh
+    ///   cache misses every key after `clear()`; an expired `_e.json` is swept.
     ///
     /// Details:
     /// - 0.3.0 wrote `<subdir>/.json`, which has no extension and survived `clear()`.
-    fn empty_suffix_entries_are_cleared() {
+    fn empty_suffix_entries_are_cleared_and_swept() {
         let (cache, temp) = temp_cache();
         for key in ["search:", "info:", "comments:", "pkgbuild:"] {
+            let path = cache.get_file_path(key);
+            assert!(path.ends_with("_e.json"), "{}", path.display());
+            assert_eq!(path.extension(), Some(OsStr::new("json")));
             set_str(&cache, key, "v", Duration::from_mins(5)).expect("set");
             assert_eq!(get_str(&cache, key).as_deref(), Some("v"), "{key}");
         }
@@ -529,6 +920,226 @@ mod correctness_tests {
         for key in ["search:", "info:", "comments:", "pkgbuild:"] {
             assert_eq!(get_str(&fresh, key), None, "{key} survived clear()");
         }
+        let expired = temp.path().join("info").join("_e.json");
+        fs::write(
+            &expired,
+            r#"{"key":"info:","data":"\"v\"","cached_at":1,"ttl_seconds":1}"#,
+        )
+        .expect("seed");
+        fresh.sweep_expired();
+        assert!(!expired.exists(), "expired _e.json was not swept");
+    }
+
+    #[test]
+    /// What: The filename encoder escapes every byte outside `[a-z0-9-]` (and a leading `.`).
+    ///
+    /// Inputs:
+    /// - Hand-picked key parts.
+    ///
+    /// Output:
+    /// - Hand-computed hex escapes of each UTF-8 byte.
+    ///
+    /// Details:
+    /// - `_` = 0x5F, `+` = 0x2B, `@` = 0x40, space = 0x20, `,` = 0x2C, `Y` = 0x59,
+    ///   `ü` = 0xC3 0xBC, `.` = 0x2E.
+    fn encode_key_part_examples() {
+        let cases = [
+            ("yay", "yay"),
+            ("pkg_name", "pkg_5Fname"),
+            ("pkg+name", "pkg_2Bname"),
+            ("pkg@name", "pkg_40name"),
+            ("foo bar", "foo_20bar"),
+            ("a,b", "a_2Cb"),
+            ("Yay", "_59ay"),
+            ("ü", "_C3_BC"),
+            (".hidden", "_2Ehidden"),
+            ("a.b", "a.b"),
+            ("", ""),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(encode_key_part(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    /// What: Distinct keys map to distinct `.json` paths.
+    ///
+    /// Inputs:
+    /// - Keys that collided in 0.3.0, an unprefixed key and a 300-character key.
+    ///
+    /// Output:
+    /// - Five different paths; the unprefixed key uses `search/_kfoo.json`; the long one
+    ///   uses an `_h` hash name.
+    ///
+    /// Details:
+    /// - The stored-key check is the second line of defence; this checks the first.
+    fn file_paths_are_distinct_for_distinct_keys() {
+        let (cache, temp) = temp_cache();
+        let long_key = format!("search:{}", "x".repeat(300));
+        let keys = [
+            "pkgbuild:pkg_name",
+            "pkgbuild:pkg+name",
+            "search:foo",
+            "foo",
+            long_key.as_str(),
+        ];
+        let paths: Vec<PathBuf> = keys.iter().map(|key| cache.get_file_path(key)).collect();
+        let unique: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+        assert_eq!(unique.len(), keys.len(), "{paths:?}");
+        assert!(paths.iter().all(|path| has_extension(path, "json")));
+        assert_eq!(paths[3], temp.path().join("search").join("_kfoo.json"));
+        let long_name = paths[4]
+            .file_name()
+            .and_then(OsStr::to_str)
+            .expect("utf-8 name");
+        assert!(long_name.starts_with("_h"), "{long_name}");
+        assert_eq!(long_name.len(), "_h".len() + 16 + ".json".len());
+    }
+
+    #[test]
+    /// What: Two temp files for the same entry get different names in the same directory.
+    ///
+    /// Inputs:
+    /// - Two `create_unique_temp` calls for `pkgbuild/yay.json`.
+    ///
+    /// Output:
+    /// - Different paths, both `.tmp`, both next to the entry.
+    ///
+    /// Details:
+    /// - Same-directory placement keeps the rename atomic.
+    fn unique_temp_names_differ() {
+        let (_, temp) = temp_cache();
+        let target = temp.path().join("pkgbuild").join("yay.json");
+        let (first, _first_file) = create_unique_temp(&target).expect("first temp");
+        let (second, _second_file) = create_unique_temp(&target).expect("second temp");
+        assert_ne!(first, second);
+        for path in [&first, &second] {
+            assert!(has_extension(path, "tmp"), "{}", path.display());
+            assert_eq!(path.parent(), target.parent());
+        }
+    }
+
+    #[test]
+    /// What: Remaining lifetime arithmetic.
+    ///
+    /// Inputs:
+    /// - `(cached_at, ttl, now)` triples around the expiry and a saturating case.
+    ///
+    /// Output:
+    /// - 30 s before expiry gives 30 s; at or after expiry gives zero; saturation gives
+    ///   `u64::MAX` seconds.
+    ///
+    /// Details:
+    /// - Pure function; no clock involved.
+    fn remaining_ttl_cases() {
+        assert_eq!(
+            remaining_ttl(100, 50, Duration::from_secs(120)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            remaining_ttl(100, 50, Duration::from_secs(150)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            remaining_ttl(100, 50, Duration::from_secs(200)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            remaining_ttl(u64::MAX - 1, 10, Duration::ZERO),
+            Duration::from_secs(u64::MAX)
+        );
+    }
+
+    #[test]
+    /// What: The sweep keeps live and unexpired legacy entries and removes unparseable ones.
+    ///
+    /// Inputs:
+    /// - A live keyed entry, a keyless unexpired entry and a `.json` file with invalid JSON.
+    ///
+    /// Output:
+    /// - Only the invalid file is removed.
+    ///
+    /// Details:
+    /// - Keyless files belong to a 0.3.0 process that may share the directory.
+    fn sweep_keeps_live_and_legacy_unexpired() {
+        let (cache, temp) = temp_cache();
+        set_str(&cache, "search:live", "v", Duration::from_mins(5)).expect("set");
+        let dir = temp.path().join("search");
+        let now = now_since_epoch().as_secs();
+        let legacy = dir.join("legacy.json");
+        fs::write(
+            &legacy,
+            format!(r#"{{"data":"\"v\"","cached_at":{now},"ttl_seconds":3600}}"#),
+        )
+        .expect("seed legacy");
+        let broken = dir.join("broken.json");
+        fs::write(&broken, "{not json").expect("seed broken");
+        cache.sweep_expired();
+        assert!(cache.get_file_path("search:live").exists());
+        assert!(legacy.exists(), "unexpired legacy entry was swept");
+        assert!(!broken.exists(), "unparseable entry was kept");
+    }
+
+    #[test]
+    /// What: The sweep removes only temp files older than `STALE_TEMP_AGE`.
+    ///
+    /// Inputs:
+    /// - One `.tmp` file with mtime an hour ago and one fresh `.tmp` file.
+    ///
+    /// Output:
+    /// - The old one is removed; the fresh one (another writer's in-flight file) stays.
+    ///
+    /// Details:
+    /// - Uses `File::set_modified`, so the test does not sleep.
+    fn sweep_removes_only_stale_temp_files() {
+        let (cache, temp) = temp_cache();
+        let dir = temp.path().join("comments");
+        let stale = dir.join("old.1-1.tmp");
+        let fresh = dir.join("new.1-2.tmp");
+        fs::write(&fresh, "x").expect("fresh temp");
+        let file = File::create(&stale).expect("stale temp");
+        let hour_ago = SystemTime::now()
+            .checked_sub(Duration::from_hours(1))
+            .expect("time an hour ago");
+        file.set_modified(hour_ago).expect("set mtime");
+        drop(file);
+        cache.sweep_expired();
+        assert!(!stale.exists(), "stale temp file was kept");
+        assert!(fresh.exists(), "fresh temp file was removed");
+    }
+
+    #[test]
+    /// What: Sweeps run once every `DISK_SWEEP_INTERVAL_WRITES` writes.
+    ///
+    /// Inputs:
+    /// - An expired file seeded after the first (sweeping) write.
+    ///
+    /// Output:
+    /// - The file survives the next `interval - 1` writes and is gone after one more.
+    ///
+    /// Details:
+    /// - Asserts the cadence, not timing.
+    fn sweep_runs_every_interval() {
+        let (cache, temp) = temp_cache();
+        set_str(&cache, "search:first", "v", Duration::from_mins(5)).expect("set");
+        let expired = temp.path().join("pkgbuild").join("gone.json");
+        fs::write(
+            &expired,
+            r#"{"key":"pkgbuild:gone","data":"\"v\"","cached_at":1,"ttl_seconds":1}"#,
+        )
+        .expect("seed");
+        for index in 1..DISK_SWEEP_INTERVAL_WRITES {
+            set_str(
+                &cache,
+                &format!("search:k{index}"),
+                "v",
+                Duration::from_mins(5),
+            )
+            .expect("set");
+        }
+        assert!(expired.exists(), "swept before the interval elapsed");
+        set_str(&cache, "search:last", "v", Duration::from_mins(5)).expect("set");
+        assert!(!expired.exists(), "not swept at the interval");
     }
 
     #[test]

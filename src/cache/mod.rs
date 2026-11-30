@@ -200,6 +200,24 @@ pub fn cache_key_pkgbuild(package: &str) -> String {
     format!("pkgbuild:{package}")
 }
 
+/// What: Check whether an info cache key lists a package.
+///
+/// Inputs:
+/// - `key`: Full cache key
+/// - `package`: Package name
+///
+/// Output:
+/// - `true` when `key` is `info:` followed by a comma-separated list containing `package`
+///
+/// Details:
+/// - Exact element match: `yay` matches `info:yay` and `info:paru,yay`, not `info:yay-git`.
+/// - Package names cannot contain `,`, so splitting recovers what `cache_key_info` joined.
+#[cfg(feature = "aur")]
+fn info_key_lists_package(key: &str, package: &str) -> bool {
+    key.strip_prefix("info:")
+        .is_some_and(|names| names.split(',').any(|name| name == package))
+}
+
 #[cfg(feature = "aur")]
 use memory::MemoryCache;
 
@@ -274,7 +292,7 @@ impl CacheWrapper {
     /// Details:
     /// - Checks memory cache first (fastest)
     /// - Falls back to disk cache if memory miss
-    /// - Promotes disk cache hits to memory cache
+    /// - Promotes disk cache hits to memory cache with the entry's remaining TTL
     #[must_use]
     pub fn get<V>(&self, key: &str) -> Option<V>
     where
@@ -289,15 +307,11 @@ impl CacheWrapper {
         // Try disk cache if available
         #[cfg(feature = "cache-disk")]
         if let Some(ref disk) = self.disk
-            && let Some(value) = <DiskCache as Cache<String, V>>::get(disk, &key_str)
+            && let Some((value, remaining)) = disk.get_with_remaining_ttl::<V>(key)
         {
-            // Promote to memory cache
-            let _ = <MemoryCache as Cache<String, V>>::set(
-                &self.memory,
-                &key_str,
-                &value,
-                Duration::from_mins(5),
-            );
+            // Promote with the entry's own remaining lifetime so promotion never extends it.
+            let _ =
+                <MemoryCache as Cache<String, V>>::set(&self.memory, &key_str, &value, remaining);
             return Some(value);
         }
 
@@ -349,6 +363,7 @@ impl CacheWrapper {
     /// Details:
     /// - Removes from memory cache
     /// - Removes from disk cache if enabled
+    /// - Disk removal errors are returned; a missing entry is not an error
     ///
     /// # Errors
     /// - Returns `Err(CacheError::Io)` if disk cache file removal fails (disk cache only)
@@ -357,7 +372,32 @@ impl CacheWrapper {
         <MemoryCache as Cache<String, ()>>::invalidate(&self.memory, &key_str)?;
         #[cfg(feature = "cache-disk")]
         if let Some(ref disk) = self.disk {
-            let _ = <DiskCache as Cache<String, ()>>::invalidate(disk, &key_str);
+            <DiskCache as Cache<String, ()>>::invalidate(disk, &key_str)?;
+        }
+        Ok(())
+    }
+
+    /// What: Invalidate every info entry whose key lists a package.
+    ///
+    /// Inputs:
+    /// - `package`: Package name
+    ///
+    /// Output:
+    /// - `Result<(), CacheError>` indicating success or failure
+    ///
+    /// Details:
+    /// - Matches single (`info:yay`) and batched (`info:paru,yay`) keys by exact name, so
+    ///   `yay` never matches `info:yay-git`.
+    /// - Removes from memory first, then from disk (by each file's stored key).
+    ///
+    /// # Errors
+    /// - Returns `Err(CacheError::Io)` with the first disk removal error (disk cache only).
+    pub(crate) fn invalidate_info_for_package(&self, package: &str) -> Result<(), CacheError> {
+        self.memory
+            .invalidate_matching(|key| info_key_lists_package(key, package));
+        #[cfg(feature = "cache-disk")]
+        if let Some(ref disk) = self.disk {
+            disk.invalidate_matching("info", |key| info_key_lists_package(key, package))?;
         }
         Ok(())
     }
@@ -372,6 +412,7 @@ impl CacheWrapper {
     /// Details:
     /// - Clears memory cache
     /// - Clears disk cache if enabled
+    /// - Disk removal errors are returned; a missing entry is not an error
     ///
     /// # Errors
     /// - Returns `Err(CacheError::Io)` if disk cache cleanup fails (disk cache only)
@@ -379,7 +420,7 @@ impl CacheWrapper {
         <MemoryCache as Cache<String, ()>>::clear(&self.memory)?;
         #[cfg(feature = "cache-disk")]
         if let Some(ref disk) = self.disk {
-            let _ = <DiskCache as Cache<String, ()>>::clear(disk);
+            <DiskCache as Cache<String, ()>>::clear(disk)?;
         }
         Ok(())
     }
@@ -404,6 +445,30 @@ pub(crate) fn wrapper_at(dir: &std::path::Path) -> CacheWrapper {
     CacheWrapper {
         memory: MemoryCache::new(100),
         disk: Some(DiskCache::with_dir(dir.to_path_buf())),
+    }
+}
+
+#[cfg(all(test, feature = "aur"))]
+mod info_key_tests {
+    use super::*;
+
+    #[test]
+    /// What: Exact package membership in info keys.
+    ///
+    /// Inputs:
+    /// - Single, batched, prefix-sharing, partial and non-info keys.
+    ///
+    /// Output:
+    /// - Only exact list members match.
+    ///
+    /// Details:
+    /// - `yay` must not match `yay-git`, and `ya` must not match `yay`.
+    fn info_key_lists_package_cases() {
+        assert!(info_key_lists_package("info:yay", "yay"));
+        assert!(info_key_lists_package("info:paru,yay", "yay"));
+        assert!(!info_key_lists_package("info:yay-git", "yay"));
+        assert!(!info_key_lists_package("info:yay", "ya"));
+        assert!(!info_key_lists_package("comments:yay", "yay"));
     }
 }
 
@@ -677,6 +742,28 @@ mod disk_tests {
         assert_eq!(json_count(temp.path(), "search"), writes);
     }
 
+    #[test]
+    /// What: SOL-09: promoting a never-expiring disk entry does not panic and stays valid.
+    ///
+    /// Inputs:
+    /// - Entry stored with `Duration::MAX` by one wrapper, read by a fresh wrapper.
+    ///
+    /// Output:
+    /// - Two reads both hit.
+    ///
+    /// Details:
+    /// - The remaining TTL saturates; the memory cache stores it as "never expires".
+    fn promotion_of_never_expiring_entry() {
+        let temp = TempDir::new().expect("tmp");
+        let first = wrapper_at(temp.path());
+        first
+            .set("search:forever", &"v".to_string(), Duration::MAX)
+            .expect("set");
+        let second = wrapper_at(temp.path());
+        assert_eq!(second.get::<String>("search:forever").as_deref(), Some("v"));
+        assert_eq!(second.get::<String>("search:forever").as_deref(), Some("v"));
+    }
+
     #[cfg(unix)]
     #[test]
     /// What: SOL-18: a failed disk removal is reported by `CacheWrapper::invalidate`.
@@ -738,6 +825,40 @@ mod disk_tests {
         chmod(&dir, 0o755);
         assert!(matches!(result, Err(CacheError::Io(_))), "{result:?}");
         assert_eq!(json_count(temp.path(), "search"), 0);
+    }
+
+    #[test]
+    /// What: SOL-17: info entries listing a package are removed from disk too.
+    ///
+    /// Inputs:
+    /// - Wrapper A stores `info:yay`, `info:paru,yay`, `info:paru` and invalidates `yay`.
+    ///
+    /// Output:
+    /// - A fresh wrapper B on the same directory misses both `yay` entries and hits `paru`.
+    ///
+    /// Details:
+    /// - Wrapper B has an empty memory cache, so it reads from disk only.
+    fn package_invalidation_removes_info_on_disk() {
+        let temp = TempDir::new().expect("tmp");
+        let first = wrapper_at(temp.path());
+        let ttl = Duration::from_mins(15);
+        let keys = [
+            cache_key_info(&["yay"]),
+            cache_key_info(&["paru", "yay"]),
+            cache_key_info(&["paru"]),
+        ];
+        for key in &keys {
+            first.set(key, &"v".to_string(), ttl).expect("set");
+        }
+        first
+            .invalidate_info_for_package("yay")
+            .expect("invalidate");
+        let second = wrapper_at(temp.path());
+        let present: Vec<bool> = keys
+            .iter()
+            .map(|key| second.get::<String>(key).is_some())
+            .collect();
+        assert_eq!(present, [false, false, true]);
     }
 
     #[test]

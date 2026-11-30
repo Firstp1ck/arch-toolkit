@@ -91,6 +91,33 @@ impl MemoryCache {
     }
 }
 
+impl MemoryCache {
+    /// What: Remove every entry whose key satisfies a predicate.
+    ///
+    /// Inputs:
+    /// - `matches`: Predicate over the full cache key
+    ///
+    /// Output: None
+    ///
+    /// Details:
+    /// - Tolerates a poisoned lock like the rest of this cache.
+    /// - Used to drop every batched `info:` entry that lists one package.
+    pub(crate) fn invalidate_matching(&self, matches: impl Fn(&str) -> bool) {
+        let mut cache = match self.cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let keys_to_remove: Vec<String> = cache
+            .iter()
+            .filter(|(key, _)| matches(key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys_to_remove {
+            cache.pop(&key);
+        }
+    }
+}
+
 impl<K, V> Cache<K, V> for MemoryCache
 where
     K: AsRef<str>,
