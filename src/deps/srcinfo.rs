@@ -3,7 +3,7 @@
 //! This module provides functions for parsing .SRCINFO files, which are
 //! machine-readable metadata files generated from PKGBUILD files for AUR packages.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::deps::parse::parse_dep_spec;
 #[cfg(feature = "aur")]
@@ -87,7 +87,7 @@ pub(super) struct GraphSrcinfoData {
 /// - Filters out virtual packages (.so files).
 /// - Deduplicates dependencies (returns unique list).
 /// - Handles architecture-specific dependencies (e.g., `depends_x86_64`).
-#[allow(clippy::case_sensitive_file_extension_comparisons)]
+/// - Aggregates every output and architecture; use [`parse_srcinfo_deps_for`] for one output.
 #[must_use]
 pub fn parse_srcinfo_deps(srcinfo: &str) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
     let mut depends = Vec::new();
@@ -113,11 +113,7 @@ pub fn parse_srcinfo_deps(srcinfo: &str) -> (Vec<String>, Vec<String>, Vec<Strin
             let value = value.trim();
 
             // Filter out virtual packages (.so files)
-            let value_lower = value.to_lowercase();
-            if value_lower.ends_with(".so")
-                || value_lower.contains(".so.")
-                || value_lower.contains(".so=")
-            {
+            if is_virtual_library(value) {
                 continue;
             }
 
@@ -150,29 +146,192 @@ pub fn parse_srcinfo_deps(srcinfo: &str) -> (Vec<String>, Vec<String>, Vec<Strin
 /// What: Dependencies of one split-package output of a `.SRCINFO` for one architecture.
 ///
 /// Inputs:
-/// - `srcinfo`: Raw `.SRCINFO` content.
+/// - `srcinfo`: Raw `.SRCINFO` content, as written by `makepkg --printsrcinfo`.
 /// - `pkgname`: The package output (`pkgname = …` section) to select.
-/// - `arch`: pacman architecture name.
+/// - `arch`: pacman architecture name such as `"x86_64"` (see
+///   [`host_architecture`](crate::deps::host_architecture)).
 ///
 /// Output:
-/// - The output's dependencies, or `None`.
+/// - The output's dependencies, or `None` when `pkgname` is empty or no `pkgname` section
+///   has that name (the first matching section wins).
 ///
 /// Details:
-/// - TEMPORARY wave 4 baseline: delegates to [`parse_srcinfo_deps`].
+/// - Follows makepkg's packaging rule. For `depends` and `optdepends`, a field declared in the
+///   output section (an empty `depends = ` line counts and clears it) replaces the pkgbase
+///   value and the pkgbase `<field>_<arch>` value; the output's own `<field>_<arch>` is
+///   appended. `makedepends` and `checkdepends` always come from pkgbase (`<field>` then
+///   `<field>_<arch>`); lines for them in an output section are ignored.
+/// - `arch` `""` or `"any"` uses no `<field>_<arch>` keys.
+/// - Values keep first-seen order, are deduplicated, and empty values and shared-library
+///   entries (`libfoo.so`, `libfoo.so=1-64`) are dropped, as in [`parse_srcinfo_deps`].
+/// - Added in 0.4.0.
 #[must_use]
 pub fn parse_srcinfo_deps_for(
     srcinfo: &str,
     pkgname: &str,
     arch: &str,
 ) -> Option<PackageDependencies> {
-    let _ = (pkgname, arch);
-    let (depends, makedepends, checkdepends, optdepends) = parse_srcinfo_deps(srcinfo);
+    if pkgname.is_empty() {
+        return None;
+    }
+    let (base, packages) = split_sections(srcinfo);
+    let package = packages.iter().find(|section| section.name == pkgname)?;
+    let family = |name: &str, overridable: bool| {
+        let mut values = effective_values(&base, package, name, arch, overridable);
+        values.retain(|value| !is_virtual_library(value));
+        values
+    };
     Some(PackageDependencies::new(
-        depends,
-        makedepends,
-        checkdepends,
-        optdepends,
+        family("depends", true),
+        family("makedepends", false),
+        family("checkdepends", false),
+        family("optdepends", true),
     ))
+}
+
+/// What: Detect a shared-library dependency entry.
+///
+/// Inputs:
+/// - `value`: Trimmed `.SRCINFO` value.
+///
+/// Output:
+/// - `true` for values ending in `.so` or containing `.so.` or `.so=` (case-insensitive).
+///
+/// Details:
+/// - The filter of the aggregate parsers since 0.3.0; the graph keeps such entries.
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+fn is_virtual_library(value: &str) -> bool {
+    let value_lower = value.to_lowercase();
+    value_lower.ends_with(".so") || value_lower.contains(".so.") || value_lower.contains(".so=")
+}
+
+/// What: One `.SRCINFO` section: the pkgbase header or one `pkgname` output.
+///
+/// Inputs:
+/// - Built by [`split_sections`].
+///
+/// Output:
+/// - The section name and its values per exact key.
+///
+/// Details:
+/// - Keys are stored unchanged (`depends_x86_64` stays separate from `depends`), and empty
+///   values are kept, so "declares a field" is `fields.contains_key(key)`.
+#[derive(Default)]
+struct SrcinfoSection<'a> {
+    /// `pkgname` value; empty for the pkgbase section.
+    name: &'a str,
+    /// Values per key in source order.
+    fields: HashMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> SrcinfoSection<'a> {
+    /// What: Values of one key.
+    ///
+    /// Inputs:
+    /// - `key`: Exact key such as `depends` or `depends_x86_64`.
+    ///
+    /// Output:
+    /// - The values, or an empty slice when the key is not declared.
+    ///
+    /// Details:
+    /// - Use `fields.contains_key` to tell "declared empty" from "not declared".
+    fn values(&self, key: &str) -> &[&'a str] {
+        self.fields.get(key).map_or(&[], Vec::as_slice)
+    }
+
+    /// What: Values of an optional key.
+    ///
+    /// Inputs:
+    /// - `key`: Exact key, or `None`.
+    ///
+    /// Output:
+    /// - The values, or an empty slice for `None` or an undeclared key.
+    ///
+    /// Details:
+    /// - Used for the `<field>_<arch>` key, which is `None` for `""` and `"any"`.
+    fn optional_values(&self, key: Option<&str>) -> &[&'a str] {
+        key.map_or(&[], |key| self.values(key))
+    }
+}
+
+/// What: Split `.SRCINFO` text into the pkgbase section and the output sections.
+///
+/// Inputs:
+/// - `text`: Raw `.SRCINFO` content.
+///
+/// Output:
+/// - The pkgbase section and one section per `pkgname = …` line, in source order.
+///
+/// Details:
+/// - Lines are trimmed; empty, `#` and `=`-less lines are skipped; key and value are trimmed.
+/// - Lines before the first `pkgname` belong to pkgbase; `pkgbase` lines start no section.
+fn split_sections(text: &str) -> (SrcinfoSection<'_>, Vec<SrcinfoSection<'_>>) {
+    let mut base = SrcinfoSection::default();
+    let mut packages: Vec<SrcinfoSection<'_>> = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((raw_key, raw_value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (raw_key.trim(), raw_value.trim());
+        if key == "pkgname" {
+            packages.push(SrcinfoSection {
+                name: value,
+                fields: HashMap::new(),
+            });
+            continue;
+        }
+        let section = packages.last_mut().unwrap_or(&mut base);
+        section.fields.entry(key).or_default().push(value);
+    }
+    (base, packages)
+}
+
+/// What: Effective values of one field family for one output, per makepkg.
+///
+/// Inputs:
+/// - `base`: pkgbase section.
+/// - `package`: Selected output section.
+/// - `family`: Field name such as `depends`.
+/// - `arch`: Architecture; `""` or `"any"` uses no `<family>_<arch>` keys.
+/// - `overridable`: Whether an output may override the family (false for `makedepends` and
+///   `checkdepends`).
+///
+/// Output:
+/// - Deduplicated values in first-seen order, without empty values.
+///
+/// Details:
+/// - Overridable: `(P declares F ? P.F : base.F ++ base.F_A) ++ P.F_A`. Otherwise
+///   `base.F ++ base.F_A`.
+/// - Deduplication uses a set beside the output, so it is linear in the number of values.
+fn effective_values(
+    base: &SrcinfoSection<'_>,
+    package: &SrcinfoSection<'_>,
+    family: &str,
+    arch: &str,
+    overridable: bool,
+) -> Vec<String> {
+    let arch_key = (!arch.is_empty() && arch != "any").then(|| format!("{family}_{arch}"));
+    let arch_key = arch_key.as_deref();
+    let mut sources: Vec<&str> = Vec::new();
+    if overridable && package.fields.contains_key(family) {
+        sources.extend_from_slice(package.values(family));
+    } else {
+        sources.extend_from_slice(base.values(family));
+        sources.extend_from_slice(base.optional_values(arch_key));
+    }
+    if overridable {
+        sources.extend_from_slice(package.optional_values(arch_key));
+    }
+    let mut seen = HashSet::new();
+    sources
+        .into_iter()
+        .filter(|value| !value.is_empty() && seen.insert(*value))
+        .map(str::to_string)
+        .collect()
 }
 
 /// What: Parse conflicts from .SRCINFO content.
@@ -188,7 +347,6 @@ pub fn parse_srcinfo_deps_for(
 /// - Handles array fields that can appear multiple times.
 /// - Filters out virtual packages (.so files) and extracts package names from version constraints.
 /// - Deduplicates conflicts (returns unique list).
-#[allow(clippy::case_sensitive_file_extension_comparisons)]
 #[must_use]
 pub fn parse_srcinfo_conflicts(srcinfo: &str) -> Vec<String> {
     let mut conflicts = Vec::new();
@@ -212,11 +370,7 @@ pub fn parse_srcinfo_conflicts(srcinfo: &str) -> Vec<String> {
 
             if base_key == "conflicts" {
                 // Filter out virtual packages (.so files)
-                let value_lower = value.to_lowercase();
-                if value_lower.ends_with(".so")
-                    || value_lower.contains(".so.")
-                    || value_lower.contains(".so=")
-                {
+                if is_virtual_library(value) {
                     continue;
                 }
                 // Extract package name (remove version constraints if present)
@@ -240,142 +394,61 @@ pub fn parse_srcinfo_conflicts(srcinfo: &str) -> Vec<String> {
 /// - Returns the key family such as `depends`.
 ///
 /// Details:
-/// - `.SRCINFO` uses underscore suffixes for architecture-specific dependency fields.
+/// - Used only by the graph header loop, which keeps its 0.3.0 key handling.
 fn srcinfo_base_key(key: &str) -> &str {
     key.find('_').map_or(key, |position| &key[..position])
 }
 
-/// What: Add a metadata value once while retaining first-seen source order.
-///
-/// Inputs:
-/// - `values`: Destination metadata values.
-/// - `value`: Metadata value to insert.
-///
-/// Output:
-/// - Updates `values` only when the value was not present.
-///
-/// Details:
-/// - Retaining source order keeps split-package fixture results deterministic before graph sorting.
-fn push_srcinfo_value(values: &mut Vec<String>, value: &str) {
-    if !values.iter().any(|existing| existing == value) {
-        values.push(value.to_string());
-    }
-}
-
-/// What: Add one dependency-related `.SRCINFO` field to a package projection.
-///
-/// Inputs:
-/// - `package`: Package-base or package-output projection to update.
-/// - `key`: Normalized `.SRCINFO` field family.
-/// - `value`: Trimmed field value.
-///
-/// Output:
-/// - Updates the matching dependency, provider, conflict, or replacement collection.
-///
-/// Details:
-/// - Values are intentionally not filtered: graph resolution must retain virtual `.so` provides
-///   and dependencies even though legacy flat parser helpers retain their existing filtering.
-fn apply_package_field(package: &mut SrcinfoPackage, key: &str, value: &str) {
-    match key {
-        "depends" => push_srcinfo_value(&mut package.depends, value),
-        "makedepends" => push_srcinfo_value(&mut package.makedepends, value),
-        "checkdepends" => push_srcinfo_value(&mut package.checkdepends, value),
-        "optdepends" => push_srcinfo_value(&mut package.optdepends, value),
-        "conflicts" => push_srcinfo_value(&mut package.conflicts, value),
-        "provides" => push_srcinfo_value(&mut package.provides, value),
-        "replaces" => push_srcinfo_value(&mut package.replaces, value),
-        _ => {}
-    }
-}
-
-/// What: Merge shared package-base fields into one split-package output.
-///
-/// Inputs:
-/// - `package`: Split-package output to enrich.
-/// - `base`: Shared package-base dependency metadata.
-///
-/// Output:
-/// - Updates `package` with every unique base-level field.
-///
-/// Details:
-/// - Package-output fields retain their values and base fields are appended only when absent.
-fn merge_package_base(package: &mut SrcinfoPackage, base: &SrcinfoPackage) {
-    for (target, shared) in [
-        (&mut package.depends, &base.depends),
-        (&mut package.makedepends, &base.makedepends),
-        (&mut package.checkdepends, &base.checkdepends),
-        (&mut package.optdepends, &base.optdepends),
-        (&mut package.conflicts, &base.conflicts),
-        (&mut package.provides, &base.provides),
-        (&mut package.replaces, &base.replaces),
-    ] {
-        for value in shared {
-            push_srcinfo_value(target, value);
-        }
-    }
-}
-
-/// What: Parse lossless package-output dependency metadata from a `.SRCINFO` document.
+/// What: Parse package-output dependency metadata from a `.SRCINFO` document.
 ///
 /// Inputs:
 /// - `content`: Raw `.SRCINFO` text.
+/// - `arch`: Architecture whose `<field>_<arch>` keys apply.
 ///
 /// Output:
 /// - Returns one package projection for every `pkgname` section.
 ///
 /// Details:
-/// - Package-base metadata is merged into each output. Unlike legacy helpers, virtual entries are
-///   retained so a graph provider can verify provider identity and conflicts.
-fn parse_srcinfo_packages(content: &str) -> Vec<SrcinfoPackage> {
-    let mut base = SrcinfoPackage::default();
-    let mut packages = Vec::new();
-    let mut current_package = None;
-
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((raw_key, raw_value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = srcinfo_base_key(raw_key.trim());
-        let value = raw_value.trim();
-        if key == "pkgname" {
-            packages.push(SrcinfoPackage {
-                name: value.to_string(),
-                ..SrcinfoPackage::default()
-            });
-            current_package = Some(packages.len() - 1);
-            continue;
-        }
-        if let Some(index) = current_package {
-            apply_package_field(&mut packages[index], key, value);
-        } else {
-            apply_package_field(&mut base, key, value);
-        }
-    }
-
-    for package in &mut packages {
-        merge_package_base(package, &base);
-    }
-    packages
+/// - Every family follows makepkg's rule (see [`effective_values`]): `depends`, `optdepends`,
+///   `conflicts`, `provides` and `replaces` may be overridden by the output; `makedepends`
+///   and `checkdepends` come from pkgbase. Unlike the aggregate helpers, shared-library entries
+///   are retained so a graph provider can verify provider identity and conflicts.
+fn parse_srcinfo_packages(content: &str, arch: &str) -> Vec<SrcinfoPackage> {
+    let (base, sections) = split_sections(content);
+    sections
+        .iter()
+        .map(|package| {
+            let family =
+                |name: &str, overridable| effective_values(&base, package, name, arch, overridable);
+            SrcinfoPackage {
+                name: package.name.to_string(),
+                depends: family("depends", true),
+                makedepends: family("makedepends", false),
+                checkdepends: family("checkdepends", false),
+                optdepends: family("optdepends", true),
+                conflicts: family("conflicts", true),
+                provides: family("provides", true),
+                replaces: family("replaces", true),
+            }
+        })
+        .collect()
 }
 
 /// What: Parse graph-specific package-base and split-package `.SRCINFO` metadata.
 ///
 /// Inputs:
 /// - `content`: Raw `.SRCINFO` text.
+/// - `arch`: Architecture whose `<field>_<arch>` keys apply.
 ///
 /// Output:
-/// - Returns package base, epoch/pkgver/pkgrel, and lossless split-package projections.
+/// - Returns package base, epoch/pkgver/pkgrel, and split-package projections.
 ///
 /// Details:
 /// - The graph resolver uses this internal parser while legacy callers retain the existing
 ///   aggregate `parse_srcinfo` contract and its public `SrcinfoData` shape.
-pub(super) fn parse_srcinfo_graph(content: &str) -> GraphSrcinfoData {
+pub(super) fn parse_srcinfo_graph(content: &str, arch: &str) -> GraphSrcinfoData {
     let mut data = GraphSrcinfoData {
-        packages: parse_srcinfo_packages(content),
+        packages: parse_srcinfo_packages(content, arch),
         ..GraphSrcinfoData::default()
     };
     for raw_line in content.lines() {
@@ -386,9 +459,8 @@ pub(super) fn parse_srcinfo_graph(content: &str) -> GraphSrcinfoData {
         let Some((raw_key, raw_value)) = line.split_once('=') else {
             continue;
         };
-        let key = srcinfo_base_key(raw_key.trim());
         let value = raw_value.trim();
-        match key {
+        match srcinfo_base_key(raw_key.trim()) {
             "pkgbase" if data.pkgbase.is_empty() => data.pkgbase = value.to_string(),
             "epoch" if data.epoch.is_empty() => data.epoch = value.to_string(),
             "pkgver" if data.pkgver.is_empty() => data.pkgver = value.to_string(),
@@ -764,6 +836,7 @@ depends = base-only
 pkgname = split-package-gui
 depends = gui-only
 provides = virtual-gui=1
+pkgname = split-package-plain
 pkgver = 1.0.0
 pkgrel = 1
 ";
@@ -771,8 +844,8 @@ pkgrel = 1
         let data = parse_srcinfo(srcinfo);
         assert_eq!(data.pkgname, "split-package-base");
         assert_eq!(data.pkgbase, "split-package");
-        let graph_data = parse_srcinfo_graph(srcinfo);
-        assert_eq!(graph_data.packages.len(), 2);
+        let graph_data = parse_srcinfo_graph(srcinfo, "x86_64");
+        assert_eq!(graph_data.packages.len(), 3);
         let base = graph_data
             .packages
             .iter()
@@ -781,13 +854,76 @@ pkgrel = 1
             .packages
             .iter()
             .find(|package| package.name == "split-package-gui");
-        assert!(base.is_some_and(|package| {
-            package.depends == vec!["base-only".to_string(), "shared-base".to_string()]
-        }));
+        let plain = graph_data
+            .packages
+            .iter()
+            .find(|package| package.name == "split-package-plain");
+        // makepkg rule: an output that declares `depends` replaces the pkgbase value
+        // (`suite-gui` builds); an output that does not inherits it (`suite-cli` builds).
+        assert!(base.is_some_and(|package| package.depends == vec!["base-only".to_string()]));
         assert!(gui.is_some_and(|package| {
-            package.depends == vec!["gui-only".to_string(), "shared-base".to_string()]
+            package.depends == vec!["gui-only".to_string()]
                 && package.provides == vec!["virtual-gui=1".to_string()]
         }));
+        assert!(plain.is_some_and(|package| package.depends == vec!["shared-base".to_string()]));
+    }
+
+    /// What: Convert string literals into owned vectors for assertions.
+    ///
+    /// Inputs:
+    /// - `values`: Expected values.
+    ///
+    /// Output:
+    /// - Owned `Vec<String>`.
+    ///
+    /// Details:
+    /// - Test helper only.
+    fn owned(values: &[&str]) -> Vec<String> {
+        values.iter().map(ToString::to_string).collect()
+    }
+
+    /// What: `parse_srcinfo_deps_for` selects one output and one architecture.
+    ///
+    /// Inputs:
+    /// - pkgbase `depends = glibc`, `depends_aarch64 = armonly`; outputs `cli`
+    ///   (`depends = glibc`) and `gui` (`depends = qt6-base`).
+    ///
+    /// Output:
+    /// - `cli` depends `[glibc]` on `x86_64` and on `aarch64`.
+    ///
+    /// Details:
+    /// - AST-10 reproduction. `cli` overrides `depends`, so base `depends_aarch64` is not
+    ///   inherited (makepkg rule, `suite-gui` aarch64 build).
+    #[test]
+    fn ast10_srcinfo_selected_output() {
+        let srcinfo = "pkgbase = suite\n\tdepends = glibc\n\tdepends_aarch64 = armonly\n\npkgname = cli\n\tdepends = glibc\n\npkgname = gui\n\tdepends = qt6-base\n";
+        let x86 = parse_srcinfo_deps_for(srcinfo, "cli", "x86_64");
+        assert_eq!(x86.map(|deps| deps.depends), Some(owned(&["glibc"])));
+        let arm = parse_srcinfo_deps_for(srcinfo, "cli", "aarch64");
+        assert_eq!(arm.map(|deps| deps.depends), Some(owned(&["glibc"])));
+        let gui = parse_srcinfo_deps_for(srcinfo, "gui", "aarch64");
+        assert_eq!(gui.map(|deps| deps.depends), Some(owned(&["qt6-base"])));
+    }
+
+    /// What: Values repeated across pkgbase and output keep their first position.
+    ///
+    /// Inputs:
+    /// - base `depends = a, b, a`, `depends_x86_64 = c, b`; output `p` with
+    ///   `depends_x86_64 = d, c`.
+    ///
+    /// Output:
+    /// - `x86_64` depends `[a, b, c, d]`.
+    ///
+    /// Details:
+    /// - AST-19: deduplication through a set beside the ordered list.
+    #[test]
+    fn srcinfo_dedup_keeps_first_seen_order() {
+        let srcinfo = "pkgbase = b\n\tdepends = a\n\tdepends = b\n\tdepends = a\n\tdepends_x86_64 = c\n\tdepends_x86_64 = b\n\npkgname = p\n\tdepends_x86_64 = d\n\tdepends_x86_64 = c\n";
+        let deps = parse_srcinfo_deps_for(srcinfo, "p", "x86_64");
+        assert_eq!(
+            deps.map(|deps| deps.depends),
+            Some(owned(&["a", "b", "c", "d"]))
+        );
     }
 
     #[test]
@@ -984,5 +1120,148 @@ invalid line
         .expect("normal .SRCINFO fixture");
 
         assert_eq!(body, srcinfo);
+    }
+
+    /// What: One `pkginfo` key's values from a saved makepkg build.
+    ///
+    /// Inputs:
+    /// - `pkginfo`: `.PKGINFO` dependency lines.
+    /// - `key`: Key such as `depend`.
+    ///
+    /// Output:
+    /// - The values in file order.
+    ///
+    /// Details:
+    /// - Lines have the form `key = value`.
+    fn pkginfo_values(pkginfo: &str, key: &str) -> Vec<String> {
+        pkginfo
+            .lines()
+            .filter_map(|line| line.split_once(" = "))
+            .filter(|(name, _)| *name == key)
+            .map(|(_, value)| value.to_string())
+            .collect()
+    }
+
+    /// What: The graph projection equals real makepkg builds of the split fixture.
+    ///
+    /// Inputs:
+    /// - `tests/fixtures/parsers/suite-split/.SRCINFO` and the eight saved `.PKGINFO`
+    ///   dependency files (four outputs, `x86_64` and `aarch64`).
+    ///
+    /// Output:
+    /// - depends, optdepends, makedepends, checkdepends, conflicts and provides equal the build.
+    ///
+    /// Details:
+    /// - Reference: `makepkg -d` (pacman 7.1.0). `suite-gui` clears `conflicts`, so its builds
+    ///   have none; `suite-docs` inherits `[suite-legacy]`.
+    #[test]
+    fn graph_projection_matches_makepkg_builds() {
+        let srcinfo = include_str!("../../tests/fixtures/parsers/suite-split/.SRCINFO");
+        let builds = [
+            (
+                "suite-cli",
+                "x86_64",
+                include_str!(
+                    "../../tests/fixtures/parsers/suite-split/suite-cli-1.0-1-x86_64.PKGINFO-deps"
+                ),
+            ),
+            (
+                "suite-cli",
+                "aarch64",
+                include_str!(
+                    "../../tests/fixtures/parsers/suite-split/suite-cli-1.0-1-aarch64.PKGINFO-deps"
+                ),
+            ),
+            (
+                "suite-gui",
+                "x86_64",
+                include_str!(
+                    "../../tests/fixtures/parsers/suite-split/suite-gui-1.0-1-x86_64.PKGINFO-deps"
+                ),
+            ),
+            (
+                "suite-gui",
+                "aarch64",
+                include_str!(
+                    "../../tests/fixtures/parsers/suite-split/suite-gui-1.0-1-aarch64.PKGINFO-deps"
+                ),
+            ),
+            (
+                "suite-docs",
+                "x86_64",
+                include_str!(
+                    "../../tests/fixtures/parsers/suite-split/suite-docs-1.0-1-x86_64.PKGINFO-deps"
+                ),
+            ),
+            (
+                "suite-docs",
+                "aarch64",
+                include_str!(
+                    "../../tests/fixtures/parsers/suite-split/suite-docs-1.0-1-aarch64.PKGINFO-deps"
+                ),
+            ),
+            (
+                "suite-extra",
+                "x86_64",
+                include_str!(
+                    "../../tests/fixtures/parsers/suite-split/suite-extra-1.0-1-x86_64.PKGINFO-deps"
+                ),
+            ),
+            (
+                "suite-extra",
+                "aarch64",
+                include_str!(
+                    "../../tests/fixtures/parsers/suite-split/suite-extra-1.0-1-aarch64.PKGINFO-deps"
+                ),
+            ),
+        ];
+        for (output, arch, pkginfo) in builds {
+            let graph = parse_srcinfo_graph(srcinfo, arch);
+            let package = graph
+                .packages
+                .iter()
+                .find(|package| package.name == output)
+                .unwrap_or_else(|| panic!("missing output {output}"));
+            let label = format!("{output} {arch}");
+            assert_eq!(
+                package.depends,
+                pkginfo_values(pkginfo, "depend"),
+                "{label}"
+            );
+            assert_eq!(
+                package.optdepends,
+                pkginfo_values(pkginfo, "optdepend"),
+                "{label}"
+            );
+            assert_eq!(
+                package.makedepends,
+                pkginfo_values(pkginfo, "makedepend"),
+                "{label}"
+            );
+            assert_eq!(
+                package.checkdepends,
+                pkginfo_values(pkginfo, "checkdepend"),
+                "{label}"
+            );
+            assert_eq!(
+                package.conflicts,
+                pkginfo_values(pkginfo, "conflict"),
+                "{label}"
+            );
+            assert_eq!(
+                package.provides,
+                pkginfo_values(pkginfo, "provides"),
+                "{label}"
+            );
+        }
+        let gui = parse_srcinfo_graph(srcinfo, "x86_64");
+        let conflicts = |name: &str| {
+            gui.packages
+                .iter()
+                .find(|package| package.name == name)
+                .map(|package| package.conflicts.clone())
+        };
+        assert_eq!(conflicts("suite-gui"), Some(Vec::new()));
+        assert_eq!(conflicts("suite-docs"), Some(owned(&["suite-legacy"])));
     }
 }
