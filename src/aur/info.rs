@@ -290,6 +290,7 @@ mod tests {
     /// Details:
     /// - This regression test uses a deterministic wiremock endpoint and no live service.
     async fn oversized_aur_info_response_is_rejected() {
+        let _limiter = crate::client::LimiterReset::new();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/info"))
@@ -330,6 +331,7 @@ mod tests {
     /// Details:
     /// - Explicit serde JSON parsing occurs only after the bounded UTF-8 read.
     async fn empty_and_malformed_aur_info_bodies_are_contextual() {
+        let _limiter = crate::client::LimiterReset::new();
         for (path_value, body) in [("/empty", ""), ("/malformed", "{")] {
             let server = MockServer::start().await;
             Mock::given(method("GET"))
@@ -365,6 +367,7 @@ mod tests {
     /// Details:
     /// - Status handling remains ahead of bounded body consumption.
     async fn non_success_aur_info_status_is_contextual() {
+        let _limiter = crate::client::LimiterReset::new();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/info"))
@@ -395,6 +398,7 @@ mod tests {
     /// Details:
     /// - Covers the explicit JSON parser after streamed response reading.
     async fn normal_aur_info_fixture_is_parsed() {
+        let _limiter = crate::client::LimiterReset::new();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/info"))
@@ -451,6 +455,7 @@ mod tests {
     /// Details:
     /// - 0.3.0 returned `Ok([])`.
     async fn info_rejects_error_envelope() {
+        let _limiter = crate::client::LimiterReset::new();
         let result = info_with_body(
             r#"{"version":5,"type":"error","resultcount":0,"results":[],"error":"Incorrect by field specified."}"#,
         )
@@ -477,6 +482,7 @@ mod tests {
     /// Details:
     /// - None.
     async fn info_keeps_empty_multiinfo_ok() {
+        let _limiter = crate::client::LimiterReset::new();
         let packages =
             info_with_body(r#"{"version":5,"type":"multiinfo","resultcount":0,"results":[]}"#)
                 .await

@@ -416,9 +416,19 @@ pub(crate) fn archlinux_limiter_snapshot() -> (u64, u32) {
 ///
 /// Details:
 /// - Prevents a raised backoff (up to 60 s) from leaking into later tests, also when a
-///   test panics. Tests touching the limiter must run with `--test-threads=1`.
+///   test panics.
+/// - Holds a process-wide test lock, so tests that keep the guard alive run one at a time
+///   even under the parallel test runner. Every test that reaches the limiter (directly or
+///   through a `perform_*_request` helper) must hold one.
 #[cfg(all(test, feature = "aur"))]
-pub(crate) struct LimiterReset;
+pub(crate) struct LimiterReset {
+    /// Serializes limiter tests so parallel test threads cannot change the shared state.
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Lock held by every [`LimiterReset`] guard for the duration of one test.
+#[cfg(all(test, feature = "aur"))]
+static LIMITER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(all(test, feature = "aur"))]
 impl LimiterReset {
@@ -430,11 +440,16 @@ impl LimiterReset {
     /// - `LimiterReset` guard.
     ///
     /// Details:
-    /// - Calls [`reset_archlinux_limiter_for_tests`].
+    /// - Takes the limiter test lock (recovering from poisoning), then calls
+    ///   [`reset_archlinux_limiter_for_tests`].
     #[must_use]
     pub(crate) fn new() -> Self {
+        let serial = match LIMITER_TEST_LOCK.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         reset_archlinux_limiter_for_tests();
-        Self
+        Self { _serial: serial }
     }
 }
 

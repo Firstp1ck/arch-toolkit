@@ -357,6 +357,7 @@ mod tests {
     /// - Uses wiremock only; no live AUR endpoint or external state is involved.
     /// - Directly exercises the bounded response reader used by every search request.
     async fn oversized_search_response_is_rejected() {
+        let _limiter = crate::client::LimiterReset::new();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/rpc/v5/search"))
@@ -424,6 +425,7 @@ mod tests {
     /// Details:
     /// - 0.3.0 returned `Ok([])`, shown downstream as "no results".
     async fn search_rejects_error_envelope_with_empty_results() {
+        let _limiter = crate::client::LimiterReset::new();
         let result = search_with_body(
             r#"{"version":5,"type":"error","resultcount":0,"results":[],"error":"Too many package results."}"#,
         )
@@ -447,6 +449,7 @@ mod tests {
     /// Details:
     /// - None.
     async fn search_rejects_error_envelope_without_results() {
+        let _limiter = crate::client::LimiterReset::new();
         let result =
             search_with_body(r#"{"version":5,"type":"error","error":"Query arg too small."}"#)
                 .await;
@@ -468,6 +471,7 @@ mod tests {
     /// Details:
     /// - None.
     async fn search_rejects_body_without_results_array() {
+        let _limiter = crate::client::LimiterReset::new();
         for body in ["{}", r#"{"version":5,"type":"search","results":"oops"}"#] {
             let result = search_with_body(body).await;
             let Err(ArchToolkitError::Parse(message)) = result else {
@@ -489,6 +493,7 @@ mod tests {
     /// Details:
     /// - None.
     async fn search_keeps_empty_search_result_ok() {
+        let _limiter = crate::client::LimiterReset::new();
         let packages =
             search_with_body(r#"{"version":5,"type":"search","resultcount":0,"results":[]}"#)
                 .await

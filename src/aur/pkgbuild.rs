@@ -225,6 +225,7 @@ mod tests {
     /// Details:
     /// - The response is inert bytes and is never sourced or executed.
     async fn oversized_aur_pkgbuild_response_is_rejected() {
+        let _limiter = crate::client::LimiterReset::new();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/PKGBUILD"))
@@ -265,6 +266,7 @@ mod tests {
     /// Details:
     /// - Neither response body is logged, interpreted, sourced, or executed.
     async fn aur_pkgbuild_status_and_utf8_errors_are_contextual() {
+        let _limiter = crate::client::LimiterReset::new();
         for (path_value, template) in [
             ("/status", ResponseTemplate::new(404)),
             (
@@ -305,6 +307,7 @@ mod tests {
     /// Details:
     /// - Fetching remains data-only and does not evaluate shell text.
     async fn normal_aur_pkgbuild_fixture_is_read() {
+        let _limiter = crate::client::LimiterReset::new();
         let server = MockServer::start().await;
         let pkgbuild = "pkgname=yay\npkgver=1\n";
         Mock::given(method("GET"))
@@ -357,6 +360,7 @@ mod tests {
     /// Details:
     /// - 0.3.0 overrode the client timeout with 10 s and returned `Ok` (D5).
     async fn sol16_client_timeout_applies_to_pkgbuild() {
+        let _limiter = crate::client::LimiterReset::new();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(
@@ -388,6 +392,7 @@ mod tests {
     /// Details:
     /// - Regression for SOL-16; a real ">10 s" test would be too slow.
     async fn pkgbuild_within_client_timeout_succeeds() {
+        let _limiter = crate::client::LimiterReset::new();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(

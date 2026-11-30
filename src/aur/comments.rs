@@ -767,6 +767,7 @@ mod tests {
     /// Details:
     /// - The local fixture exercises the request helper without live AUR traffic.
     async fn oversized_aur_comments_response_is_rejected() {
+        let _limiter = crate::client::LimiterReset::new();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/comments"))
@@ -810,6 +811,7 @@ mod tests {
     /// Details:
     /// - Status rejection precedes body reading; UTF-8 validation follows the byte bound.
     async fn aur_comments_status_and_utf8_errors_are_contextual() {
+        let _limiter = crate::client::LimiterReset::new();
         for (path_value, template) in [
             ("/status", ResponseTemplate::new(503)),
             (
@@ -850,6 +852,7 @@ mod tests {
     /// Details:
     /// - HTML parsing remains a separate, non-executing operation.
     async fn normal_aur_comments_fixture_is_read() {
+        let _limiter = crate::client::LimiterReset::new();
         let server = MockServer::start().await;
         let html = "<html><body><h3>Latest Comments</h3></body></html>";
         Mock::given(method("GET"))

@@ -1755,6 +1755,7 @@ mod tests {
         /// - 0.3.0 sent `repo=core`, which archweb rejects.
         #[tokio::test]
         async fn api_queries_capitalized_repo() {
+            let _limiter = crate::client::LimiterReset::new();
             let server = MockServer::start().await;
             Mock::given(method("GET"))
                 .and(query_param("repo", "Core"))
@@ -1793,6 +1794,7 @@ mod tests {
         /// - 0.3.0 returned `Ok` with no packages.
         #[tokio::test]
         async fn api_valid_false_is_err() {
+            let _limiter = crate::client::LimiterReset::new();
             let server = MockServer::start().await;
             Mock::given(method("GET"))
                 .respond_with(
@@ -1822,6 +1824,7 @@ mod tests {
         /// - None.
         #[tokio::test]
         async fn api_caps_num_pages() {
+            let _limiter = crate::client::LimiterReset::new();
             let server = MockServer::start().await;
             Mock::given(method("GET"))
                 .respond_with(
@@ -1850,6 +1853,7 @@ mod tests {
         /// - Bounded by `read_bounded_response_text`.
         #[tokio::test]
         async fn api_rejects_oversized_body() {
+            let _limiter = crate::client::LimiterReset::new();
             let server = MockServer::start().await;
             Mock::given(method("GET"))
                 .respond_with(
@@ -1876,6 +1880,7 @@ mod tests {
         /// - None.
         #[tokio::test]
         async fn api_paginates() {
+            let _limiter = crate::client::LimiterReset::new();
             let server = MockServer::start().await;
             for (page, name) in [(1, "pacman"), (2, "zstd")] {
                 Mock::given(method("GET"))
