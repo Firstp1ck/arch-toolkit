@@ -137,10 +137,7 @@ pub async fn rate_limit_archlinux() -> tokio::sync::OwnedSemaphorePermit {
 /// - Increments consecutive failure counter.
 #[cfg(feature = "aur")]
 pub fn increase_archlinux_backoff(retry_after_seconds: Option<u64>) {
-    let mut limiter = match ARCHLINUX_RATE_LIMITER.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut limiter = lock_archlinux_limiter();
     limiter.consecutive_failures = limiter.consecutive_failures.saturating_add(1);
     // Use Retry-After value if provided, otherwise use exponential backoff
     if let Some(retry_after) = retry_after_seconds {
@@ -180,10 +177,7 @@ pub fn increase_archlinux_backoff(retry_after_seconds: Option<u64>) {
 /// - Resets consecutive failure counter.
 #[cfg(feature = "aur")]
 pub fn reset_archlinux_backoff() {
-    let mut limiter = match ARCHLINUX_RATE_LIMITER.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut limiter = lock_archlinux_limiter();
     if limiter.consecutive_failures > 0 {
         debug!(
             previous_failures = limiter.consecutive_failures,
@@ -193,6 +187,98 @@ pub fn reset_archlinux_backoff() {
     }
     limiter.current_backoff_ms = ARCHLINUX_BASE_DELAY_MS;
     limiter.consecutive_failures = 0;
+}
+
+/// What: Lock the process-wide archlinux.org limiter state.
+///
+/// Inputs: None
+///
+/// Output:
+/// - Mutex guard over the limiter state.
+///
+/// Details:
+/// - Recovers a poisoned mutex with `into_inner()`, like the public limiter functions,
+///   because the state stays valid after any panic (plain integers and an `Instant`).
+/// - Callers must drop the guard before any `.await`.
+#[cfg(feature = "aur")]
+fn lock_archlinux_limiter() -> std::sync::MutexGuard<'static, ArchLinuxRateLimiter> {
+    match ARCHLINUX_RATE_LIMITER.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// What: Reset the global archlinux.org limiter to an idle state for tests.
+///
+/// Inputs: None
+///
+/// Output:
+/// - None; the backoff is the base delay, no failures are counted and the last request
+///   lies one hour in the past, so the next admission is immediate.
+///
+/// Details:
+/// - Test-only. Prefer [`LimiterReset`], which also resets on drop (including panics).
+#[cfg(all(test, feature = "aur"))]
+pub(crate) fn reset_archlinux_limiter_for_tests() {
+    let mut limiter = lock_archlinux_limiter();
+    limiter.current_backoff_ms = ARCHLINUX_BASE_DELAY_MS;
+    limiter.consecutive_failures = 0;
+    limiter.last_request = Instant::now()
+        .checked_sub(Duration::from_secs(3600))
+        .unwrap_or_else(Instant::now);
+}
+
+/// What: Read the global archlinux.org limiter state for tests.
+///
+/// Inputs: None
+///
+/// Output:
+/// - `(current_backoff_ms, consecutive_failures)`.
+///
+/// Details:
+/// - Test-only snapshot; the lock is released before returning.
+#[cfg(all(test, feature = "aur"))]
+pub(crate) fn archlinux_limiter_snapshot() -> (u64, u32) {
+    let limiter = lock_archlinux_limiter();
+    (limiter.current_backoff_ms, limiter.consecutive_failures)
+}
+
+/// What: RAII guard that resets the global archlinux.org limiter on creation and drop.
+///
+/// Inputs: None
+///
+/// Output:
+/// - A guard value; keep it alive for the whole test.
+///
+/// Details:
+/// - Prevents a raised backoff (up to 60 s) from leaking into later tests, also when a
+///   test panics. Tests touching the limiter must run with `--test-threads=1`.
+#[cfg(all(test, feature = "aur"))]
+pub(crate) struct LimiterReset;
+
+#[cfg(all(test, feature = "aur"))]
+impl LimiterReset {
+    /// What: Reset the limiter and return the guard.
+    ///
+    /// Inputs: None
+    ///
+    /// Output:
+    /// - `LimiterReset` guard.
+    ///
+    /// Details:
+    /// - Calls [`reset_archlinux_limiter_for_tests`].
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        reset_archlinux_limiter_for_tests();
+        Self
+    }
+}
+
+#[cfg(all(test, feature = "aur"))]
+impl Drop for LimiterReset {
+    fn drop(&mut self) {
+        reset_archlinux_limiter_for_tests();
+    }
 }
 
 /// What: Check if a URL belongs to archlinux.org domain.
@@ -1687,14 +1773,11 @@ mod tests {
     ///
     /// Details:
     /// - 0.3.0 computed `retry_after * 1000` and panicked in debug builds.
-    /// - The limiter is process-global, so it is read and reset immediately.
+    /// - The limiter is process-global; the `LimiterReset` guard restores it.
     fn sol07_increase_backoff_with_huge_retry_after() {
+        let _limiter = LimiterReset::new();
         increase_archlinux_backoff(Some(u64::MAX));
-        let backoff_ms = match ARCHLINUX_RATE_LIMITER.lock() {
-            Ok(guard) => guard.current_backoff_ms,
-            Err(poisoned) => poisoned.into_inner().current_backoff_ms,
-        };
-        reset_archlinux_backoff();
+        let (backoff_ms, _) = archlinux_limiter_snapshot();
         assert_eq!(backoff_ms, ARCHLINUX_MAX_BACKOFF_MS);
     }
 
