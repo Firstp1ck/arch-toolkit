@@ -178,8 +178,11 @@ impl DependencyFields {
     ///
     /// Details:
     /// - Invalid names and shared-library dependency tokens retain the historical filtering policy.
-    /// - Only the dependency specification (see [`dependency_spec`]) is validated, so an
-    ///   optional dependency whose description ends in `)` is kept; the complete value is stored.
+    /// - A value is kept when its dependency specification (see [`dependency_spec`]) or the
+    ///   whole value passes [`is_valid_dependency`]: an optional dependency whose description
+    ///   ends in `)` is kept, and every value 0.3.0 accepted (such as `r: R support`, whose
+    ///   one-character name the length rule rejects) is still kept. The complete value is
+    ///   stored.
     fn extend(&mut self, field: DependencyField, values: Vec<String>) {
         let destination = match field {
             DependencyField::Runtime => &mut self.depends,
@@ -190,7 +193,7 @@ impl DependencyFields {
         for value in values {
             let value = value.trim();
             if !value.is_empty()
-                && is_valid_dependency(dependency_spec(value))
+                && (is_valid_dependency(dependency_spec(value)) || is_valid_dependency(value))
                 && destination.1.insert(value.into())
             {
                 destination.0.push(value.into());
@@ -1422,19 +1425,18 @@ conflicts=('pkg1' 'pkg2' 'pkg1' 'pkg3')
 
     /// What: Internal double spaces of a single-line value are kept.
     ///
-    /// - `optdepends=('cups:  printing  support')`.
+    /// - `optdepends=('a:  b')`.
     /// - `optdepends=('a:  b')`.
     ///
-    /// - The value unchanged (0.3.0 behavior).
+    /// - `[a:  b]` (0.3.0 value), including the one-character name.
     /// - `[a:  b]` (0.3.0 value).
     ///
     /// Details:
     /// - Only multi-line folding normalizes whitespace.
     #[test]
     fn lexer_keeps_internal_double_spaces() {
-        let (_, _, _, optdepends) =
-            parse_pkgbuild_deps("optdepends=('cups:  printing  support')\n");
-        assert_eq!(optdepends, owned(&["cups:  printing  support"]));
+        let (_, _, _, optdepends) = parse_pkgbuild_deps("optdepends=('a:  b')\n");
+        assert_eq!(optdepends, owned(&["a:  b"]));
     }
 
     /// What: `parse_pkgbuild_deps_for(t, "")` equals the aggregate parser.
