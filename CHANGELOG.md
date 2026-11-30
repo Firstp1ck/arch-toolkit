@@ -91,6 +91,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Concurrent writers of the same disk-cache key no longer share one temporary file, which could publish a corrupt entry.
 - A disk-cache hit promoted to memory keeps its remaining lifetime instead of a fresh five minutes.
 - Expired disk-cache files and stale temporary files are now deleted every 64 disk writes; previously they accumulated forever. The sweep re-checks and deletes each candidate while holding a per-directory lock file (`<subdir>/.lock`) that disk-cache writes and invalidations also take, so it never removes a fresh entry or undoes an invalidation from another thread or arch-toolkit process. Without lock support the sweep deletes no entries.
+- `aur().comments()` now decides pinned status from the page's section headings. A regular comment is no longer marked pinned when a pinned comment links to it, when its id is a prefix of a pinned comment's id, or when "latest comments" appears in comment text; pinned comments whose text mentions "latest comments" stay pinned. Comment headers without an id are pinned only when they sit under "Pinned Comments".
+- `aur().comments()` collects comment bodies in one pass over the page instead of one full-document search per comment (was quadratic in the number of comments).
+- `news::extract_article_text` no longer rescans the rest of the input for `-->` at every unterminated `<!--`; worst-case input within the 512 KiB limit took about 2 s of CPU.
 
 ### Security
 
