@@ -392,6 +392,9 @@ impl CacheWrapper {
     ///
     /// # Errors
     /// - Returns `Err(CacheError::Io)` with the first disk removal error (disk cache only).
+    // Without `cache-disk` only the infallible memory step remains; the signature stays the same
+    // across features so callers need no cfg.
+    #[cfg_attr(not(feature = "cache-disk"), allow(clippy::unnecessary_wraps))]
     pub(crate) fn invalidate_info_for_package(&self, package: &str) -> Result<(), CacheError> {
         self.memory
             .invalidate_matching(|key| info_key_lists_package(key, package));

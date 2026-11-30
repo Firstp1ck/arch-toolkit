@@ -481,7 +481,7 @@ const fn expired_at(cached_at: u64, ttl_seconds: u64, now_secs: u64) -> bool {
 /// Details:
 /// - A saturated expiry gives `Duration::from_secs(u64::MAX)`; the memory cache turns an
 ///   unrepresentable deadline into "never expires".
-fn remaining_ttl(cached_at: u64, ttl_seconds: u64, now: Duration) -> Duration {
+const fn remaining_ttl(cached_at: u64, ttl_seconds: u64, now: Duration) -> Duration {
     Duration::from_secs(cached_at.saturating_add(ttl_seconds)).saturating_sub(now)
 }
 
