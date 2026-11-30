@@ -4,8 +4,8 @@
 //! bash scripts that define how Arch Linux packages are built.
 //!
 //! The parser extracts dependency arrays (depends, makedepends, checkdepends, optdepends)
-//! and conflicts from PKGBUILD content, handling both single-line and multi-line
-//! bash array syntax.
+//! and conflicts from PKGBUILD content. A small lexer applies bash's quoting, escaping and
+//! comment rules to array bodies; the text is never executed or expanded.
 
 use std::collections::HashSet;
 
@@ -27,30 +27,25 @@ use crate::types::dependency::PackageDependencies;
 /// - Also handles multi-line arrays:
 ///   ```text
 ///   depends=(
-///       'foo'
+///       'foo'   # comments, quotes and `)` inside quotes are handled
 ///       'bar>=1.2'
 ///   )
 ///   ```
-/// - Filters out .so files (virtual packages) and invalid package names
-/// - Only parses specific dependency fields (depends, makedepends, checkdepends, optdepends)
+/// - Follows bash word rules inside the array: adjacent quoted parts join, `\` escapes outside
+///   single quotes, comments start at an unquoted `#`. A quoted value spanning lines is joined
+///   with one space. The text is never executed; variables stay unexpanded.
+/// - An unterminated quote consumes the rest of the file (bash rejects such a file).
+/// - Filters out .so files (virtual packages) and invalid package names; for optional
+///   dependencies only the part before `: ` is validated.
+/// - Only parses specific dependency fields (depends, makedepends, checkdepends, optdepends).
+///   `<field>_<arch>` arrays are ignored; use [`parse_pkgbuild_deps_for`] for them.
 /// - Deduplicates dependencies (returns unique list)
-#[allow(clippy::case_sensitive_file_extension_comparisons)]
 #[must_use]
 pub fn parse_pkgbuild_deps(pkgbuild: &str) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
-    let lines: Vec<&str> = pkgbuild.lines().collect();
-    let mut index = 0;
     let mut fields = DependencyFields::default();
-
-    while index < lines.len() {
-        let line = lines[index].trim();
-        index += 1;
-        let Some((key, value)) = dependency_declaration(line) else {
-            continue;
-        };
-        let values = parse_declared_array(value, &lines, &mut index);
-        fields.extend(key, values);
+    for (field, values) in collect_arrays(pkgbuild, base_dependency_field) {
+        fields.extend(field, values);
     }
-
     fields.into_parts()
 }
 
@@ -66,18 +61,50 @@ pub fn parse_pkgbuild_deps(pkgbuild: &str) -> (Vec<String>, Vec<String>, Vec<Str
 /// - The four dependency lists in declaration order, deduplicated.
 ///
 /// Details:
-/// - TEMPORARY wave 4 baseline: delegates to [`parse_pkgbuild_deps`].
+/// - Reads `<field>` and `<field>_<arch>` arrays (with `=` or `+=`) in source order, with the
+///   same lexer and filters as [`parse_pkgbuild_deps`]; `parse_pkgbuild_deps_for(t, "")`
+///   equals `parse_pkgbuild_deps(t)`.
+/// - Arrays assigned inside `package_*()` functions are included, so for a split PKGBUILD
+///   the result is the union over all outputs. Use
+///   [`parse_srcinfo_deps_for`](crate::deps::parse_srcinfo_deps_for) for one output.
+/// - The text is never executed; conditionals and variables are not evaluated.
+/// - Added in 0.4.0.
 #[must_use]
 pub fn parse_pkgbuild_deps_for(pkgbuild: &str, arch: &str) -> PackageDependencies {
-    let _ = arch;
-    let (depends, makedepends, checkdepends, optdepends) = parse_pkgbuild_deps(pkgbuild);
+    let select =
+        |key: &str| base_dependency_field(key).or_else(|| arch_dependency_field(key, arch));
+    let mut fields = DependencyFields::default();
+    for (field, values) in collect_arrays(pkgbuild, select) {
+        fields.extend(field, values);
+    }
+    let (depends, makedepends, checkdepends, optdepends) = fields.into_parts();
     PackageDependencies::new(depends, makedepends, checkdepends, optdepends)
+}
+
+/// What: Map an architecture-specific array name to its dependency field.
+///
+/// Inputs:
+/// - `key`: Array name with any trailing `+` already removed.
+/// - `arch`: Selected architecture.
+///
+/// Output:
+/// - The field for `<field>_<arch>`; `None` for other names, or when `arch` is `""` or
+///   `"any"`.
+///
+/// Details:
+/// - Compares by suffix stripping, so no key string is allocated.
+fn arch_dependency_field(key: &str, arch: &str) -> Option<DependencyField> {
+    if arch.is_empty() || arch == "any" {
+        return None;
+    }
+    let family = key.strip_suffix(arch)?.strip_suffix('_')?;
+    base_dependency_field(family)
 }
 
 /// What: Dependency field selected by a PKGBUILD array declaration.
 ///
 /// Inputs:
-/// - Produced by [`dependency_declaration`].
+/// - Produced by [`base_dependency_field`].
 ///
 /// Output:
 /// - Selects one of the four dependency vectors.
@@ -94,6 +121,26 @@ enum DependencyField {
     Check,
     /// Optional runtime integrations.
     Optional,
+}
+
+/// What: Map an array name to its dependency field.
+///
+/// Inputs:
+/// - `key`: Array name with any trailing `+` already removed.
+///
+/// Output:
+/// - The field for `depends`, `makedepends`, `checkdepends` or `optdepends`; `None` otherwise.
+///
+/// Details:
+/// - Exact match only, so `depends_x86_64` is not selected.
+fn base_dependency_field(key: &str) -> Option<DependencyField> {
+    match key {
+        "depends" => Some(DependencyField::Runtime),
+        "makedepends" => Some(DependencyField::Make),
+        "checkdepends" => Some(DependencyField::Check),
+        "optdepends" => Some(DependencyField::Optional),
+        _ => None,
+    }
 }
 
 /// What: Accumulate parsed dependency fields while preserving insertion order.
@@ -131,6 +178,8 @@ impl DependencyFields {
     ///
     /// Details:
     /// - Invalid names and shared-library dependency tokens retain the historical filtering policy.
+    /// - Only the dependency specification (see [`dependency_spec`]) is validated, so an
+    ///   optional dependency whose description ends in `)` is kept; the complete value is stored.
     fn extend(&mut self, field: DependencyField, values: Vec<String>) {
         let destination = match field {
             DependencyField::Runtime => &mut self.depends,
@@ -140,7 +189,9 @@ impl DependencyFields {
         };
         for value in values {
             let value = value.trim();
-            if !value.is_empty() && is_valid_dependency(value) && destination.1.insert(value.into())
+            if !value.is_empty()
+                && is_valid_dependency(dependency_spec(value))
+                && destination.1.insert(value.into())
             {
                 destination.0.push(value.into());
             }
@@ -167,75 +218,453 @@ impl DependencyFields {
     }
 }
 
-/// What: Parse a dependency-array declaration header.
+/// What: The dependency specification part of an array value.
 ///
 /// Inputs:
-/// - `line`: Trimmed PKGBUILD source line.
+/// - `value`: Trimmed array value such as `cups: printing support` or `foo>=1:2.0`.
 ///
 /// Output:
-/// - The selected field and array value, or `None` for comments, blanks, and unrelated fields.
+/// - The text before the first `:` that is followed by whitespace, or the whole value.
 ///
 /// Details:
-/// - Supports both assignment and append forms such as `depends=` and `depends+=`.
-fn dependency_declaration(line: &str) -> Option<(DependencyField, &str)> {
-    if line.is_empty() || line.starts_with('#') {
+/// - Same delimiter as makepkg's optdepends lint (`${optdepend%%:[[:space:]]*}`), so epochs
+///   such as `foo>=1:2.0` stay part of the specification.
+fn dependency_spec(value: &str) -> &str {
+    value
+        .char_indices()
+        .find(|&(index, character)| {
+            character == ':'
+                && value[index + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
+        })
+        .map_or(value, |(index, _)| &value[..index])
+}
+
+/// What: Collect the values of every selected array declaration in PKGBUILD text.
+///
+/// Inputs:
+/// - `pkgbuild`: Raw PKGBUILD text.
+/// - `select`: Maps an array name (trailing `+` removed) to a caller field, or `None` to skip.
+///
+/// Output:
+/// - `(field, raw values)` per selected declaration, in source order.
+///
+/// Details:
+/// - Walks the text line by line. A line declares an array when its trimmed text is not empty
+///   or a comment, it contains `=`, and the value after `=` starts with `(`.
+/// - The array body is read by [`lex_array`] across lines; scanning resumes on the line after
+///   the closing `)`, so the rest of that line is ignored. An unclosed array ends the scan.
+fn collect_arrays<F: Copy>(
+    pkgbuild: &str,
+    select: impl Fn(&str) -> Option<F>,
+) -> Vec<(F, Vec<String>)> {
+    let mut arrays = Vec::new();
+    let mut cursor = 0;
+    while cursor < pkgbuild.len() {
+        let line_end = pkgbuild[cursor..]
+            .find('\n')
+            .map_or(pkgbuild.len(), |offset| cursor + offset);
+        let Some((field, open)) = array_header(&pkgbuild[cursor..line_end], &select) else {
+            cursor = line_end + 1;
+            continue;
+        };
+        let body_start = cursor + open + 1;
+        let lexed = lex_array(&pkgbuild[body_start..]);
+        arrays.push((field, lexed.values));
+        if !lexed.closed {
+            break;
+        }
+        let close_end = body_start + lexed.consumed;
+        cursor = pkgbuild[close_end..]
+            .find('\n')
+            .map_or(pkgbuild.len(), |offset| close_end + offset + 1);
+    }
+    arrays
+}
+
+/// What: Recognize an array declaration header on one line.
+///
+/// Inputs:
+/// - `line`: One raw PKGBUILD line without its newline.
+/// - `select`: Field selector for the array name.
+///
+/// Output:
+/// - The selected field and the byte index of the opening `(` within `line`.
+///
+/// Details:
+/// - Accepts `name=(` and `name+=(` with surrounding whitespace, the same header rule as
+///   0.3.0.
+fn array_header<F>(line: &str, select: &impl Fn(&str) -> Option<F>) -> Option<(F, usize)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
     }
     let (key, value) = line.split_once('=')?;
-    let field = match key.trim().strip_suffix('+').unwrap_or_else(|| key.trim()) {
-        "depends" => DependencyField::Runtime,
-        "makedepends" => DependencyField::Make,
-        "checkdepends" => DependencyField::Check,
-        "optdepends" => DependencyField::Optional,
-        _ => return None,
-    };
-    value
-        .trim()
-        .starts_with('(')
-        .then_some((field, value.trim()))
+    let key = key.trim();
+    let field = select(key.strip_suffix('+').unwrap_or(key))?;
+    let value_start = value.trim_start();
+    if !value_start.starts_with('(') {
+        return None;
+    }
+    let equals = line.len() - value.len() - 1;
+    Some((field, equals + 1 + (value.len() - value_start.len())))
 }
 
-/// What: Parse one single-line or multiline PKGBUILD array declaration.
+/// What: Result of lexing one array body.
 ///
 /// Inputs:
-/// - `value`: Declaration text beginning with `(`.
-/// - `lines`: Complete PKGBUILD line list.
-/// - `index`: Cursor positioned after the declaration line.
+/// - Produced by [`lex_array`].
 ///
 /// Output:
-/// - Raw array values parsed by [`parse_array_content`].
+/// - Raw values, the bytes consumed and whether a closing `)` was found.
 ///
 /// Details:
-/// - Advances `index` through a multiline declaration and retains content before a closing `)`.
-fn parse_declared_array(value: &str, lines: &[&str], index: &mut usize) -> Vec<String> {
-    if let Some(closing) = find_matching_closing_paren(value) {
-        return parse_array_content(&value[1..closing]);
+/// - `consumed` is the index just after the closing `)`, or the input length when unclosed.
+struct LexedArray {
+    /// Words of the array, unexpanded.
+    values: Vec<String>,
+    /// Bytes of the input consumed.
+    consumed: usize,
+    /// Whether the array was closed by an unquoted `)`.
+    closed: bool,
+}
+
+/// What: Quoting state of the array lexer.
+///
+/// Inputs:
+/// - Changed by [`ArrayLexer`] transitions.
+///
+/// Output:
+/// - Selects the per-state step method.
+///
+/// Details:
+/// - Mirrors bash: unquoted, single-quoted, double-quoted, and comment text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LexState {
+    /// Outside quotes.
+    Unquoted,
+    /// Inside `'…'`.
+    Single,
+    /// Inside `"…"`.
+    Double,
+    /// After an unquoted `#` until end of line.
+    Comment,
+}
+
+/// What: Bash-word lexer for the body of one PKGBUILD array.
+///
+/// Inputs:
+/// - The text after the array's opening `(`.
+///
+/// Output:
+/// - Words collected in `values`.
+///
+/// Details:
+/// - Nothing is executed or expanded. `$(…)` needs no special state: unquoted parentheses
+///   change `depth`, so a `)` inside it does not close the array. `${…}` is copied verbatim.
+struct ArrayLexer<'a> {
+    /// Remaining input characters.
+    chars: std::iter::Peekable<std::str::CharIndices<'a>>,
+    /// Current quoting state.
+    state: LexState,
+    /// Completed words.
+    values: Vec<String>,
+    /// Word being built.
+    word: String,
+    /// Whether the current word has started (an empty quoted string starts a word).
+    word_started: bool,
+    /// Unquoted parenthesis nesting depth inside the array.
+    depth: usize,
+}
+
+/// What: Lex one array body.
+///
+/// Inputs:
+/// - `rest`: Text after the opening `(`.
+///
+/// Output:
+/// - [`LexedArray`] with the words and the closing position.
+///
+/// Details:
+/// - At EOF the pending word is kept and `closed` is `false`.
+fn lex_array(rest: &str) -> LexedArray {
+    let mut lexer = ArrayLexer {
+        chars: rest.char_indices().peekable(),
+        state: LexState::Unquoted,
+        values: Vec::new(),
+        word: String::new(),
+        word_started: false,
+        depth: 0,
+    };
+    while let Some((index, character)) = lexer.chars.next() {
+        let closed = match lexer.state {
+            LexState::Unquoted => lexer.unquoted(character),
+            LexState::Single => {
+                lexer.single(character);
+                false
+            }
+            LexState::Double => {
+                lexer.double(character);
+                false
+            }
+            LexState::Comment => {
+                lexer.comment(character);
+                false
+            }
+        };
+        if closed {
+            lexer.finish_word();
+            return LexedArray {
+                values: lexer.values,
+                consumed: index + 1,
+                closed: true,
+            };
+        }
+    }
+    lexer.finish_word();
+    LexedArray {
+        values: lexer.values,
+        consumed: rest.len(),
+        closed: false,
+    }
+}
+
+impl ArrayLexer<'_> {
+    /// What: Append one character to the current word.
+    ///
+    /// Inputs:
+    /// - `character`: Character to append.
+    ///
+    /// Output:
+    /// - Extends the word and marks it started.
+    ///
+    /// Details:
+    /// - Shared by every state that keeps text.
+    fn push(&mut self, character: char) {
+        self.word.push(character);
+        self.word_started = true;
     }
 
-    let mut parts = Vec::new();
-    let first = value[1..].trim();
-    if !first.is_empty() && !first.starts_with('#') {
-        parts.push(first.to_string());
+    /// What: End the current word.
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - Moves a started word into `values`.
+    ///
+    /// Details:
+    /// - An empty quoted word (`''`) is kept here and dropped by the caller's filter.
+    fn finish_word(&mut self) {
+        if self.word_started {
+            self.values.push(std::mem::take(&mut self.word));
+            self.word_started = false;
+        }
     }
-    while *index < lines.len() {
-        let line = lines[*index].trim();
-        *index += 1;
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line == ")" {
-            break;
-        }
-        if let Some(closing) = line.find(')') {
-            let content = line[..closing].trim();
-            if !content.is_empty() {
-                parts.push(content.to_string());
+
+    /// What: Consume the next character when it equals `expected`.
+    ///
+    /// Inputs:
+    /// - `expected`: Character to match.
+    ///
+    /// Output:
+    /// - `true` when it was consumed.
+    ///
+    /// Details:
+    /// - Used for two-character sequences such as `\` + newline.
+    fn next_is(&mut self, expected: char) -> bool {
+        self.chars
+            .next_if(|&(_, character)| character == expected)
+            .is_some()
+    }
+
+    /// What: Handle one character outside quotes.
+    ///
+    /// Inputs:
+    /// - `character`: Current character.
+    ///
+    /// Output:
+    /// - `true` when this character is the array's closing `)`.
+    ///
+    /// Details:
+    /// - Whitespace ends a word, `#` at a word start begins a comment, quotes change state,
+    ///   `\` escapes the next character (and joins lines before a newline).
+    fn unquoted(&mut self, character: char) -> bool {
+        match character {
+            '\'' => {
+                self.word_started = true;
+                self.state = LexState::Single;
             }
-            break;
+            '"' => {
+                self.word_started = true;
+                self.state = LexState::Double;
+            }
+            '#' if !self.word_started => self.state = LexState::Comment,
+            '\\' => self.unquoted_escape(),
+            '$' if self.next_is('{') => self.braced_expansion(),
+            '(' => {
+                self.depth += 1;
+                self.push('(');
+            }
+            ')' if self.depth == 0 => return true,
+            ')' => {
+                self.depth -= 1;
+                self.push(')');
+            }
+            _ if character.is_whitespace() => self.finish_word(),
+            _ => self.push(character),
         }
-        parts.push(line.to_string());
+        false
     }
-    parse_array_content(&parts.join(" "))
+
+    /// What: Handle `\` outside quotes.
+    ///
+    /// Inputs:
+    /// - None; reads the escaped character.
+    ///
+    /// Output:
+    /// - Appends the escaped character, or nothing for a line continuation.
+    ///
+    /// Details:
+    /// - A trailing `\` at EOF is kept literally.
+    fn unquoted_escape(&mut self) {
+        match self.chars.next() {
+            Some((_, '\n')) => {}
+            Some((_, escaped)) => self.push(escaped),
+            None => self.push('\\'),
+        }
+    }
+
+    /// What: Copy a `${…}` parameter expansion verbatim.
+    ///
+    /// Inputs:
+    /// - None; the `$` and `{` were consumed.
+    ///
+    /// Output:
+    /// - Appends `${`, the body and the matching `}`.
+    ///
+    /// Details:
+    /// - Counts nested braces so `#`, `)` and spaces inside are not interpreted.
+    fn braced_expansion(&mut self) {
+        self.push('$');
+        self.push('{');
+        let mut braces = 1_usize;
+        for (_, character) in self.chars.by_ref() {
+            self.word.push(character);
+            match character {
+                '{' => braces += 1,
+                '}' => {
+                    braces -= 1;
+                    if braces == 0 {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// What: Handle one character inside single quotes.
+    ///
+    /// Inputs:
+    /// - `character`: Current character.
+    ///
+    /// Output:
+    /// - Appends it, folds a newline, or closes the quote.
+    ///
+    /// Details:
+    /// - No escapes exist inside single quotes.
+    fn single(&mut self, character: char) {
+        match character {
+            '\'' => self.state = LexState::Unquoted,
+            '\n' => self.fold_line(),
+            _ => self.push(character),
+        }
+    }
+
+    /// What: Handle one character inside double quotes.
+    ///
+    /// Inputs:
+    /// - `character`: Current character.
+    ///
+    /// Output:
+    /// - Appends it, folds a newline, handles `\`, or closes the quote.
+    ///
+    /// Details:
+    /// - `\` escapes only `$`, `` ` ``, `"`, `\` and newline, as in bash; `'`, `#`, `(` and
+    ///   `)` are literal.
+    fn double(&mut self, character: char) {
+        match character {
+            '"' => self.state = LexState::Unquoted,
+            '\\' => self.double_escape(),
+            '\n' => self.fold_line(),
+            _ => self.push(character),
+        }
+    }
+
+    /// What: Handle `\` inside double quotes.
+    ///
+    /// Inputs:
+    /// - None; may consume the escaped character.
+    ///
+    /// Output:
+    /// - Appends the escaped character, nothing for a line continuation, or a literal `\`.
+    ///
+    /// Details:
+    /// - For any other following character the `\` is kept and that character is handled by
+    ///   the next step.
+    fn double_escape(&mut self) {
+        let escaped = self
+            .chars
+            .next_if(|&(_, next)| matches!(next, '$' | '`' | '"' | '\\' | '\n'));
+        match escaped {
+            Some((_, '\n')) => {}
+            Some((_, next)) => self.push(next),
+            None => self.push('\\'),
+        }
+    }
+
+    /// What: Handle one character inside a comment.
+    ///
+    /// Inputs:
+    /// - `character`: Current character.
+    ///
+    /// Output:
+    /// - Returns to unquoted text at the newline.
+    ///
+    /// Details:
+    /// - Quotes and parentheses inside comments have no effect.
+    fn comment(&mut self, character: char) {
+        if character == '\n' {
+            self.state = LexState::Unquoted;
+            self.finish_word();
+        }
+    }
+
+    /// What: Fold a newline inside a quoted value into one space.
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - Trims trailing blanks from the word, appends one space and skips the next line's
+    ///   leading blanks.
+    ///
+    /// Details:
+    /// - Keeps 0.3.0's multi-line join and matches makepkg's `.SRCINFO` whitespace
+    ///   normalization; other internal whitespace is unchanged.
+    fn fold_line(&mut self) {
+        let kept = self.word.trim_end_matches([' ', '\t', '\r']).len();
+        self.word.truncate(kept);
+        self.push(' ');
+        while self
+            .chars
+            .next_if(|&(_, next)| matches!(next, ' ' | '\t'))
+            .is_some()
+        {}
+    }
 }
 
 /// What: Parse conflicts from PKGBUILD content.
@@ -250,231 +679,33 @@ fn parse_declared_array(value: &str, lines: &[&str], index: &mut usize) -> Vec<S
 /// - Parses bash array syntax: `conflicts=('foo' 'bar')` (single-line)
 /// - Also handles `conflicts+=` patterns used in functions like `package()`
 /// - Handles both quoted and unquoted conflicts
-/// - Also handles multi-line arrays:
+/// - Also handles multi-line arrays, including an entry on the `conflicts=(` line:
 ///   ```text
-///   conflicts=(
-///       'foo'
-///       'bar'
+///   conflicts=('foo'
+///       'bar'   # comments and quotes are handled
 ///   )
 ///   ```
+/// - Uses the same lexer as [`parse_pkgbuild_deps`]; the text is never executed.
+/// - `conflicts_<arch>` arrays are ignored.
 /// - Filters out .so files (virtual packages) and invalid package names
 /// - Extracts package names from version constraints (e.g., "jujutsu-git>=1.0" -> "jujutsu-git")
 /// - Deduplicates conflicts (returns unique list)
-#[allow(clippy::case_sensitive_file_extension_comparisons)]
 #[must_use]
 pub fn parse_pkgbuild_conflicts(pkgbuild: &str) -> Vec<String> {
     let mut conflicts = Vec::new();
     let mut seen = HashSet::new();
-
-    let lines: Vec<&str> = pkgbuild.lines().collect();
-    let mut i = 0;
-
-    while i < lines.len() {
-        let line = lines[i].trim();
-        i += 1;
-
-        if line.is_empty() || line.starts_with('#') {
+    let arrays = collect_arrays(pkgbuild, |key| (key == "conflicts").then_some(()));
+    for conflict in arrays.into_iter().flat_map(|((), values)| values) {
+        let conflict = conflict.trim();
+        if conflict.is_empty() || !is_valid_dependency(conflict) {
             continue;
         }
-
-        // Parse array declarations: conflicts=('foo' 'bar') or conflicts=( or conflicts+=('foo' 'bar')
-        if let Some((key, value)) = line.split_once('=') {
-            let key = key.trim();
-            let value = value.trim();
-
-            // Handle both conflicts= and conflicts+= patterns
-            let base_key = key.strip_suffix('+').map_or(key, |stripped| stripped);
-
-            // Only parse conflicts field
-            if base_key != "conflicts" {
-                continue;
-            }
-
-            // Check if this is an array declaration
-            if value.starts_with('(') {
-                let conflict_deps = find_matching_closing_paren(value).map_or_else(
-                    || {
-                        // Multi-line array: conflicts=(
-                        //     'foo'
-                        //     'bar'
-                        // )
-                        let mut array_lines = Vec::new();
-                        // Collect lines until we find the closing parenthesis
-                        while i < lines.len() {
-                            let next_line = lines[i].trim();
-                            i += 1;
-
-                            // Skip empty lines and comments
-                            if next_line.is_empty() || next_line.starts_with('#') {
-                                continue;
-                            }
-
-                            // Check if this line closes the array
-                            if next_line == ")" {
-                                break;
-                            }
-
-                            // Check if this line contains a closing parenthesis (may be on same line as content)
-                            if let Some(paren_pos) = next_line.find(')') {
-                                // Extract content before the closing paren
-                                let content_before_paren = &next_line[..paren_pos].trim();
-                                if !content_before_paren.is_empty() {
-                                    array_lines.push((*content_before_paren).to_string());
-                                }
-                                break;
-                            }
-
-                            // Add this line to the array content
-                            array_lines.push(next_line.to_string());
-                        }
-
-                        // Parse all collected lines as array content
-                        let array_content = array_lines
-                            .iter()
-                            .map(|s| s.trim())
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        parse_array_content(&array_content)
-                    },
-                    |closing_paren_pos| {
-                        // Single-line array (may have content after closing paren): conflicts=('foo' 'bar') or conflicts+=('foo' 'bar') other_code
-                        let array_content = &value[1..closing_paren_pos];
-                        parse_array_content(array_content)
-                    },
-                );
-
-                // Filter out invalid conflicts (.so files, invalid names, etc.)
-                let filtered_conflicts: Vec<String> = conflict_deps
-                    .into_iter()
-                    .filter_map(|conflict| {
-                        let conflict_trimmed = conflict.trim();
-                        if conflict_trimmed.is_empty() {
-                            return None;
-                        }
-
-                        if is_valid_dependency(conflict_trimmed) {
-                            // Extract package name (remove version constraints if present)
-                            // Use a simple approach: split on version operators
-                            let spec = parse_dep_spec(conflict_trimmed);
-                            if !spec.name.is_empty() && seen.insert(spec.name.clone()) {
-                                Some(spec.name)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-
-                // Add conflicts to the vector (using base_key to handle both = and +=)
-                conflicts.extend(filtered_conflicts);
-            }
+        let spec = parse_dep_spec(conflict);
+        if !spec.name.is_empty() && seen.insert(spec.name.clone()) {
+            conflicts.push(spec.name);
         }
     }
-
     conflicts
-}
-
-/// What: Find the position of the matching closing parenthesis in a string.
-///
-/// Inputs:
-/// - `s`: String starting with an opening parenthesis.
-///
-/// Output:
-/// - `Some(position)` if a matching closing parenthesis is found, `None` otherwise.
-///
-/// Details:
-/// - Handles nested parentheses and quoted strings.
-fn find_matching_closing_paren(s: &str) -> Option<usize> {
-    let mut depth = 0;
-    let mut in_quotes = false;
-    let mut quote_char = '\0';
-
-    for (pos, ch) in s.char_indices() {
-        match ch {
-            '\'' | '"' => {
-                if !in_quotes {
-                    in_quotes = true;
-                    quote_char = ch;
-                } else if ch == quote_char {
-                    in_quotes = false;
-                    quote_char = '\0';
-                }
-            }
-            '(' if !in_quotes => {
-                depth += 1;
-            }
-            ')' if !in_quotes => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(pos);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// What: Parse quoted and unquoted strings from bash array content.
-///
-/// Inputs:
-/// - `content`: Array content string (e.g., "'foo' 'bar>=1.2'" or "libcairo.so libdbus-1.so").
-///
-/// Output:
-/// - Vector of dependency strings.
-///
-/// Details:
-/// - Handles both quoted ('foo') and unquoted (foo) dependencies.
-/// - Splits on whitespace for unquoted values.
-fn parse_array_content(content: &str) -> Vec<String> {
-    let mut deps = Vec::new();
-    let mut in_quotes = false;
-    let mut quote_char = '\0';
-    let mut current = String::new();
-
-    for ch in content.chars() {
-        match ch {
-            '\'' | '"' => {
-                if !in_quotes {
-                    in_quotes = true;
-                    quote_char = ch;
-                } else if ch == quote_char {
-                    if !current.is_empty() {
-                        deps.push(current.clone());
-                        current.clear();
-                    }
-                    in_quotes = false;
-                    quote_char = '\0';
-                } else {
-                    current.push(ch);
-                }
-            }
-            _ if in_quotes => {
-                current.push(ch);
-            }
-            ch if ch.is_whitespace() => {
-                // Whitespace outside quotes - end current unquoted value
-                if !current.is_empty() {
-                    deps.push(current.clone());
-                    current.clear();
-                }
-            }
-            _ => {
-                // Non-whitespace character outside quotes - add to current value
-                current.push(ch);
-            }
-        }
-    }
-
-    // Handle unclosed quote or trailing unquoted value
-    if !current.is_empty() {
-        deps.push(current);
-    }
-
-    deps
 }
 
 /// What: Check if a dependency string is valid (not a .so file, has valid format).
@@ -911,5 +1142,329 @@ conflicts=('pkg1' 'pkg2' 'pkg1' 'pkg3')
             ]
         );
         assert_eq!(depends, vec!["glibc".to_string(), "gcc-libs".to_string()]);
+    }
+
+    /// What: Convert string literals into owned dependency vectors for assertions.
+    ///
+    /// Inputs:
+    /// - `values`: Expected values.
+    ///
+    /// Output:
+    /// - Owned `Vec<String>`.
+    ///
+    /// Details:
+    /// - Keeps the wave 4 lexer tests short.
+    fn owned(values: &[&str]) -> Vec<String> {
+        values.iter().map(ToString::to_string).collect()
+    }
+
+    /// What: A comment containing `)` inside a multi-line array does not end it.
+    ///
+    /// Inputs:
+    /// - `bashref/f1`: `depends=(\n  'glibc' # required )\n  'openssl'\n)`.
+    ///
+    /// Output:
+    /// - depends `[glibc, openssl]` (bash `printf` of the sourced array).
+    ///
+    /// Details:
+    /// - AST-08 reproduction.
+    #[test]
+    fn ast08_comment_with_paren_keeps_following_entries() {
+        let (depends, ..) =
+            parse_pkgbuild_deps("depends=(\n  'glibc' # required )\n  'openssl'\n)\n");
+        assert_eq!(depends, owned(&["glibc", "openssl"]));
+    }
+
+    /// What: A plain comment inside a multi-line array is not a value.
+    ///
+    /// Inputs:
+    /// - `depends=(\n  'glibc' # needed at runtime\n  'openssl'\n)`.
+    ///
+    /// Output:
+    /// - depends `[glibc, openssl]` (bash).
+    ///
+    /// Details:
+    /// - AST-08 reproduction: 0.3.0 split the comment into words such as `needed`.
+    #[test]
+    fn ast08_comment_without_paren_is_not_a_value() {
+        let (depends, ..) =
+            parse_pkgbuild_deps("depends=(\n  'glibc' # needed at runtime\n  'openssl'\n)\n");
+        assert_eq!(depends, owned(&["glibc", "openssl"]));
+    }
+
+    /// What: A `)` inside a quoted optdepends description does not end the array.
+    ///
+    /// Inputs:
+    /// - `bashref/f2`.
+    ///
+    /// Output:
+    /// - optdepends `[cups: printing (optional), sane: scanning]` (bash).
+    ///
+    /// Details:
+    /// - AST-08 reproduction; the description ending in `)` is also kept (W04-R1-1).
+    #[test]
+    fn ast08_quoted_paren_keeps_later_optdepends() {
+        let (_, _, _, optdepends) = parse_pkgbuild_deps(
+            "optdepends=(\n  'cups: printing (optional)'\n  'sane: scanning'\n)\n",
+        );
+        assert_eq!(
+            optdepends,
+            owned(&["cups: printing (optional)", "sane: scanning"])
+        );
+    }
+
+    /// What: An apostrophe inside a comment does not open a quote.
+    ///
+    /// Inputs:
+    /// - `depends=(\n  'glibc' # don't drop\n  'openssl'\n)\nmakedepends=(cmake)`.
+    ///
+    /// Output:
+    /// - depends `[glibc, openssl]`, makedepends `[cmake]` (bash).
+    ///
+    /// Details:
+    /// - AST-08 reproduction.
+    #[test]
+    fn ast08_apostrophe_in_comment_inside_array() {
+        let (depends, makedepends, ..) = parse_pkgbuild_deps(
+            "depends=(\n  'glibc' # don't drop\n  'openssl'\n)\nmakedepends=(cmake)\n",
+        );
+        assert_eq!(depends, owned(&["glibc", "openssl"]));
+        assert_eq!(makedepends, owned(&["cmake"]));
+    }
+
+    /// What: Multi-line `conflicts=` keeps the entry on the declaration line.
+    ///
+    /// Inputs:
+    /// - `bashref/f3`: `conflicts=('foo'\n  'bar')`.
+    ///
+    /// Output:
+    /// - `[foo, bar]` (bash).
+    ///
+    /// Details:
+    /// - AST-09 reproduction: 0.3.0 returned `[bar]`.
+    #[test]
+    fn ast09_multiline_conflicts_keeps_first_line() {
+        assert_eq!(
+            parse_pkgbuild_conflicts("conflicts=('foo'\n  'bar')\n"),
+            owned(&["foo", "bar"])
+        );
+    }
+
+    /// What: `<field>_<arch>` arrays are selected for the requested architecture.
+    ///
+    /// Inputs:
+    /// - `bashref/f7`.
+    ///
+    /// Output:
+    /// - x86_64: depends `[glibc, libfoo]`, makedepends `[nasm]`,
+    ///   optdepends `[vaapi: hw accel (intel)]`; aarch64: depends `[glibc, armonly]`,
+    ///   makedepends `[]` (bash `depends + depends_$CARCH`).
+    ///
+    /// Details:
+    /// - AST-10 reproduction against the temporary delegating baseline.
+    #[test]
+    fn ast10_pkgbuild_arch_arrays() {
+        let text = "depends=('glibc')\ndepends_x86_64=('libfoo')\ndepends_aarch64=('armonly')\nmakedepends_x86_64=('nasm')\noptdepends_x86_64=('vaapi: hw accel (intel)')\n";
+        let x86 = parse_pkgbuild_deps_for(text, "x86_64");
+        assert_eq!(x86.depends, owned(&["glibc", "libfoo"]));
+        assert_eq!(x86.makedepends, owned(&["nasm"]));
+        assert_eq!(x86.optdepends, owned(&["vaapi: hw accel (intel)"]));
+        let arm = parse_pkgbuild_deps_for(text, "aarch64");
+        assert_eq!(arm.depends, owned(&["glibc", "armonly"]));
+        assert_eq!(arm.makedepends, Vec::<String>::new());
+        assert_eq!(arm.optdepends, Vec::<String>::new());
+        assert_eq!(
+            parse_pkgbuild_deps_for(text, "any"),
+            parse_pkgbuild_deps_for(text, "")
+        );
+        assert_eq!(parse_pkgbuild_deps_for(text, "").depends, owned(&["glibc"]));
+    }
+
+    /// What: An optional dependency whose description ends in `)` is kept.
+    ///
+    /// Inputs:
+    /// - `optdepends=('python-kivy: splash dialog support (big picture mode)')`.
+    ///
+    /// Output:
+    /// - The complete entry (makepkg-generated `.SRCINFO` of `proton-ge-custom-bin`).
+    ///
+    /// Details:
+    /// - W04-R1-1: only the specification before `: ` is validated.
+    #[test]
+    fn optdepends_description_ending_in_paren_kept() {
+        let (_, _, _, optdepends) = parse_pkgbuild_deps(
+            "optdepends=('python-kivy: splash dialog support (big picture mode)')\n",
+        );
+        assert_eq!(
+            optdepends,
+            owned(&["python-kivy: splash dialog support (big picture mode)"])
+        );
+    }
+
+    /// What: A dependency value without a description that ends in `)` stays rejected.
+    ///
+    /// Inputs:
+    /// - `depends=('invalid)')`.
+    ///
+    /// Output:
+    /// - `[]`, as in 0.3.0.
+    ///
+    /// Details:
+    /// - Preservation control for W04-R1-1.
+    #[test]
+    fn depends_value_ending_in_paren_still_dropped() {
+        let (depends, ..) = parse_pkgbuild_deps("depends=('invalid)')\n");
+        assert_eq!(depends, Vec::<String>::new());
+    }
+
+    /// What: Escapes, line continuations and comments follow bash word rules.
+    ///
+    /// Inputs:
+    /// - `bashref/f4`.
+    ///
+    /// Output:
+    /// - `[foo, bar, baz>=1, qux, a"b]` (bash yields these five words).
+    ///
+    /// Details:
+    /// - `a"b` passes the unchanged `is_valid_dependency` filter.
+    #[test]
+    fn lexer_escapes_continuation_and_comment() {
+        let (depends, ..) =
+            parse_pkgbuild_deps("depends=(foo \\\n  bar \"baz>=1\" 'qux' # c )\n  \"a\\\"b\"\n)\n");
+        assert_eq!(depends, owned(&["foo", "bar", "baz>=1", "qux", "a\"b"]));
+    }
+
+    /// What: Adjacent quoted and unquoted parts form one word.
+    ///
+    /// Inputs:
+    /// - `bashref/f6`: `depends=('foo''bar' 'lib'32 "x"-y)`.
+    ///
+    /// Output:
+    /// - `[foobar, lib32, x-y]` (bash).
+    ///
+    /// Details:
+    /// - 0.3.0 split these at every quote.
+    #[test]
+    fn lexer_joins_adjacent_word_parts() {
+        let (depends, ..) = parse_pkgbuild_deps("depends=('foo''bar' 'lib'32 \"x\"-y)\n");
+        assert_eq!(depends, owned(&["foobar", "lib32", "x-y"]));
+    }
+
+    /// What: A quoted value spanning lines is folded with one space.
+    ///
+    /// Inputs:
+    /// - `bashref/f9`.
+    ///
+    /// Output:
+    /// - `[foo: line one continues, bar]` (makepkg `.SRCINFO` normalization, 0.3.0 join).
+    ///
+    /// Details:
+    /// - Preservation control for the multi-line join.
+    #[test]
+    fn lexer_folds_multiline_quoted_value() {
+        let (_, _, _, optdepends) =
+            parse_pkgbuild_deps("optdepends=('foo: line one\n     continues' 'bar')\n");
+        assert_eq!(optdepends, owned(&["foo: line one continues", "bar"]));
+    }
+
+    /// What: A `)` of a command substitution does not close the array.
+    ///
+    /// Inputs:
+    /// - `depends=("foo>=$(echo 1)" bar)`.
+    ///
+    /// Output:
+    /// - `[bar]`: the unexpanded value keeps 0.3.0's filtering (its specification ends in `)`).
+    ///
+    /// Details:
+    /// - 0.3.0 lost `bar`.
+    #[test]
+    fn lexer_command_substitution_does_not_close_array() {
+        let (depends, ..) = parse_pkgbuild_deps("depends=(\"foo>=$(echo 1)\" bar)\n");
+        assert_eq!(depends, owned(&["bar"]));
+    }
+
+    /// What: `#` inside `${…}` is not a comment.
+    ///
+    /// Inputs:
+    /// - `depends=(${pkgname#lib32-} glibc)`.
+    ///
+    /// Output:
+    /// - `[glibc]`; the unexpanded parameter is dropped by the `$` filter.
+    ///
+    /// Details:
+    /// - Text is never expanded.
+    #[test]
+    fn lexer_parameter_expansion_with_hash() {
+        let (depends, ..) = parse_pkgbuild_deps("depends=(${pkgname#lib32-} glibc)\n");
+        assert_eq!(depends, owned(&["glibc"]));
+    }
+
+    /// What: An unclosed quote consumes the rest of the file.
+    ///
+    /// Inputs:
+    /// - `depends=('foo' 'bar` followed by more lines.
+    ///
+    /// Output:
+    /// - `[foo, bar]` at EOF. With more lines, they join the open quote's value
+    ///   (`bar makedepends=(cmake)`, dropped because it ends in `)`) and no later array is read.
+    ///
+    /// Details:
+    /// - bash and makepkg reject such a file; the behavior is documented.
+    #[test]
+    fn lexer_unclosed_quote_runs_to_eof() {
+        let (depends, makedepends, ..) =
+            parse_pkgbuild_deps("depends=('foo' 'bar\nmakedepends=(cmake)\n");
+        assert_eq!(depends, owned(&["foo"]));
+        assert_eq!(makedepends, Vec::<String>::new());
+        let (depends, ..) = parse_pkgbuild_deps("depends=('foo' 'bar");
+        assert_eq!(depends, owned(&["foo", "bar"]));
+    }
+
+    /// What: Internal double spaces of a single-line value are kept.
+    ///
+    /// - `optdepends=('cups:  printing  support')`.
+    /// - `optdepends=('a:  b')`.
+    ///
+    /// - The value unchanged (0.3.0 behavior).
+    /// - `[a:  b]` (0.3.0 value).
+    ///
+    /// Details:
+    /// - Only multi-line folding normalizes whitespace.
+    #[test]
+    fn lexer_keeps_internal_double_spaces() {
+        let (_, _, _, optdepends) =
+            parse_pkgbuild_deps("optdepends=('cups:  printing  support')\n");
+        assert_eq!(optdepends, owned(&["cups:  printing  support"]));
+    }
+
+    /// What: `parse_pkgbuild_deps_for(t, "")` equals the aggregate parser.
+    ///
+    /// Inputs:
+    /// - Every PKGBUILD fixture used by this module's tests.
+    ///
+    /// Output:
+    /// - Identical tuples.
+    ///
+    /// Details:
+    /// - The corpus side of this identity is in `tests/parser_golden.rs`.
+    #[test]
+    fn pkgbuild_for_empty_arch_equals_legacy_unit_fixtures() {
+        let fixtures = [
+            "depends=('foo' 'bar>=1.2')\nmakedepends=('make' 'gcc')\n",
+            "package() {\n    depends+=(foo bar)\n}\n",
+            "depends=(foo bar libcairo.so libdbus-1.so)\n",
+            "depends=(\n    'foo'\n    'bar>=1.2'\n)\n",
+            "depends=(\n    glibc\n    libc.so\n)\nmakedepends=(\n    libgit2\n    libssh2.so)\n    openssh\n    git)\ncargo\ncheckdepends=()\n",
+            "depends=('valid-package' 'invalid)' '=invalid' 'a' 'valid>=1.0')\n",
+            "optdepends=('cups: printing support'\n            'foo: extra feature')\ndepends=('glibc'\n         'gcc-libs'\n)",
+            "depends=('glibc')\ndepends_x86_64=('libfoo')\n",
+        ];
+        for text in fixtures {
+            assert_eq!(
+                parse_pkgbuild_deps_for(text, "").into_parts(),
+                parse_pkgbuild_deps(text),
+                "fixture {text:?}"
+            );
+        }
     }
 }
