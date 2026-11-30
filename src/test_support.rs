@@ -14,8 +14,8 @@
 //!   binary only (the lib unit tests, or one integration-test file).
 
 use std::fmt::Write as _;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Serializes every test that changes `PATH` or spawns external tools in one test binary.
@@ -251,9 +251,25 @@ impl FakeTools {
         let content = format!(
             "#!/bin/bash\nexport PATH=/usr/bin:/bin\n{{ printf '%s' \"${{0##*/}}\"; for arg in \"$@\"; do printf '\\x1f%s' \"$arg\"; done; printf '\\n'; }} >> {log}\n{body}"
         );
-        std::fs::write(&path, content).expect("write fake tool");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("mark fake tool executable");
+        let staging_dir = self.dir.path().join(".staging");
+        std::fs::create_dir_all(&staging_dir).expect("create fake-tool staging directory");
+        let staging = staging_dir.join(name);
+        std::fs::write(&staging, content).expect("write fake tool staging copy");
+        // Another test thread may fork while this process holds a write fd; the forked
+        // child keeps that fd until it execs, and executing the file then fails with
+        // ETXTBSY. `install` creates the executable in a separate process, so no fd that
+        // can write the final inode ever exists in this process.
+        let status = Command::new("/usr/bin/install")
+            .arg("-m")
+            .arg("755")
+            .arg(&staging)
+            .arg(&path)
+            .status()
+            .expect("run /usr/bin/install for fake tool");
+        assert!(
+            status.success(),
+            "installing fake tool {name} failed: {status}"
+        );
         path
     }
 
