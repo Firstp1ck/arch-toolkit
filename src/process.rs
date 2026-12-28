@@ -50,11 +50,14 @@ pub const MAX_STDERR_BYTES: usize = 1024 * 1024;
 /// process group closes every pipe end it held; only an escaped descendant exceeds this.
 const READER_GRACE: Duration = Duration::from_millis(200);
 
-/// Size of one pipe read.
-const READ_CHUNK_BYTES: usize = 64 * 1024;
+/// Size of one pipe read, on the stack of each reader thread.
+const READ_CHUNK_BYTES: usize = 16 * 1024;
 
 /// First and maximum sleep while polling for the exit of a child that closed its pipes.
 const POLL_START: Duration = Duration::from_millis(1);
+/// When one extra check happens before the first poll: pacman usually exits right after closing
+/// its pipes. All later checks stay at the same times.
+const POLL_EARLY: Duration = Duration::from_micros(50);
 /// Upper bound of the doubling poll interval.
 const POLL_MAX: Duration = Duration::from_millis(20);
 
@@ -758,7 +761,7 @@ fn spawn_reader<R: Read + Send + 'static>(
 /// - `Interrupted` reads are retried.
 fn drain_capped<R: Read>(mut pipe: R, stream: Stream, cap: usize) -> ReaderDone {
     let mut bytes = Vec::new();
-    let mut chunk = vec![0_u8; READ_CHUNK_BYTES];
+    let mut chunk = [0_u8; READ_CHUNK_BYTES];
     loop {
         match pipe.read(&mut chunk) {
             Ok(0) => break,
@@ -840,7 +843,12 @@ fn await_completion(child: &mut Child, readers: &mut Readers, deadline: Instant)
 /// Details:
 /// - The common case (the tool exited when it closed its pipes) returns on the first try.
 fn poll_exit(child: &mut Child, deadline: Instant) -> Completion {
-    let mut sleep = POLL_START;
+    let doubling = std::iter::successors(Some(POLL_START * 2), |pause| {
+        Some((*pause * 2).min(POLL_MAX))
+    });
+    let mut pauses = [POLL_EARLY, POLL_START.saturating_sub(POLL_EARLY)]
+        .into_iter()
+        .chain(doubling);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Completion::Exited(status),
@@ -851,8 +859,7 @@ fn poll_exit(child: &mut Child, deadline: Instant) -> Completion {
         if remaining.is_zero() {
             return Completion::TimedOut;
         }
-        std::thread::sleep(sleep.min(remaining));
-        sleep = (sleep * 2).min(POLL_MAX);
+        std::thread::sleep(pauses.next().unwrap_or(POLL_MAX).min(remaining));
     }
 }
 
