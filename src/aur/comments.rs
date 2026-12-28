@@ -15,6 +15,7 @@ use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue};
 use scraper::{ElementRef, Html, Selector};
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::sync::LazyLock;
 use tracing::debug;
 
 /// Maximum accepted AUR comments response body size in bytes.
@@ -26,6 +27,8 @@ struct CommentExtractionContext<'a> {
     date_selector: &'a Selector,
     /// Package name for URL construction
     pkgname: &'a str,
+    /// Precomputed package page base URL (`https://aur.archlinux.org/packages/<pkgname>`).
+    base_url: String,
     /// Local time zone for comment dates, read once per page
     local_zone: &'a LocalZone,
 }
@@ -261,23 +264,60 @@ enum CommentSection {
     Latest,
 }
 
+/// Compiled static page-level selectors cached across calls.
+static PAGE_SELECTORS: LazyLock<std::result::Result<CommentSelectors, (&'static str, String)>> =
+    LazyLock::new(|| {
+        let compile = |kind: &'static str, css: &str| {
+            Selector::parse(css).map_err(|error| (kind, error.to_string()))
+        };
+        Ok(CommentSelectors {
+            header: compile("header", "h4.comment-header")?,
+            date: compile("date", "a.date")?,
+            content: compile("content", "div.article-content")?,
+        })
+    });
+
+/// Compiled static formatting selectors cached across paragraphs and calls.
+struct FormatSelectors {
+    /// `p`
+    p: Option<Selector>,
+    /// `pre`
+    pre: Option<Selector>,
+    /// `a`
+    a: Option<Selector>,
+    /// `strong, b`
+    strong: Option<Selector>,
+    /// `em, i`
+    em: Option<Selector>,
+    /// `code`
+    code: Option<Selector>,
+}
+
+/// Cached formatting selectors for `html_to_formatted_text` and `format_text_node`.
+static FORMAT_SELECTORS: LazyLock<FormatSelectors> = LazyLock::new(|| FormatSelectors {
+    p: Selector::parse("p").ok(),
+    pre: Selector::parse("pre").ok(),
+    a: Selector::parse("a").ok(),
+    strong: Selector::parse("strong, b").ok(),
+    em: Selector::parse("em, i").ok(),
+    code: Selector::parse("code").ok(),
+});
+
 /// What: Compiled selectors used while parsing a comments page.
 ///
 /// Inputs:
-/// - Built by `compile_comment_selectors`.
+/// - Built once inside `PAGE_SELECTORS`.
 ///
 /// Output:
 /// - Selectors shared by the page walk and the per-comment extraction.
 ///
 /// Details:
-/// - `walk` limits the page walk to section headings and content divs.
+/// - Cached globally so parsing a comments page never re-compiles static CSS selectors.
 struct CommentSelectors {
     /// `h4.comment-header`
     header: Selector,
     /// `a.date`
     date: Selector,
-    /// `h2, h3, h4, div[id]`
-    walk: Selector,
     /// `div.article-content`
     content: Selector,
 }
@@ -288,16 +328,18 @@ struct CommentSelectors {
 /// - Built by `index_comment_page`.
 ///
 /// Output:
-/// - Headers in document order with their section, content divs by id, and
+/// - Headers in document order with their section, content divs by comment id, and
 ///   which section headings exist.
 ///
 /// Details:
+/// - `contents` keys strip the trailing `"-content"` suffix so comment header ids look up
+///   directly without allocating `format!("{id}-content")`.
 /// - `contents` keeps the first div for a duplicated id (matches the old
 ///   `select(..).next()` behavior).
 struct CommentPageIndex<'a> {
     /// Comment headers in tree order with the section they sit in.
     headers: Vec<(ElementRef<'a>, CommentSection)>,
-    /// Content divs keyed by their `comment-<n>-content` id.
+    /// Content divs keyed by their `comment-<n>` prefix (stripped of `-content`).
     contents: HashMap<&'a str, ElementRef<'a>>,
     /// Whether a "Pinned Comments" section heading exists.
     has_pinned_heading: bool,
@@ -305,29 +347,21 @@ struct CommentPageIndex<'a> {
     has_latest_heading: bool,
 }
 
-/// What: Compile the selectors needed to parse a comments page.
+/// What: Return the cached selectors needed to parse a comments page.
 ///
 /// Inputs:
 /// - `pkgname`: Package name for error context.
 ///
 /// Output:
-/// - `Ok(CommentSelectors)`, or `Err(ArchToolkitError::Parse)` naming the selector.
+/// - `Ok(&'static CommentSelectors)`, or `Err(ArchToolkitError::Parse)` naming the selector.
 ///
 /// Details:
-/// - The selectors are constants; an error here indicates a scraper regression.
-fn compile_comment_selectors(pkgname: &str) -> Result<CommentSelectors> {
-    let compile = |kind: &str, css: &str| {
-        Selector::parse(css).map_err(|error| {
-            ArchToolkitError::Parse(format!(
-                "failed to parse AUR comments for package '{pkgname}' {kind} selector: {error}"
-            ))
-        })
-    };
-    Ok(CommentSelectors {
-        header: compile("header", "h4.comment-header")?,
-        date: compile("date", "a.date")?,
-        walk: compile("heading", "h2, h3, h4, div[id]")?,
-        content: compile("content", "div.article-content")?,
+/// - The selectors are constants compiled once via `LazyLock`.
+fn comment_selectors(pkgname: &str) -> Result<&'static CommentSelectors> {
+    PAGE_SELECTORS.as_ref().map_err(|(kind, error)| {
+        ArchToolkitError::Parse(format!(
+            "failed to parse AUR comments for package '{pkgname}' {kind} selector: {error}"
+        ))
     })
 }
 
@@ -382,24 +416,22 @@ fn heading_section(
     section_heading_kind(&element.text().collect::<String>())
 }
 
-/// What: Return the id of a comment content div.
+/// What: Return the `comment-<n>` prefix of a comment content div id.
 ///
 /// Inputs:
-/// - `element`: Element matched by the walk selector.
+/// - `element`: Candidate `div` element.
 ///
 /// Output:
-/// - `Some(id)` for a `div` whose id is `comment-…-content`, otherwise `None`.
+/// - `Some("comment-<n>")` for a `div` whose id is `comment-…-content`, otherwise `None`.
 ///
 /// Details:
-/// - Matches by id only, like the per-comment id selector it replaces.
-fn content_div_id(element: ElementRef<'_>) -> Option<&str> {
-    let value = element.value();
-    if value.name() != "div" {
-        return None;
-    }
-    value
+/// - Stripping `"-content"` here avoids allocating `format!("{id}-content")` per comment.
+fn content_div_comment_id(element: ElementRef<'_>) -> Option<&str> {
+    element
+        .value()
         .id()
-        .filter(|id| id.starts_with("comment-") && id.ends_with("-content"))
+        .filter(|id| id.starts_with("comment-"))
+        .and_then(|id| id.strip_suffix("-content"))
 }
 
 /// What: Walk the parsed page once and index headers, sections and contents.
@@ -415,6 +447,8 @@ fn content_div_id(element: ElementRef<'_>) -> Option<&str> {
 /// - Uses `tree.root().descendants()` (tree preorder). `Html::select` iterates
 ///   in node insertion order, which differs from tree order after HTML table
 ///   repair moves a node before an existing sibling.
+/// - Dispatches by element tag name directly instead of running a compound CSS
+///   selector over every element in the document.
 /// - A comment header is never treated as a section heading.
 fn index_comment_page<'a>(
     document: &'a Html,
@@ -427,20 +461,35 @@ fn index_comment_page<'a>(
         has_latest_heading: false,
     };
     let mut section = CommentSection::Unsectioned;
-    let elements = document
+    for element in document
         .tree
         .root()
         .descendants()
-        .filter_map(ElementRef::wrap);
-    for element in elements.filter(|element| selectors.walk.matches(element)) {
-        if let Some(id) = content_div_id(element) {
-            index.contents.entry(id).or_insert(element);
-        } else if selectors.header.matches(&element) {
-            index.headers.push((element, section));
-        } else if let Some(kind) = heading_section(element, selectors) {
-            section = kind;
-            index.has_pinned_heading |= kind == CommentSection::Pinned;
-            index.has_latest_heading |= kind == CommentSection::Latest;
+        .filter_map(ElementRef::wrap)
+    {
+        match element.value().name() {
+            "div" => {
+                if let Some(id) = content_div_comment_id(element) {
+                    index.contents.entry(id).or_insert(element);
+                }
+            }
+            "h4" => {
+                if selectors.header.matches(&element) {
+                    index.headers.push((element, section));
+                } else if let Some(kind) = heading_section(element, selectors) {
+                    section = kind;
+                    index.has_pinned_heading |= kind == CommentSection::Pinned;
+                    index.has_latest_heading |= kind == CommentSection::Latest;
+                }
+            }
+            "h2" | "h3" => {
+                if let Some(kind) = heading_section(element, selectors) {
+                    section = kind;
+                    index.has_pinned_heading |= kind == CommentSection::Pinned;
+                    index.has_latest_heading |= kind == CommentSection::Latest;
+                }
+            }
+            _ => {}
         }
     }
     index
@@ -469,18 +518,19 @@ fn parse_comments_html(html_text: &str, pkgname: &str) -> Result<Vec<AurComment>
     // - Each comment has an <h4 class="comment-header"> with author and date
     // - The content is in a <div class="article-content"> with id "comment-{id}-content"
     // - Section headings "Pinned Comments" / "Latest Comments" split the page
-    let selectors = compile_comment_selectors(pkgname)?;
-    let index = index_comment_page(&document, &selectors);
+    let selectors = comment_selectors(pkgname)?;
+    let index = index_comment_page(&document, selectors);
     let pinning_enabled = index.has_pinned_heading && index.has_latest_heading;
     let local_zone = LocalZone::from_environment();
     let context = CommentExtractionContext {
         date_selector: &selectors.date,
         pkgname,
+        base_url: format!("https://aur.archlinux.org/packages/{pkgname}"),
         local_zone: &local_zone,
     };
 
-    let mut seen_comment_ids = HashSet::new();
-    let mut comments = Vec::new();
+    let mut seen_comment_ids = HashSet::with_capacity(index.headers.len());
+    let mut comments = Vec::with_capacity(index.headers.len());
     for (header, section) in &index.headers {
         let comment_id = header.value().attr("id");
         if let Some(id) = comment_id
@@ -490,7 +540,7 @@ fn parse_comments_html(html_text: &str, pkgname: &str) -> Result<Vec<AurComment>
         }
         let content_div = comment_id
             .filter(|id| id.starts_with("comment-"))
-            .and_then(|id| index.contents.get(format!("{id}-content").as_str()))
+            .and_then(|id| index.contents.get(id))
             .copied();
         let pinned = pinning_enabled && *section == CommentSection::Pinned;
         if let Some(comment) =
@@ -542,7 +592,7 @@ fn extract_comment_from_header(
     );
 
     // Extract date and URL from <a class="date"> inside the header
-    let base_url = format!("https://aur.archlinux.org/packages/{}", context.pkgname);
+    let base_url = context.base_url.as_str();
     let (date_text, date_url) = header.select(context.date_selector).next().map_or_else(
         || (String::new(), None),
         |e| {
@@ -570,8 +620,9 @@ fn extract_comment_from_header(
         return None;
     }
 
-    // Parse date to timestamp
-    let date_timestamp = parse_date_to_timestamp(&date_text);
+    // Parse standard AUR date once for both timestamp and local display; fall back for
+    // other formats or out-of-Timestamp-range dates.
+    let (date_timestamp, local_date) = parse_aur_date_pair(&date_text, context.local_zone);
     if date_timestamp.is_none() && !date_text.is_empty() {
         debug!(
             pkgname = %context.pkgname,
@@ -580,9 +631,6 @@ fn extract_comment_from_header(
             "Failed to parse comment date to timestamp"
         );
     }
-
-    // Convert UTC date to local timezone for display
-    let local_date = convert_utc_to_local_date(&date_text, context.local_zone);
 
     let stable_id = comment_id.map(str::to_string).or_else(|| date_url.clone());
     Some(AurComment {
@@ -609,11 +657,8 @@ fn extract_comment_from_header(
 /// - Sorts each group by date descending (latest first)
 /// - Combines with pinned first
 fn separate_and_sort_comments(comments: Vec<AurComment>) -> Vec<AurComment> {
-    // Separate pinned and regular comments
-    let mut pinned_comments: Vec<AurComment> =
-        comments.iter().filter(|c| c.pinned).cloned().collect();
-    let mut regular_comments: Vec<AurComment> =
-        comments.into_iter().filter(|c| !c.pinned).collect();
+    let (mut pinned_comments, mut regular_comments): (Vec<AurComment>, Vec<AurComment>) =
+        comments.into_iter().partition(|c| c.pinned);
 
     // Sort both groups by date descending
     sort_comments_by_date(&mut pinned_comments);
@@ -646,6 +691,29 @@ fn sort_comments_by_date(comments: &mut [AurComment]) {
     });
 }
 
+/// What: Parse a comment date once into both Unix timestamp and local display text.
+///
+/// Inputs:
+/// - `date_str`: Raw date string from `<a class="date">`.
+/// - `local`: Local time zone to convert into.
+///
+/// Output:
+/// - `(date_timestamp, local_date)` matching `(parse_date_to_timestamp, convert_utc_to_local_date)`.
+///
+/// Details:
+/// - Standard AUR dates (`YYYY-MM-DD HH:MM (TZ)`) parse `DateTime::strptime` once instead of twice;
+///   all other formats or out-of-range dates fall back to `parse_date_to_timestamp`.
+fn parse_aur_date_pair(date_str: &str, local: &LocalZone) -> (Option<i64>, String) {
+    let trimmed = date_str.trim();
+    if trimmed.is_empty() {
+        return (None, String::new());
+    }
+    if let Some((timestamp, formatted)) = to_local_date_with_timestamp(trimmed, local) {
+        return (Some(timestamp), formatted);
+    }
+    (parse_date_to_timestamp(trimmed), trimmed.to_string())
+}
+
 /// What: Convert UTC date string from AUR to local timezone string.
 ///
 /// Inputs:
@@ -660,43 +728,44 @@ fn sort_comments_by_date(comments: &mut [AurComment]) {
 /// Details:
 /// - Parses the date/time before the last `(` as UTC, as chrono 0.4.45 did;
 ///   the comment-date golden tests pin the output.
+#[cfg(test)]
 fn convert_utc_to_local_date(utc_date_str: &str, local: &LocalZone) -> String {
     let utc_date_str = utc_date_str.trim();
-    to_local_date(utc_date_str, local).unwrap_or_else(|| utc_date_str.to_string())
+    to_local_date_with_timestamp(utc_date_str, local)
+        .map_or_else(|| utc_date_str.to_string(), |(_, formatted)| formatted)
 }
 
-/// What: Parse an AUR `YYYY-MM-DD HH:MM (TZ)` date and format it in a local zone.
+/// What: Parse an AUR `YYYY-MM-DD HH:MM (TZ)` date into `(utc_seconds, local_display)`.
 ///
 /// Inputs:
 /// - `utc_date_str`: Trimmed AUR date text.
 /// - `local`: Local time zone to convert into.
 ///
 /// Output:
-/// - `Some` local date string, `None` when the text does not parse or the
+/// - `Some((timestamp, local_display))`, or `None` when the text does not parse or the
 ///   instant is outside jiff's range.
 ///
 /// Details:
 /// - Unicode whitespace is mapped to ASCII spaces and signed years followed by
 ///   whitespace are rejected, both to match chrono 0.4.45.
-fn to_local_date(utc_date_str: &str, local: &LocalZone) -> Option<String> {
+fn to_local_date_with_timestamp(utc_date_str: &str, local: &LocalZone) -> Option<(i64, String)> {
     let ascii = ascii_whitespace(utc_date_str);
     let tz_start = ascii.rfind('(')?;
     let date_time_part = ascii[..tz_start].trim();
     if signed_year_has_gap(date_time_part) {
         return None;
     }
-    let utc = civil::DateTime::strptime("%Y-%m-%d %H:%M", date_time_part)
-        .ok()?
-        .to_zoned_datetime(TimeZone::UTC)
-        .ok()?;
+    let dt = civil::DateTime::strptime("%Y-%m-%d %H:%M", date_time_part).ok()?;
+    let utc = dt.to_zoned_datetime(TimeZone::UTC).ok()?;
     let zoned = utc.timestamp().to_zoned_datetime(local.zone.clone());
-    Some(format!(
+    let formatted = format!(
         "{} {:02}:{:02} ({})",
         format_ymd(zoned.date()),
         zoned.hour(),
         zoned.minute(),
         timezone_label(zoned.offset().seconds(), local.tz_env.as_deref())
-    ))
+    );
+    Some((utc_seconds(dt), formatted))
 }
 
 /// What: Label for the local zone shown after a comment date.
@@ -897,15 +966,14 @@ fn html_to_formatted_text(element: ElementRef) -> String {
     let mut result = String::new();
 
     // Process paragraphs to preserve structure
-    let p_selector = Selector::parse("p").ok();
-    if let Some(ref p_sel) = p_selector {
-        let paragraphs: Vec<_> = element.select(p_sel).collect();
-        if !paragraphs.is_empty() {
-            for (i, p) in paragraphs.iter().enumerate() {
+    if let Some(ref p_sel) = FORMAT_SELECTORS.p {
+        let mut paragraphs = element.select(p_sel).peekable();
+        if paragraphs.peek().is_some() {
+            for (i, p) in paragraphs.enumerate() {
                 if i > 0 {
                     result.push_str("\n\n");
                 }
-                result.push_str(&format_text_node(p));
+                result.push_str(&format_text_node(&p));
             }
             return result;
         }
@@ -915,14 +983,46 @@ fn html_to_formatted_text(element: ElementRef) -> String {
     format_text_node(&element)
 }
 
-/// Format a single HTML element to text with markdown-like syntax.
+/// What: Format a single HTML element to text with markdown-like syntax.
+///
+/// Inputs:
+/// - `element`: HTML element to format.
+///
+/// Output:
+/// - Text with markdown-like syntax for code blocks, links, bold, italic and code.
+///
+/// Details:
+/// - An element without child elements is its own text. A carriage return still takes the
+///   full path, because parsing the serialized element turns it into a line feed.
 fn format_text_node(element: &ElementRef) -> String {
-    // Simple approach: extract all text and format common HTML tags
+    let plain = element
+        .child_elements()
+        .next()
+        .is_none()
+        .then(|| element.text().collect::<String>())
+        .filter(|text| !text.contains('\r'));
+    plain
+        .unwrap_or_else(|| format_nested_text(element))
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+}
+
+/// What: Text of an element with formatted child elements.
+///
+/// Inputs:
+/// - `element`: HTML element to format.
+///
+/// Output:
+/// - Text in which `<pre>`, `<a>`, `<strong>`, `<em>` and `<code>` became markdown.
+///
+/// Details:
+/// - Replaces the tags in the serialized element and parses the result again.
+fn format_nested_text(element: &ElementRef) -> String {
+    let selectors = &*FORMAT_SELECTORS;
     let mut result = element.html();
 
-    // Process <pre> blocks (code blocks)
-    let pre_selector = Selector::parse("pre").ok();
-    if let Some(ref pre_sel) = pre_selector {
+    if let Some(ref pre_sel) = selectors.pre {
         for pre in element.select(pre_sel) {
             let text = pre.text().collect::<String>();
             let pre_html = pre.html();
@@ -931,9 +1031,7 @@ fn format_text_node(element: &ElementRef) -> String {
         }
     }
 
-    // Process <a> tags (links)
-    let a_selector = Selector::parse("a").ok();
-    if let Some(ref a_sel) = a_selector {
+    if let Some(ref a_sel) = selectors.a {
         for link in element.select(a_sel) {
             let text = link.text().collect::<String>().trim().to_string();
             if let Some(href) = link.value().attr("href") {
@@ -944,9 +1042,7 @@ fn format_text_node(element: &ElementRef) -> String {
         }
     }
 
-    // Process <strong> and <b> tags (bold)
-    let strong_selector = Selector::parse("strong, b").ok();
-    if let Some(ref strong_sel) = strong_selector {
+    if let Some(ref strong_sel) = selectors.strong {
         for bold in element.select(strong_sel) {
             let text = bold.text().collect::<String>().trim().to_string();
             if !text.is_empty() {
@@ -957,9 +1053,7 @@ fn format_text_node(element: &ElementRef) -> String {
         }
     }
 
-    // Process <em> and <i> tags (italic)
-    let em_selector = Selector::parse("em, i").ok();
-    if let Some(ref em_sel) = em_selector {
+    if let Some(ref em_sel) = selectors.em {
         for italic in element.select(em_sel) {
             let text = italic.text().collect::<String>().trim().to_string();
             if !text.is_empty() {
@@ -970,9 +1064,7 @@ fn format_text_node(element: &ElementRef) -> String {
         }
     }
 
-    // Process <code> tags
-    let code_selector = Selector::parse("code").ok();
-    if let Some(ref code_sel) = code_selector {
+    if let Some(ref code_sel) = selectors.code {
         for code in element.select(code_sel) {
             let text = code.text().collect::<String>().trim().to_string();
             if !text.is_empty() {
@@ -983,15 +1075,8 @@ fn format_text_node(element: &ElementRef) -> String {
         }
     }
 
-    // Parse the modified HTML and extract text (this removes remaining HTML tags)
     let temp_doc = Html::parse_fragment(&result);
-    let text_result = temp_doc.root_element().text().collect::<String>();
-
-    // Replace <br> with newlines
-    text_result
-        .replace("<br>", "\n")
-        .replace("<br/>", "\n")
-        .replace("<br />", "\n")
+    temp_doc.root_element().text().collect()
 }
 
 #[cfg(test)]
@@ -1003,6 +1088,32 @@ mod tests {
     use crate::error::ArchToolkitError;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    /// What: The shortcut for paragraphs without child elements changes no text.
+    ///
+    /// Inputs:
+    /// - A nested `<textarea>` with leading line feeds, a carriage return reference, a literal
+    ///   `<br>` written with entities, and a plain paragraph.
+    ///
+    /// Output:
+    /// - The text that serializing and parsing the paragraph again gives.
+    ///
+    /// Details:
+    /// - Expected values were recorded from 0.4.0.
+    fn plain_paragraph_shortcut_keeps_text() {
+        for (html, expected) in [
+            ("<div><p>A<textarea>\n\nB</textarea>C</p></div>", "ABC"),
+            ("<div><p>a&#13;b</p></div>", "a\nb"),
+            ("<div><p>a&lt;br&gt;b &amp; c</p></div>", "a\nb & c"),
+            ("<div><p>one</p><p>two</p></div>", "one\n\ntwo"),
+        ] {
+            let page = Html::parse_document(html);
+            let div = Selector::parse("div").expect("selector");
+            let element = page.select(&div).next().expect("div");
+            assert_eq!(html_to_formatted_text(element), expected, "{html:?}");
+        }
+    }
 
     #[test]
     fn test_comments_error_includes_package_context() {
