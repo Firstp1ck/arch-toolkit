@@ -3,6 +3,7 @@
 //! This module keeps graph expansion separate from the legacy synchronous host resolver so callers
 //! can inject verified `.SRCINFO` metadata without enabling the `aur` feature.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -1531,15 +1532,18 @@ impl DependencyGraphResolution {
 /// - `node`: Graph node.
 ///
 /// Output:
-/// - `name`, or `name (for requested)` for a provider selected by another name.
+/// - Borrowed `name`, or owned `name (for requested)` for a provider selected by another name.
 ///
 /// Details:
-/// - None.
-fn render_label(node: &DependencyGraphNode) -> String {
+/// - Borrowing avoids a heap allocation for every non-provider node.
+fn render_label(node: &DependencyGraphNode) -> Cow<'_, str> {
     if node.provenance.requested_name == node.name {
-        node.name.clone()
+        Cow::Borrowed(node.name.as_str())
     } else {
-        format!("{} (for {})", node.name, node.provenance.requested_name)
+        Cow::Owned(format!(
+            "{} (for {})",
+            node.name, node.provenance.requested_name
+        ))
     }
 }
 
@@ -1547,8 +1551,8 @@ fn render_label(node: &DependencyGraphNode) -> String {
 struct RenderFrame<'graph> {
     /// Node name.
     name: &'graph str,
-    /// Prefix written before this node's connector.
-    prefix: String,
+    /// Prefix length in `TreeRenderer::prefix` before entering this frame's children.
+    prefix_len: usize,
     /// Whether a sibling follows this node.
     has_next: bool,
     /// Index of the next child to visit, or `None` before the node line is written.
@@ -1565,16 +1569,19 @@ struct RenderFrame<'graph> {
 ///
 /// Details:
 /// - Labels and lexical child lists are built once. `expanded` is shared across roots so every
-///   node's children are printed at most once.
+///   node's children are printed at most once. A single reusable `prefix` buffer avoids
+///   per-node string allocations.
 struct TreeRenderer<'graph> {
     /// Node labels by name; the first node with a name wins, as the 0.3.0 lookup did.
-    labels: HashMap<&'graph str, String>,
+    labels: HashMap<&'graph str, Cow<'graph, str>>,
     /// Lexical, deduplicated children by parent name.
     children: HashMap<&'graph str, Vec<&'graph str>>,
     /// Names on the active path (cycle detection).
     on_path: HashSet<&'graph str>,
     /// Names whose children were already printed.
     expanded: HashSet<&'graph str>,
+    /// Reusable indentation prefix for the current DFS path.
+    prefix: String,
     /// Rendered text.
     output: String,
 }
@@ -1589,30 +1596,37 @@ impl<'graph> TreeRenderer<'graph> {
     /// - Renderer with empty output.
     ///
     /// Details:
-    /// - Runs in `O(nodes + edges log edges)`.
+    /// - Runs in `O(nodes + edges log edges)` without allocating a `BTreeSet` per parent.
     fn new(graph: &'graph DependencyGraphResolution) -> Self {
-        let mut labels = HashMap::new();
+        let mut labels = HashMap::with_capacity(graph.nodes.len());
         for node in &graph.nodes {
             labels
                 .entry(node.name.as_str())
                 .or_insert_with(|| render_label(node));
         }
-        let mut sets: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::with_capacity(graph.nodes.len());
         for edge in &graph.edges {
-            sets.entry(edge.from.as_str())
+            children
+                .entry(edge.from.as_str())
                 .or_default()
-                .insert(edge.to.as_str());
+                .push(edge.to.as_str());
         }
-        let children = sets
-            .into_iter()
-            .map(|(parent, set)| (parent, set.into_iter().collect()))
-            .collect();
+        for kids in children.values_mut() {
+            kids.sort_unstable();
+            kids.dedup();
+        }
+        let capacity = graph
+            .edges
+            .len()
+            .saturating_mul(24)
+            .saturating_add(graph.nodes.len().saturating_mul(16));
         Self {
             labels,
             children,
-            on_path: HashSet::new(),
-            expanded: HashSet::new(),
-            output: String::new(),
+            on_path: HashSet::with_capacity(64),
+            expanded: HashSet::with_capacity(graph.nodes.len()),
+            prefix: String::with_capacity(128),
+            output: String::with_capacity(capacity),
         }
     }
 
@@ -1629,15 +1643,20 @@ impl<'graph> TreeRenderer<'graph> {
     /// - Explicit stack instead of recursion; emits the same lines as the 0.3.0 recursive render
     ///   except that a repeated expanded node is shown as `name (*)`.
     fn render_root(&mut self, root: &'graph str, has_next: bool) {
+        self.prefix.clear();
         let mut stack = vec![RenderFrame {
             name: root,
-            prefix: String::new(),
+            prefix_len: 0,
             has_next,
             next_child: None,
         }];
         while let Some(frame) = stack.last_mut() {
             let Some(index) = frame.next_child else {
                 if self.enter(frame) {
+                    // why: roots also get a connector, so every child prefix extends its parent's
+                    // prefix, as in 0.3.0.
+                    self.prefix
+                        .push_str(if frame.has_next { "│   " } else { "    " });
                     frame.next_child = Some(0);
                 } else {
                     stack.pop();
@@ -1647,22 +1666,17 @@ impl<'graph> TreeRenderer<'graph> {
             let kids = self.children.get(frame.name).map_or(&[][..], Vec::as_slice);
             let Some(child) = kids.get(index).copied() else {
                 self.on_path.remove(frame.name);
+                self.prefix.truncate(frame.prefix_len);
                 stack.pop();
                 continue;
             };
             frame.next_child = Some(index + 1);
-            // why: roots also get a connector, so every child prefix extends its parent's
-            // prefix, as in 0.3.0.
-            let prefix = format!(
-                "{}{}",
-                frame.prefix,
-                if frame.has_next { "│   " } else { "    " }
-            );
-            let has_next = index + 1 < kids.len();
+            let child_has_next = index + 1 < kids.len();
+            let child_prefix_len = self.prefix.len();
             stack.push(RenderFrame {
                 name: child,
-                prefix,
-                has_next,
+                prefix_len: child_prefix_len,
+                has_next: child_has_next,
                 next_child: None,
             });
         }
@@ -1686,7 +1700,7 @@ impl<'graph> TreeRenderer<'graph> {
         let repeated = has_children
             && !self.on_path.contains(frame.name)
             && self.expanded.contains(frame.name);
-        self.output.push_str(&frame.prefix);
+        self.output.push_str(&self.prefix);
         self.output.push_str(if frame.has_next {
             "├── "
         } else {
@@ -1701,7 +1715,7 @@ impl<'graph> TreeRenderer<'graph> {
         }
         self.output.push('\n');
         if self.on_path.contains(frame.name) {
-            self.output.push_str(&frame.prefix);
+            self.output.push_str(&self.prefix);
             self.output.push_str("    ↺\n");
             return false;
         }
