@@ -1,6 +1,6 @@
 //! Official repository index fetching functions for the index module.
 
-use crate::process::ToolCommand;
+use crate::process::{ToolCommand, overlap};
 use std::collections::HashSet;
 
 use crate::cli_operands::is_option_like;
@@ -15,6 +15,9 @@ use crate::client::{ArchClient, rate_limit_archlinux};
 
 /// Default repositories queried when the caller does not supply a repo list.
 const DEFAULT_REPOS: [&str; 3] = ["core", "extra", "multilib"];
+
+/// Upper bound for `pacman -Sl` processes running at the same time.
+const MAX_PARALLEL_LISTINGS: usize = 4;
 
 /// What: Fetch the official package index using `pacman -Sl`.
 ///
@@ -413,6 +416,42 @@ fn list_repo(repo: &str) -> std::io::Result<RepoListing> {
     Ok(RepoListing::Listed(parse_sl_lines(&text, repo)))
 }
 
+/// What: List several repositories, a few at the same time.
+///
+/// Inputs:
+/// - `repos`: Repository names, taken only when their group starts.
+/// - `parallel`: How many listings may run at once; at least 1.
+///
+/// Output:
+/// - One [`list_repo`] result per name, in the order of `repos`.
+///
+/// Details:
+/// - Lazy per group of `parallel` names, so a caller that stops early starts no further group.
+///   `pacman -Sl` only reads the local sync databases.
+fn list_repos<'r>(
+    mut repos: impl Iterator<Item = &'r str>,
+    parallel: usize,
+) -> impl Iterator<Item = (&'r str, std::io::Result<RepoListing>)> {
+    std::iter::from_fn(move || {
+        let group: Vec<&str> = repos.by_ref().take(parallel).collect();
+        let (last, others) = group.split_last()?;
+        Some(std::thread::scope(|scope| {
+            let mut running = Vec::with_capacity(others.len());
+            for repo in others {
+                running.push((*repo, overlap(scope, move || list_repo(repo))));
+            }
+            let last = (*last, list_repo(last));
+            let mut listings = Vec::with_capacity(group.len());
+            for (repo, listing) in running {
+                listings.push((repo, listing.join()));
+            }
+            listings.push(last);
+            listings
+        }))
+    })
+    .flatten()
+}
+
 /// What: Parse `pacman -Sl` output for one repository.
 ///
 /// Inputs:
@@ -536,7 +575,7 @@ fn classify_sl_failure(repo: &str, stderr: &str) -> RepoFailureKind {
 /// - Filled repository by repository.
 ///
 /// Output:
-/// - Packages, seen `(repo, name)` keys, listed repositories and failures.
+/// - Packages, listed repositories and failures.
 ///
 /// Details:
 /// - Private helper that keeps the per-repository logic out of the main loop.
@@ -544,8 +583,6 @@ fn classify_sl_failure(repo: &str, stderr: &str) -> RepoFailureKind {
 struct FetchAccumulator {
     /// Packages in caller repository order, first-seen per `(repo, name)`.
     pkgs: Vec<OfficialPackage>,
-    /// `(repo, name)` keys already in `pkgs`.
-    seen: HashSet<(String, String)>,
     /// Repositories listed successfully.
     fetched_repos: Vec<String>,
     /// Repositories that failed.
@@ -573,11 +610,13 @@ fn record_repo_outcome(
 ) -> std::result::Result<(), IndexError> {
     let failure = match listing {
         RepoListing::Listed(listed) => {
-            for pkg in listed {
-                if acc.seen.insert((pkg.repo.clone(), pkg.name.clone())) {
-                    acc.pkgs.push(pkg);
-                }
-            }
+            // Each repository is listed once and `parse_sl_lines` keeps only its own lines, so a
+            // duplicate `(repo, name)` can only occur within one listing.
+            let mut seen = HashSet::with_capacity(listed.len());
+            let first_seen: Vec<bool> = listed.iter().map(|p| seen.insert(&p.name)).collect();
+            let unique = listed.into_iter().zip(first_seen);
+            acc.pkgs
+                .extend(unique.filter_map(|(pkg, first)| first.then_some(pkg)));
             acc.fetched_repos.push(repo.to_string());
             return Ok(());
         }
@@ -650,12 +689,19 @@ pub fn fetch_official_index_with<S: AsRef<str>>(
         return Err(IndexError::NoRepositories);
     }
     let mut queried: HashSet<&str> = HashSet::with_capacity(repos.len());
+    let unique = repos
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|repo| queried.insert(*repo));
+    // Strict mode promises not to query anything after the first failure.
+    let parallel = if options.is_strict() {
+        1
+    } else {
+        MAX_PARALLEL_LISTINGS
+    };
     let mut acc = FetchAccumulator::default();
-    for repo in repos.iter().map(AsRef::as_ref) {
-        if !queried.insert(repo) {
-            continue;
-        }
-        let listing = list_repo(repo).map_err(|source| {
+    for (repo, listing) in list_repos(unique, parallel) {
+        let listing = listing.map_err(|source| {
             if source.kind() == std::io::ErrorKind::NotFound {
                 IndexError::ToolMissing {
                     tool: "pacman".to_string(),
@@ -1514,6 +1560,62 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    /// What: Overlapped listings are reported in the caller's order, whichever finishes first.
+    ///
+    /// Inputs:
+    /// - Six repositories (more than one parallel group): the first answers last, the third is
+    ///   unknown, the fifth looks like an option.
+    ///
+    /// Output:
+    /// - Packages, listed repositories and failures in caller order; five pacman calls.
+    ///
+    /// Details:
+    /// - A failing repository must not lose the ones listed next to it.
+    fn fetch_with_overlapped_listings_keep_order() {
+        let tools = crate::test_support::FakeTools::new();
+        tools.script(
+            "pacman",
+            r#"case "$3" in
+r1) /usr/bin/sleep 0.2 ;;
+r3) echo 'error: repository "r3" was not found.' >&2; exit 1 ;;
+esac
+echo "$3 pkg-$3 1-1""#,
+        );
+        let _path = tools.isolate_path();
+
+        let report = fetch_official_index_with(
+            &["r1", "r2", "r3", "r4", "-r5", "r6"],
+            &IndexFetchOptions::new(),
+        )
+        .expect("lenient fetch");
+
+        assert_eq!(
+            repo_names(&report.index),
+            pairs(&[
+                ("r1", "pkg-r1"),
+                ("r2", "pkg-r2"),
+                ("r4", "pkg-r4"),
+                ("r6", "pkg-r6"),
+            ])
+        );
+        assert_eq!(report.fetched_repos, ["r1", "r2", "r4", "r6"]);
+        let failures: Vec<_> = report
+            .failures
+            .iter()
+            .map(|failure| (failure.repo.as_str(), failure.kind))
+            .collect();
+        assert_eq!(
+            failures,
+            [
+                ("r3", RepoFailureKind::UnknownRepository),
+                ("-r5", RepoFailureKind::InvalidName),
+            ]
+        );
+        assert_eq!(tools.invocation_count("pacman"), 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
     /// What: Strict mode stops at the first failing repository.
     ///
     /// Inputs:
@@ -1546,6 +1648,31 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    /// What: Strict mode does not even read repository names behind the first failure.
+    ///
+    /// Inputs:
+    /// - An option-like name, then one that panics when it is read.
+    ///
+    /// Output:
+    /// - `RepositoryFailed`.
+    ///
+    /// Details:
+    /// - `repos` takes any `AsRef<str>`, which may run caller code.
+    fn strict_mode_reads_names_lazily() {
+        struct Name(Option<&'static str>);
+        impl AsRef<str> for Name {
+            fn as_ref(&self) -> &str {
+                self.0.expect("read after the first failure")
+            }
+        }
+        let result = fetch_official_index_with(
+            &[Name(Some("--bad")), Name(None)],
+            &IndexFetchOptions::new().strict(true),
+        );
+        assert!(matches!(result, Err(IndexError::RepositoryFailed { .. })));
+    }
+
     #[test]
     /// What: When every repository fails, the fetch is an error, never an empty success.
     ///

@@ -651,10 +651,6 @@ impl ToolCommand {
 ///
 /// Details:
 /// - Keeps the query so that `join` can run it inline when no thread could be started.
-#[cfg_attr(
-    not(feature = "deps"),
-    allow(dead_code, reason = "only the deps feature uses it")
-)]
 pub struct Overlapped<'scope, T, F> {
     /// Running thread; `None` when it could not be started.
     handle: Option<ScopedJoinHandle<'scope, T>>,
@@ -673,10 +669,6 @@ impl<T, F: Fn() -> T> Overlapped<'_, T, F> {
     ///
     /// Details:
     /// - Runs the query on the calling thread when its thread could not be started.
-    #[cfg_attr(
-        not(feature = "deps"),
-        allow(dead_code, reason = "only the deps feature uses it")
-    )]
     pub fn join(self) -> T {
         self.handle
             .and_then(|handle| handle.join().ok())
@@ -696,10 +688,6 @@ impl<T, F: Fn() -> T> Overlapped<'_, T, F> {
 /// Details:
 /// - The caller's `tracing` subscriber and span also apply on the new thread, so logs do not
 ///   depend on whether a query was overlapped.
-#[cfg_attr(
-    not(feature = "deps"),
-    allow(dead_code, reason = "only the deps feature uses it")
-)]
 pub fn overlap<'scope, T, F>(scope: &'scope Scope<'scope, '_>, run: F) -> Overlapped<'scope, T, F>
 where
     T: Send + 'scope,
