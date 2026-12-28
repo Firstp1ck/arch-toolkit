@@ -2048,19 +2048,6 @@ mod tests {
     }
 
     #[test]
-    fn test_is_retryable_error_timeout() {
-        // Test that is_retryable_error function exists and can be called
-        // We can't easily create a timeout error without making a request
-        // So we'll test the logic with a mock approach
-        // For now, just verify the function exists and compiles
-        let result = std::panic::catch_unwind(|| {
-            // Function exists and compiles
-            true
-        });
-        assert!(result.is_ok());
-    }
-
-    #[test]
     fn test_retry_policy_clone() {
         let policy1 = RetryPolicy::default();
         let policy2 = policy1.clone();
