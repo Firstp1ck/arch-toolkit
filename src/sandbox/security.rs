@@ -7,6 +7,8 @@
 //! executable allowlist, timeout, output limit, and mockable adapter without
 //! making it a default dependency.
 
+use std::borrow::Cow;
+
 use crate::types::sandbox::{
     SandboxAnalysisLimitation, SandboxFinding, SandboxRuleId, SandboxStaticAnalysis,
 };
@@ -34,11 +36,10 @@ const MAX_EVIDENCE_CHARS: usize = 240;
 ///   returned limitations before making security decisions.
 #[must_use]
 pub fn analyze_pkgbuild_security(package_name: &str, pkgbuild_text: &str) -> SandboxStaticAnalysis {
-    let findings = pkgbuild_text
-        .lines()
-        .enumerate()
-        .flat_map(|(index, line)| analyze_line(index.saturating_add(1), line))
-        .collect();
+    let mut findings = Vec::new();
+    for (index, line) in pkgbuild_text.lines().enumerate() {
+        analyze_line(index.saturating_add(1), line, &mut findings);
+    }
 
     SandboxStaticAnalysis {
         package_name: package_name.to_string(),
@@ -52,51 +53,129 @@ pub fn analyze_pkgbuild_security(package_name: &str, pkgbuild_text: &str) -> San
 /// Inputs:
 /// - `line_number`: One-based source line number.
 /// - `line`: Raw PKGBUILD source line.
+/// - `findings`: Output vector receiving any matched findings in rule-ID order.
 ///
 /// Output:
-/// - Findings in stable rule-ID order for this source line.
+/// - Appends findings in stable rule-ID order for this source line.
 ///
 /// Details:
 /// - Comments and quoted argument content are excluded from command-position
 ///   checks; command substitution is checked separately because it can execute
 ///   inside double quotes.
-fn analyze_line(line_number: usize, line: &str) -> Vec<SandboxFinding> {
+fn analyze_line(line_number: usize, line: &str, findings: &mut Vec<SandboxFinding>) {
+    let trimmed_start = line.trim_start();
+    if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+        return;
+    }
     let code = code_without_comment(line);
-    let command_view = without_quoted_content(&code);
-    let commands = command_segments(&command_view);
-    let mut findings = Vec::new();
-
-    if contains_command_substitution(&code) {
+    if contains_command_substitution(code) {
         findings.push(finding(
             SandboxRuleId::CommandSubstitution,
             line_number,
             line,
         ));
     }
-    if commands.iter().any(|command| is_remote_download(command)) {
+
+    let command_view = without_quoted_content(code);
+    let mut has_remote_download = false;
+    let mut has_privileged = false;
+    let mut has_destructive_removal = false;
+    let mut has_dynamic_evaluation = false;
+
+    for segment in command_view.split([';', '|', '{', '}', '(', ')']) {
+        inspect_command_segment(
+            segment,
+            &mut has_remote_download,
+            &mut has_privileged,
+            &mut has_destructive_removal,
+            &mut has_dynamic_evaluation,
+        );
+    }
+
+    if has_remote_download {
         findings.push(finding(SandboxRuleId::RemoteDownload, line_number, line));
     }
-    if commands.iter().any(|command| is_privileged(command)) {
+    if has_privileged {
         findings.push(finding(SandboxRuleId::PrivilegedCommand, line_number, line));
     }
-    if commands
-        .iter()
-        .any(|command| is_destructive_removal(command))
-    {
+    if has_destructive_removal {
         findings.push(finding(
             SandboxRuleId::DestructiveRemoval,
             line_number,
             line,
         ));
     }
-    if commands
-        .iter()
-        .any(|command| is_dynamic_evaluation(command))
-    {
+    if has_dynamic_evaluation {
         findings.push(finding(SandboxRuleId::DynamicEvaluation, line_number, line));
     }
+}
 
-    findings
+/// What: Inspect one separator-delimited command segment without allocating token vectors.
+///
+/// Inputs:
+/// - `segment`: Text between shell separators or function braces.
+/// - `has_remote_download`: Flag set when `curl`, `wget`, or `git clone` appears.
+/// - `has_privileged`: Flag set when `sudo`, `doas`, or `pkexec` appears.
+/// - `has_destructive_removal`: Flag set when `rm` has an option with both `r` and `f`.
+/// - `has_dynamic_evaluation`: Flag set when `eval` or `bash`/`sh`/`dash` with `-c` appears.
+///
+/// Output:
+/// - Updates rule match flags in place.
+///
+/// Details:
+/// - Matches the exact skipping and rule logic of the prior `command_tokens` + predicate chain
+///   without allocating intermediate `Vec<&str>` collections.
+fn inspect_command_segment(
+    segment: &str,
+    has_remote_download: &mut bool,
+    has_privileged: &mut bool,
+    has_destructive_removal: &mut bool,
+    has_dynamic_evaluation: &mut bool,
+) {
+    let mut tokens = segment.split_whitespace().peekable();
+    while matches!(tokens.peek(), Some(&"if" | &"then" | &"do" | &"!")) {
+        let _ = tokens.next();
+    }
+    while tokens.peek().is_some_and(|token| token.contains('=')) {
+        let _ = tokens.next();
+    }
+    let Some(command) = tokens.next() else {
+        return;
+    };
+    if command.ends_with("()") || command == "function" {
+        return;
+    }
+
+    match command {
+        "curl" | "wget" => *has_remote_download = true,
+        "sudo" | "doas" | "pkexec" => *has_privileged = true,
+        "eval" => *has_dynamic_evaluation = true,
+        _ => {}
+    }
+
+    let mut saw_rm = command == "rm";
+    for (arg_index, token) in tokens.enumerate() {
+        if arg_index == 0 {
+            if command == "git" && token == "clone" {
+                *has_remote_download = true;
+            } else if matches!(command, "bash" | "sh" | "dash")
+                && token.starts_with('-')
+                && token.contains('c')
+            {
+                *has_dynamic_evaluation = true;
+            }
+        }
+        if saw_rm {
+            if token
+                .strip_prefix('-')
+                .is_some_and(|options| options.contains('r') && options.contains('f'))
+            {
+                *has_destructive_removal = true;
+            }
+        } else if token == "rm" {
+            saw_rm = true;
+        }
+    }
 }
 
 /// What: Construct one bounded structured finding.
@@ -149,34 +228,35 @@ fn standard_limitations() -> Vec<SandboxAnalysisLimitation> {
 /// Details:
 /// - This is a bounded lexical helper, not a complete Bash parser. It preserves
 ///   quoted `#` values so command-substitution detection has the original text.
-fn code_without_comment(line: &str) -> String {
-    let mut output = String::with_capacity(line.len());
-    let mut quote = None;
+fn code_without_comment(line: &str) -> &str {
+    if !line.as_bytes().contains(&b'#') {
+        return line;
+    }
+    let mut quote = 0_u8;
     let mut escaped = false;
 
-    for character in line.chars() {
+    // why: `#`, `'`, `"`, and `\` are single-byte ASCII and never appear inside multi-byte
+    // UTF-8 sequences, so scanning bytes yields an exact prefix slice with zero allocation.
+    for (index, &byte) in line.as_bytes().iter().enumerate() {
         if escaped {
-            output.push(character);
             escaped = false;
             continue;
         }
-        if character == '\\' && quote != Some('\'') {
-            output.push(character);
+        if byte == b'\\' && quote != b'\'' {
             escaped = true;
             continue;
         }
-        if matches!(character, '\'' | '"') && quote != Some(character) {
-            if quote.is_none() {
-                quote = Some(character);
+        if matches!(byte, b'\'' | b'"') && quote != byte {
+            if quote == 0 {
+                quote = byte;
             }
-        } else if quote == Some(character) {
-            quote = None;
-        } else if character == '#' && quote.is_none() {
-            break;
+        } else if quote == byte {
+            quote = 0;
+        } else if byte == b'#' && quote == 0 {
+            return &line[..index];
         }
-        output.push(character);
     }
-    output
+    line
 }
 
 /// What: Replace quoted argument content with spaces for command-position checks.
@@ -185,12 +265,15 @@ fn code_without_comment(line: &str) -> String {
 /// - `code`: Source with comments already removed.
 ///
 /// Output:
-/// - A same-shape command view without quoted literals.
+/// - A same-shape command view without quoted literals, borrowed when no quotes exist.
 ///
 /// Details:
 /// - This avoids flagging command names displayed in descriptions or `echo`
 ///   arguments while retaining unquoted command separators.
-fn without_quoted_content(code: &str) -> String {
+fn without_quoted_content(code: &str) -> Cow<'_, str> {
+    if !code.as_bytes().iter().any(|&b| matches!(b, b'\'' | b'"')) {
+        return Cow::Borrowed(code);
+    }
     let mut output = String::with_capacity(code.len());
     let mut quote = None;
     let mut escaped = false;
@@ -220,7 +303,7 @@ fn without_quoted_content(code: &str) -> String {
             output.push(character);
         }
     }
-    output
+    Cow::Owned(output)
 }
 
 /// What: Detect executable command-substitution syntax outside single quotes.
@@ -237,152 +320,34 @@ fn without_quoted_content(code: &str) -> String {
 ///   apostrophe inside double quotes is literal and opens no quote.
 /// - `\` escapes the next character outside single quotes.
 fn contains_command_substitution(code: &str) -> bool {
-    let mut characters = code.chars().peekable();
-    let mut quote: Option<char> = None;
+    let bytes = code.as_bytes();
+    if !bytes.iter().any(|&b| matches!(b, b'`' | b'$')) {
+        return false;
+    }
+    let mut quote = 0_u8;
     let mut escaped = false;
 
-    while let Some(character) = characters.next() {
+    for (index, &byte) in bytes.iter().enumerate() {
         if escaped {
             escaped = false;
             continue;
         }
-        let in_single_quote = quote == Some('\'');
-        if character == '\\' && !in_single_quote {
+        let in_single_quote = quote == b'\'';
+        if byte == b'\\' && !in_single_quote {
             escaped = true;
             continue;
         }
-        if matches!(character, '\'' | '"') && quote.is_none_or(|open| open == character) {
-            quote = if quote.is_some() {
-                None
-            } else {
-                Some(character)
-            };
+        if matches!(byte, b'\'' | b'"') && (quote == 0 || quote == byte) {
+            quote = if quote != 0 { 0 } else { byte };
             continue;
         }
         if !in_single_quote
-            && (character == '`' || (character == '$' && characters.peek() == Some(&'(')))
+            && (byte == b'`' || (byte == b'$' && bytes.get(index + 1) == Some(&b'(')))
         {
             return true;
         }
     }
     false
-}
-
-/// What: Extract command-position token segments from a shell-like source line.
-///
-/// Inputs:
-/// - `command_view`: Comment-free source with quoted argument content removed.
-///
-/// Output:
-/// - Command token vectors after shell separators, braces, and substitution
-///   delimiters.
-///
-/// Details:
-/// - Leading shell control words and environment assignments are skipped.
-/// - Splitting substitution delimiters lets a download command inside `$(...)`
-///   retain its command position without executing or evaluating it.
-/// - This deliberately recognizes a conservative subset sufficient for the
-///   documented rules and avoids pretending to parse all Bash grammar.
-fn command_segments(command_view: &str) -> Vec<Vec<&str>> {
-    command_view
-        .split([';', '|', '{', '}', '(', ')'])
-        .filter_map(command_tokens)
-        .collect()
-}
-
-/// What: Extract one executable command token sequence from a source segment.
-///
-/// Inputs:
-/// - `segment`: Text between shell separators or function braces.
-///
-/// Output:
-/// - Tokens starting at a likely command position, or `None` for assignments
-///   and declarations without a command.
-///
-/// Details:
-/// - Environment assignments preceding a command are skipped. The helper does
-///   not expand variables or execute any shell syntax.
-fn command_tokens(segment: &str) -> Option<Vec<&str>> {
-    let mut tokens = segment.split_whitespace().peekable();
-    while matches!(tokens.peek(), Some(&"if" | &"then" | &"do" | &"!")) {
-        let _ = tokens.next();
-    }
-    while tokens.peek().is_some_and(|token| token.contains('=')) {
-        let _ = tokens.next();
-    }
-    let command = tokens.next()?;
-    if command.ends_with("()") || command == "function" {
-        return None;
-    }
-
-    let mut output = vec![command];
-    output.extend(tokens);
-    Some(output)
-}
-
-/// What: Determine whether a command token sequence downloads remote content.
-///
-/// Inputs:
-/// - `command`: Tokens beginning at an executable command position.
-///
-/// Output:
-/// - `true` for `curl`, `wget`, or `git clone` invocation patterns.
-///
-/// Details:
-/// - The rule is a review signal and does not contact the URL or infer intent.
-fn is_remote_download(command: &[&str]) -> bool {
-    matches!(command.first(), Some(&"curl" | &"wget")) || matches!(command, ["git", "clone", ..])
-}
-
-/// What: Determine whether a command starts a privilege escalation tool.
-///
-/// Inputs:
-/// - `command`: Tokens beginning at an executable command position.
-///
-/// Output:
-/// - `true` for `sudo`, `doas`, or `pkexec`.
-///
-/// Details:
-/// - The rule is text-only and does not attempt elevation or command execution.
-fn is_privileged(command: &[&str]) -> bool {
-    matches!(command.first(), Some(&"sudo" | &"doas" | &"pkexec"))
-}
-
-/// What: Determine whether a command performs recursive forced removal.
-///
-/// Inputs:
-/// - `command`: Tokens beginning at an executable command position.
-///
-/// Output:
-/// - `true` when an `rm` invocation has an option containing both `r` and `f`.
-///
-/// Details:
-/// - This catches common `rm -rf` spellings without interpreting paths or
-///   claiming the removal targets are malicious.
-fn is_destructive_removal(command: &[&str]) -> bool {
-    let Some(position) = command.iter().position(|token| *token == "rm") else {
-        return false;
-    };
-    command[position.saturating_add(1)..]
-        .iter()
-        .filter_map(|token| token.strip_prefix('-'))
-        .any(|options| options.contains('r') && options.contains('f'))
-}
-
-/// What: Determine whether a command dynamically evaluates shell text.
-///
-/// Inputs:
-/// - `command`: Tokens beginning at an executable command position.
-///
-/// Output:
-/// - `true` for `eval` or shell-interpreter `-c` invocation patterns.
-///
-/// Details:
-/// - Dynamic evaluation obscures command text and is flagged for review without
-///   interpreting its argument.
-fn is_dynamic_evaluation(command: &[&str]) -> bool {
-    matches!(command.first(), Some(&"eval"))
-        || matches!(command, ["bash" | "sh" | "dash", option, ..] if option.starts_with('-') && option.contains('c'))
 }
 
 /// What: Retain a bounded human-readable source excerpt.
