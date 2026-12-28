@@ -145,14 +145,15 @@ pub fn save_to_disk(index: &OfficialIndex, path: &Path) -> Result<()> {
             "Saving empty index to disk"
         );
     }
-    let json = serde_json::to_string(index)?;
+    let mut json = Vec::with_capacity(index.pkgs.len().saturating_mul(68).saturating_add(16));
+    serde_json::to_writer(&mut json, index)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
             .map_err(|e| ArchToolkitError::io(parent.display().to_string(), e))?;
     }
-    write_atomically(path, json.as_bytes())?;
+    write_atomically(path, &json)?;
     tracing::debug!(
         path = %path.display(),
         package_count = index.pkgs.len(),
