@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::deps::parse::parse_dep_spec;
+use crate::deps::parse::parse_dep_spec_parts;
 #[cfg(feature = "aur")]
 use crate::error::Result;
 use crate::types::dependency::{PackageDependencies, SrcinfoData};
@@ -95,11 +95,11 @@ pub fn parse_srcinfo_deps(srcinfo: &str) -> (Vec<String>, Vec<String>, Vec<Strin
     let mut checkdepends = Vec::new();
     let mut optdepends = Vec::new();
 
-    // Use HashSet for deduplication
-    let mut seen_depends = HashSet::new();
-    let mut seen_makedepends = HashSet::new();
-    let mut seen_checkdepends = HashSet::new();
-    let mut seen_optdepends = HashSet::new();
+    // Use HashSet<&str> for deduplication without cloning keys twice.
+    let mut seen_depends: HashSet<&str> = HashSet::new();
+    let mut seen_makedepends: HashSet<&str> = HashSet::new();
+    let mut seen_checkdepends: HashSet<&str> = HashSet::new();
+    let mut seen_optdepends: HashSet<&str> = HashSet::new();
 
     for line in srcinfo.lines() {
         let line = line.trim();
@@ -110,31 +110,30 @@ pub fn parse_srcinfo_deps(srcinfo: &str) -> (Vec<String>, Vec<String>, Vec<Strin
         // .SRCINFO format: key = value (tab-indented)
         if let Some((key, value)) = line.split_once('=') {
             let key = key.trim();
-            let value = value.trim();
-
-            // Filter out virtual packages (.so files)
-            if is_virtual_library(value) {
-                continue;
-            }
-
-            // Handle architecture-specific dependencies by merging into main arrays
             let base_key = key
                 .find('_')
                 .map_or(key, |underscore_pos| &key[..underscore_pos]);
 
+            if !matches!(
+                base_key,
+                "depends" | "makedepends" | "checkdepends" | "optdepends"
+            ) {
+                continue;
+            }
+            let value = value.trim();
+            if is_virtual_library(value) {
+                continue;
+            }
+
             match base_key {
-                "depends" if seen_depends.insert(value.to_string()) => {
-                    depends.push(value.to_string());
-                }
-                "makedepends" if seen_makedepends.insert(value.to_string()) => {
+                "depends" if seen_depends.insert(value) => depends.push(value.to_string()),
+                "makedepends" if seen_makedepends.insert(value) => {
                     makedepends.push(value.to_string());
                 }
-                "checkdepends" if seen_checkdepends.insert(value.to_string()) => {
+                "checkdepends" if seen_checkdepends.insert(value) => {
                     checkdepends.push(value.to_string());
                 }
-                "optdepends" if seen_optdepends.insert(value.to_string()) => {
-                    optdepends.push(value.to_string());
-                }
+                "optdepends" if seen_optdepends.insert(value) => optdepends.push(value.to_string()),
                 _ => {}
             }
         }
@@ -174,12 +173,9 @@ pub fn parse_srcinfo_deps_for(
     if pkgname.is_empty() {
         return None;
     }
-    let (base, packages) = split_sections(srcinfo);
-    let package = packages.iter().find(|section| section.name == pkgname)?;
+    let (base, package) = split_target_section(srcinfo, pkgname)?;
     let family = |name: &str, overridable: bool| {
-        let mut values = effective_values(&base, package, name, arch, overridable);
-        values.retain(|value| !is_virtual_library(value));
-        values
+        effective_values_filtered(&base, &package, name, arch, overridable, true)
     };
     Some(PackageDependencies::new(
         family("depends", true),
@@ -189,7 +185,7 @@ pub fn parse_srcinfo_deps_for(
     ))
 }
 
-/// What: Detect a shared-library dependency entry.
+/// What: Detect a shared-library dependency entry without allocating.
 ///
 /// Inputs:
 /// - `value`: Trimmed `.SRCINFO` value.
@@ -199,10 +195,19 @@ pub fn parse_srcinfo_deps_for(
 ///
 /// Details:
 /// - The filter of the aggregate parsers since 0.3.0; the graph keeps such entries.
-#[allow(clippy::case_sensitive_file_extension_comparisons)]
+/// - No non-ASCII character lowercases to `.`, `s`, `o`, or `=`, so scanning ASCII bytes
+///   matches `to_lowercase()` identically without allocating a `String`.
 fn is_virtual_library(value: &str) -> bool {
-    let value_lower = value.to_lowercase();
-    value_lower.ends_with(".so") || value_lower.contains(".so.") || value_lower.contains(".so=")
+    let bytes = value.as_bytes();
+    if bytes.len() >= 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".so") {
+        return true;
+    }
+    bytes.windows(4).any(|w| {
+        w[0] == b'.'
+            && w[1].eq_ignore_ascii_case(&b's')
+            && w[2].eq_ignore_ascii_case(&b'o')
+            && matches!(w[3], b'.' | b'=')
+    })
 }
 
 /// What: One `.SRCINFO` section: the pkgbase header or one `pkgname` output.
@@ -290,6 +295,76 @@ fn split_sections(text: &str) -> (SrcinfoSection<'_>, Vec<SrcinfoSection<'_>>) {
     (base, packages)
 }
 
+/// What: Extract only the pkgbase header and the first matching `pkgname` section.
+///
+/// Inputs:
+/// - `text`: Raw `.SRCINFO` content.
+/// - `target_pkgname`: The `pkgname` section to collect.
+///
+/// Output:
+/// - `Some((base, target))` when `target_pkgname` appears, `None` otherwise.
+///
+/// Details:
+/// - Avoids allocating `HashMap`s and `Vec`s for unrelated split-package sections and stops
+///   scanning as soon as the first matching section ends.
+fn split_target_section<'a>(
+    text: &'a str,
+    target_pkgname: &str,
+) -> Option<(SrcinfoSection<'a>, SrcinfoSection<'a>)> {
+    let mut base = SrcinfoSection::default();
+    let mut target = SrcinfoSection::default();
+    let mut in_pkgbase = true;
+    let mut collecting_target = false;
+    let mut found_target = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((raw_key, raw_value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if key == "pkgname" {
+            if collecting_target {
+                break;
+            }
+            in_pkgbase = false;
+            let value = raw_value.trim();
+            if value == target_pkgname {
+                target.name = value;
+                collecting_target = true;
+                found_target = true;
+            }
+            continue;
+        }
+        if !in_pkgbase && !collecting_target {
+            continue;
+        }
+        let base_key = srcinfo_base_key(key);
+        let relevant = if in_pkgbase {
+            matches!(
+                base_key,
+                "depends" | "makedepends" | "checkdepends" | "optdepends"
+            )
+        } else {
+            matches!(base_key, "depends" | "optdepends")
+        };
+        if !relevant {
+            continue;
+        }
+        let section = if in_pkgbase { &mut base } else { &mut target };
+        section
+            .fields
+            .entry(key)
+            .or_default()
+            .push(raw_value.trim());
+    }
+
+    found_target.then_some((base, target))
+}
+
 /// What: Effective values of one field family for one output, per makepkg.
 ///
 /// Inputs:
@@ -299,6 +374,7 @@ fn split_sections(text: &str) -> (SrcinfoSection<'_>, Vec<SrcinfoSection<'_>>) {
 /// - `arch`: Architecture; `""` or `"any"` uses no `<family>_<arch>` keys.
 /// - `overridable`: Whether an output may override the family (false for `makedepends` and
 ///   `checkdepends`).
+/// - `filter_virtual`: When `true`, omits `.so` shared-library entries.
 ///
 /// Output:
 /// - Deduplicated values in first-seen order, without empty values.
@@ -306,7 +382,66 @@ fn split_sections(text: &str) -> (SrcinfoSection<'_>, Vec<SrcinfoSection<'_>>) {
 /// Details:
 /// - Overridable: `(P declares F ? P.F : base.F ++ base.F_A) ++ P.F_A`. Otherwise
 ///   `base.F ++ base.F_A`.
-/// - Deduplication uses a set beside the output, so it is linear in the number of values.
+/// - Deduplicates directly into the output `Vec<String>` without an intermediate slice list.
+fn effective_values_filtered(
+    base: &SrcinfoSection<'_>,
+    package: &SrcinfoSection<'_>,
+    family: &str,
+    arch: &str,
+    overridable: bool,
+    filter_virtual: bool,
+) -> Vec<String> {
+    let arch_key = (!arch.is_empty() && arch != "any").then(|| format!("{family}_{arch}"));
+    let arch_key = arch_key.as_deref();
+
+    let (first, second, third): (&[&str], &[&str], &[&str]) =
+        if overridable && package.fields.contains_key(family) {
+            (
+                package.values(family),
+                package.optional_values(arch_key),
+                &[],
+            )
+        } else if overridable {
+            (
+                base.values(family),
+                base.optional_values(arch_key),
+                package.optional_values(arch_key),
+            )
+        } else {
+            (base.values(family), base.optional_values(arch_key), &[])
+        };
+
+    let cap = first.len() + second.len() + third.len();
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(cap);
+    let mut seen: HashSet<&str> = HashSet::with_capacity(cap);
+    for &value in first.iter().chain(second).chain(third) {
+        if value.is_empty() || (filter_virtual && is_virtual_library(value)) {
+            continue;
+        }
+        if seen.insert(value) {
+            out.push(value.to_string());
+        }
+    }
+    out
+}
+
+/// What: Effective values of one field family for one output without `.so` filtering.
+///
+/// Inputs:
+/// - `base`: pkgbase section.
+/// - `package`: Selected output section.
+/// - `family`: Field name such as `depends`.
+/// - `arch`: Architecture; `""` or `"any"` uses no `<family>_<arch>` keys.
+/// - `overridable`: Whether an output may override the family.
+///
+/// Output:
+/// - Deduplicated values in first-seen order, without empty values.
+///
+/// Details:
+/// - Delegates to [`effective_values_filtered`] with `filter_virtual = false`.
 fn effective_values(
     base: &SrcinfoSection<'_>,
     package: &SrcinfoSection<'_>,
@@ -314,24 +449,7 @@ fn effective_values(
     arch: &str,
     overridable: bool,
 ) -> Vec<String> {
-    let arch_key = (!arch.is_empty() && arch != "any").then(|| format!("{family}_{arch}"));
-    let arch_key = arch_key.as_deref();
-    let mut sources: Vec<&str> = Vec::new();
-    if overridable && package.fields.contains_key(family) {
-        sources.extend_from_slice(package.values(family));
-    } else {
-        sources.extend_from_slice(base.values(family));
-        sources.extend_from_slice(base.optional_values(arch_key));
-    }
-    if overridable {
-        sources.extend_from_slice(package.optional_values(arch_key));
-    }
-    let mut seen = HashSet::new();
-    sources
-        .into_iter()
-        .filter(|value| !value.is_empty() && seen.insert(*value))
-        .map(str::to_string)
-        .collect()
+    effective_values_filtered(base, package, family, arch, overridable, false)
 }
 
 /// What: Parse conflicts from .SRCINFO content.
@@ -350,7 +468,7 @@ fn effective_values(
 #[must_use]
 pub fn parse_srcinfo_conflicts(srcinfo: &str) -> Vec<String> {
     let mut conflicts = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
 
     for line in srcinfo.lines() {
         let line = line.trim();
@@ -361,22 +479,18 @@ pub fn parse_srcinfo_conflicts(srcinfo: &str) -> Vec<String> {
         // .SRCINFO format: key = value
         if let Some((key, value)) = line.split_once('=') {
             let key = key.trim();
-            let value = value.trim();
-
-            // Handle architecture-specific conflicts
             let base_key = key
                 .find('_')
                 .map_or(key, |underscore_pos| &key[..underscore_pos]);
 
             if base_key == "conflicts" {
-                // Filter out virtual packages (.so files)
+                let value = value.trim();
                 if is_virtual_library(value) {
                     continue;
                 }
-                // Extract package name (remove version constraints if present)
-                let spec = parse_dep_spec(value);
-                if !spec.name.is_empty() && seen.insert(spec.name.clone()) {
-                    conflicts.push(spec.name);
+                let (name, _) = parse_dep_spec_parts(value);
+                if !name.is_empty() && seen.insert(name) {
+                    conflicts.push(name.to_string());
                 }
             }
         }
@@ -394,7 +508,8 @@ pub fn parse_srcinfo_conflicts(srcinfo: &str) -> Vec<String> {
 /// - Returns the key family such as `depends`.
 ///
 /// Details:
-/// - Used only by the graph header loop, which keeps its 0.3.0 key handling.
+/// - The graph header loop keeps its 0.3.0 key handling with it; the section and document
+///   parsers use it to find dependency keys.
 fn srcinfo_base_key(key: &str) -> &str {
     key.find('_').map_or(key, |position| &key[..position])
 }
@@ -489,17 +604,13 @@ pub fn parse_srcinfo(content: &str) -> SrcinfoData {
     let mut data = SrcinfoData::default();
     let mut pkgname_found = false;
 
-    // Parse dependencies and conflicts
-    let (depends, makedepends, checkdepends, optdepends) = parse_srcinfo_deps(content);
-    data.depends = depends;
-    data.makedepends = makedepends;
-    data.checkdepends = checkdepends;
-    data.optdepends = optdepends;
-    data.conflicts = parse_srcinfo_conflicts(content);
-
-    // Parse other fields
-    let mut seen_provides = HashSet::new();
-    let mut seen_replaces = HashSet::new();
+    let mut seen_depends: HashSet<&str> = HashSet::new();
+    let mut seen_makedepends: HashSet<&str> = HashSet::new();
+    let mut seen_checkdepends: HashSet<&str> = HashSet::new();
+    let mut seen_optdepends: HashSet<&str> = HashSet::new();
+    let mut seen_conflicts: HashSet<&str> = HashSet::new();
+    let mut seen_provides: HashSet<&str> = HashSet::new();
+    let mut seen_replaces: HashSet<&str> = HashSet::new();
 
     for line in content.lines() {
         let line = line.trim();
@@ -507,48 +618,70 @@ pub fn parse_srcinfo(content: &str) -> SrcinfoData {
             continue;
         }
 
-        if let Some((key, value)) = line.split_once('=') {
-            let key = key.trim();
-            let value = value.trim();
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        let base_key = srcinfo_base_key(key);
 
-            // Handle architecture-specific fields by stripping suffix
-            let base_key = key
-                .find('_')
-                .map_or(key, |underscore_pos| &key[..underscore_pos]);
-
-            match base_key {
-                "pkgbase"
-                    if data.pkgbase.is_empty() => {
-                        data.pkgbase = value.to_string();
-                    }
-                "pkgname"
-                    // For split packages, use the first pkgname found
-                    if !pkgname_found => {
-                        data.pkgname = value.to_string();
-                        pkgname_found = true;
-                    }
-                "pkgver"
-                    if data.pkgver.is_empty() => {
-                        data.pkgver = value.to_string();
-                    }
-                "pkgrel"
-                    if data.pkgrel.is_empty() => {
-                        data.pkgrel = value.to_string();
-                    }
-                "provides"
-                    if seen_provides.insert(value.to_string()) => {
-                        data.provides.push(value.to_string());
-                    }
-                "replaces"
-                    if seen_replaces.insert(value.to_string()) => {
-                        data.replaces.push(value.to_string());
-                    }
-                _ => {}
+        let (list, seen) = match base_key {
+            "depends" => (&mut data.depends, &mut seen_depends),
+            "makedepends" => (&mut data.makedepends, &mut seen_makedepends),
+            "checkdepends" => (&mut data.checkdepends, &mut seen_checkdepends),
+            "optdepends" => (&mut data.optdepends, &mut seen_optdepends),
+            "conflicts" => (&mut data.conflicts, &mut seen_conflicts),
+            "provides" => (&mut data.provides, &mut seen_provides),
+            "replaces" => (&mut data.replaces, &mut seen_replaces),
+            "pkgname" if !pkgname_found => {
+                data.pkgname = value.to_string();
+                pkgname_found = true;
+                continue;
             }
+            _ => {
+                set_first_header(&mut data, base_key, value);
+                continue;
+            }
+        };
+        let value = match base_key {
+            "provides" | "replaces" => value,
+            _ if is_virtual_library(value) => continue,
+            "conflicts" => match parse_dep_spec_parts(value).0 {
+                "" => continue,
+                name => name,
+            },
+            _ => value,
+        };
+        if seen.insert(value) {
+            list.push(value.to_string());
         }
     }
 
     data
+}
+
+/// What: Store a `pkgbase`, `pkgver` or `pkgrel` value unless one is already set.
+///
+/// Inputs:
+/// - `data`: Parsed document so far.
+/// - `base_key`: Key without its architecture suffix.
+/// - `value`: Trimmed value.
+///
+/// Output:
+/// - Updates `data`; other keys are ignored.
+///
+/// Details:
+/// - An empty first value is replaced by a later one.
+fn set_first_header(data: &mut SrcinfoData, base_key: &str, value: &str) {
+    let field = match base_key {
+        "pkgbase" => &mut data.pkgbase,
+        "pkgver" => &mut data.pkgver,
+        "pkgrel" => &mut data.pkgrel,
+        _ => return,
+    };
+    if field.is_empty() {
+        *field = value.to_string();
+    }
 }
 
 /// What: Fetch .SRCINFO content for an AUR package using async HTTP.

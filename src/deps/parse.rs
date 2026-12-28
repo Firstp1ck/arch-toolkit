@@ -52,16 +52,70 @@ const INSTALLED_SUFFIX: &str = "[installed]";
 /// ```
 #[must_use]
 pub fn parse_dep_spec(spec: &str) -> DependencySpec {
-    // Check operators in precedence order (multi-char before single-char)
-    for op in ["<=", ">=", "=", "<", ">"] {
-        if let Some(pos) = spec.find(op) {
-            return DependencySpec {
-                name: spec[..pos].trim().to_string(),
-                version_req: spec[pos..].trim().to_string(),
-            };
-        }
+    let (name, version_req) = parse_dep_spec_parts(spec);
+    DependencySpec {
+        name: name.to_string(),
+        version_req: version_req.to_string(),
     }
-    DependencySpec::new(spec.trim())
+}
+
+/// What: Split a dependency specification into borrowed `(name, version_req)` slices.
+///
+/// Inputs:
+/// - `spec`: Dependency string (e.g., `"python>=3.12"`, `"glibc"`).
+///
+/// Output:
+/// - Trimmed `(name, version_req)` pair using operator precedence `<=`, `>=`, `=`, `<`, `>`.
+///
+/// Details:
+/// - Scans the byte slice once instead of five sequential `.find()` passes while keeping
+///   the exact precedence order of [`parse_dep_spec`].
+pub(super) fn parse_dep_spec_parts(spec: &str) -> (&str, &str) {
+    let bytes = spec.as_bytes();
+    let mut greater_eq_at: Option<usize> = None;
+    let mut equal_at: Option<usize> = None;
+    let mut less_at: Option<usize> = None;
+    let mut greater_at: Option<usize> = None;
+    let len = bytes.len();
+
+    let mut i = 0;
+    while i < len {
+        match bytes[i] {
+            b'<' => {
+                if bytes.get(i + 1) == Some(&b'=') {
+                    return (spec[..i].trim(), spec[i..].trim());
+                }
+                if less_at.is_none() {
+                    less_at = Some(i);
+                }
+            }
+            b'>' => {
+                if bytes.get(i + 1) == Some(&b'=') {
+                    if greater_eq_at.is_none() {
+                        greater_eq_at = Some(i);
+                    }
+                    // why: `>=` has higher precedence than `=`, so skipping past `=` is safe.
+                    i += 1;
+                } else if greater_at.is_none() {
+                    greater_at = Some(i);
+                }
+            }
+            b'=' if equal_at.is_none() => {
+                equal_at = Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    greater_eq_at
+        .or(equal_at)
+        .or(less_at)
+        .or(greater_at)
+        .map_or_else(
+            || (spec.trim(), ""),
+            |pos| (spec[..pos].trim(), spec[pos..].trim()),
+        )
 }
 
 /// What: Check if a token is a dependency with valid pacman package-name syntax.
@@ -83,26 +137,25 @@ fn is_valid_package_token(token: &str) -> bool {
         return false;
     }
 
-    // Filter out .so files (virtual packages)
-    // Note: We already convert to lowercase, so case-sensitive comparison is safe here
-    let lower = token.to_lowercase();
-    #[allow(clippy::case_sensitive_file_extension_comparisons)]
-    {
-        if lower.ends_with(".so") || lower.contains(".so.") || lower.contains(".so=") {
-            return false;
-        }
-    }
-
-    let spec = parse_dep_spec(token);
-    if !spec.version_req.is_empty()
-        && spec
-            .version_req
-            .trim_start_matches(['<', '>', '='])
-            .is_empty()
-    {
+    // Filter out .so files (virtual packages) without allocating.
+    let bytes = token.as_bytes();
+    if bytes.len() >= 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".so") {
         return false;
     }
-    is_valid_package_name(&spec.name)
+    if bytes.windows(4).any(|w| {
+        w[0] == b'.'
+            && w[1].eq_ignore_ascii_case(&b's')
+            && w[2].eq_ignore_ascii_case(&b'o')
+            && matches!(w[3], b'.' | b'=')
+    }) {
+        return false;
+    }
+
+    let (name, version_req) = parse_dep_spec_parts(token);
+    if !version_req.is_empty() && version_req.trim_start_matches(['<', '>', '=']).is_empty() {
+        return false;
+    }
+    is_valid_package_name(name)
 }
 
 /// What: Check pacman package-name syntax.
