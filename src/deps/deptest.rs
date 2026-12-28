@@ -41,6 +41,20 @@ pub struct DepTest {
 }
 
 impl DepTest {
+    /// What: Tell whether pacman answered.
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - `false` when an invocation failed, so no spec has an answer.
+    ///
+    /// Details:
+    /// - `true` when nothing had to be asked.
+    pub const fn is_answered(&self) -> bool {
+        self.unsatisfied.is_some()
+    }
+
     /// What: Look up the answer for one spec.
     ///
     /// Inputs:

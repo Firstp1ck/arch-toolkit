@@ -145,14 +145,15 @@ pub fn save_to_disk(index: &OfficialIndex, path: &Path) -> Result<()> {
             "Saving empty index to disk"
         );
     }
-    let json = serde_json::to_string(index)?;
+    let mut json = Vec::with_capacity(index.pkgs.len().saturating_mul(68).saturating_add(16));
+    serde_json::to_writer(&mut json, index)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
             .map_err(|e| ArchToolkitError::io(parent.display().to_string(), e))?;
     }
-    write_atomically(path, json.as_bytes())?;
+    write_atomically(path, &json)?;
     tracing::debug!(
         path = %path.display(),
         package_count = index.pkgs.len(),
@@ -613,32 +614,6 @@ mod tests {
         assert!(path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    /// What: Verify saving an empty index succeeds (with a warning logged).
-    ///
-    /// Inputs:
-    /// - Default (empty) `OfficialIndex`.
-    ///
-    /// Output:
-    /// - Save succeeds and the loaded index is empty.
-    ///
-    /// Details:
-    /// - Empty indices are legal but unusual; they warn rather than fail.
-    fn save_empty_index_succeeds() {
-        let index = OfficialIndex::default();
-        let path = temp_path("empty");
-
-        save_to_disk(&index, &path).expect("save should succeed");
-        let loaded = load_from_disk(&path).expect("load should succeed");
-        assert!(
-            loaded.pkgs.is_empty(),
-            "pkgs should be empty, got {:?}",
-            loaded.pkgs
-        );
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

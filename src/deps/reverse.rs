@@ -5,20 +5,26 @@
 //! with `pacman -Qi` queries to build a complete dependency graph.
 
 use crate::cli_operands::is_option_like;
+use crate::deps::package_info::unknown_names;
 use crate::deps::query::get_installed_packages;
+use crate::deps::sync_list::{SyncList, SyncOrigin};
 use crate::error::{ArchToolkitError, Result};
-use crate::process::{HELPER_TOOL_TIMEOUT, ToolCommand};
+use crate::process::{HELPER_TOOL_TIMEOUT, Overlapped, ToolCommand, overlap};
 use crate::types::dependency::{
     Dependency, DependencySource, DependencyStatus, PackageRef, ReverseDependencyReport,
     ReverseDependencySummary,
 };
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::rc::Rc;
 
-/// Per-package `pacman -Qi` lookups an analysis makes before it loads one full `pacman -Qi`
-/// snapshot. One package costs about 17 ms, the full snapshot 0.4-0.6 s, so small analyses
-/// (removing a leaf package) stay fast and large ones pay for one snapshot (OPEN-1).
-const SNAPSHOT_AFTER_LOOKUPS: usize = 8;
+/// `pacman -Qi` calls with named packages an analysis makes before it loads one full
+/// `pacman -Qi` snapshot. One call costs about 20 ms, the full snapshot 0.4-0.6 s, so small
+/// analyses (removing a leaf package) stay fast and large ones pay for one snapshot (OPEN-1).
+const SNAPSHOT_AFTER_CALLS: usize = 8;
+
+/// Names looked up before the snapshot is loaded. A batch costs about 0.15 ms per
+/// name on top of the call, so 400 names take a fifth of the snapshot's time.
+const SNAPSHOT_AFTER_NAMES: usize = 400;
 
 /// Reverse dependency analyzer for removal operations.
 ///
@@ -61,8 +67,8 @@ impl ReverseDependencyAnalyzer {
     ///
     /// Details:
     /// - Performs breadth-first search (BFS) traversal using `pacman -Qi` metadata. The first
-    ///   8 lookups query one package each; a larger walk then loads one full `pacman -Qi`
-    ///   snapshot (per-package queries again if that fails).
+    ///   8 calls ask for one package or one level each; a larger walk then loads one full
+    ///   `pacman -Qi` snapshot (per-package queries again if that fails).
     /// - Each dependent's `source` comes from one `pacman -Sl`: `Official { repo }` for a
     ///   package in a sync database (`is_core` for `core`), `Local` for a foreign package or
     ///   when pacman cannot list the sync databases.
@@ -111,20 +117,31 @@ impl ReverseDependencyAnalyzer {
 
         let mut state = ReverseResolverState::new(packages);
 
-        for target in packages {
-            let root = target.name.trim();
-            if root.is_empty() {
-                continue;
+        let sync_list = std::thread::scope(|scope| {
+            let mut sync_list = None;
+            for target in packages {
+                let root = target.name.trim();
+                if root.is_empty() {
+                    continue;
+                }
+                // The report needs the repositories as soon as there is one dependent.
+                walk_root(&mut state, root, || {
+                    sync_list.get_or_insert_with(|| overlap(scope, SyncList::load));
+                })?;
             }
-            walk_root(&mut state, root)?;
-        }
-
-        let sync_repos = if state.aggregated.is_empty() {
-            None
-        } else {
-            load_sync_repos()
-        };
+            Ok::<_, ArchToolkitError>(sync_list.and_then(Overlapped::join))
+        })?;
         let ReverseResolverState { aggregated, .. } = state;
+        let sync_repos = sync_list.map(|list| {
+            let names: HashSet<&str> = aggregated
+                .iter()
+                .flat_map(|(name, entry)| [name.as_str(), entry.info.name.as_str()])
+                .collect();
+            list.origins(&names)
+                .into_iter()
+                .map(|(name, SyncOrigin { repo, .. })| (name.to_string(), repo))
+                .collect::<HashMap<String, String>>()
+        });
 
         let mut summary_map: HashMap<String, ReverseDependencySummary> = HashMap::new();
         for entry in aggregated.values() {
@@ -188,6 +205,7 @@ impl Default for ReverseDependencyAnalyzer {
 /// Inputs:
 /// - `state`: Shared traversal state (cache, aggregation, target names).
 /// - `root`: Trimmed, non-empty removal target name.
+/// - `on_dependents`: Called before the lookups of every level that has dependents.
 ///
 /// Output:
 /// - `Ok(())` after recording every reachable dependent in `state`; `Err` on the first
@@ -196,7 +214,12 @@ impl Default for ReverseDependencyAnalyzer {
 /// Details:
 /// - A root that is not installed is skipped with a warning.
 /// - Dependents that are not installed are skipped; they are remembered in `state.missing`.
-fn walk_root(state: &mut ReverseResolverState, root: &str) -> Result<()> {
+/// - Works level by level, so that one level's lookups can share a pacman call.
+fn walk_root(
+    state: &mut ReverseResolverState,
+    root: &str,
+    mut on_dependents: impl FnMut(),
+) -> Result<()> {
     if state.pkg_info(root)?.is_none() {
         tracing::warn!(
             "Skipping reverse dependency walk for {} (not installed)",
@@ -208,19 +231,34 @@ fn walk_root(state: &mut ReverseResolverState, root: &str) -> Result<()> {
     let mut visited: HashSet<String> = HashSet::new();
     visited.insert(root.to_string());
 
-    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-    queue.push_back((root.to_string(), 0));
+    let mut level = vec![root.to_string()];
+    let mut depth = 0;
+    while !level.is_empty() {
+        let mut parents = Vec::with_capacity(level.len());
+        for name in level {
+            if let Some(info) = state.pkg_info(&name)? {
+                parents.push((name, info));
+            }
+        }
+        if parents.iter().any(|(_, info)| !info.required_by.is_empty()) {
+            on_dependents();
+        }
+        state.prefetch(
+            parents
+                .iter()
+                .flat_map(|(_, info)| info.required_by.iter())
+                .filter(|name| !name.eq_ignore_ascii_case(root)),
+        );
 
-    while let Some((current, depth)) = queue.pop_front() {
-        let Some(info) = state.pkg_info(&current)? else {
-            continue;
-        };
+        depth += 1;
+        level = Vec::new();
+        for (parent, info) in &parents {
+            for dependent in info.required_by.iter().filter(|name| !name.is_empty()) {
+                state.update_entry(dependent, parent, root, depth)?;
 
-        for dependent in info.required_by.iter().filter(|name| !name.is_empty()) {
-            state.update_entry(dependent, &current, root, depth + 1)?;
-
-            if visited.insert(dependent.clone()) {
-                queue.push_back((dependent.clone(), depth + 1));
+                if visited.insert(dependent.clone()) {
+                    level.push(dependent.clone());
+                }
             }
         }
     }
@@ -246,8 +284,10 @@ struct ReverseResolverState {
     missing: HashSet<String>,
     /// Set of target package names for reverse dependency resolution.
     target_names: HashSet<String>,
-    /// Lookups that missed `cache` and `missing` so far.
+    /// Names looked up so far, one by one or in a batch.
     lookups: usize,
+    /// `pacman -Qi` calls with named packages so far.
+    calls: usize,
     /// Full `pacman -Qi` snapshot state.
     snapshot: Snapshot,
 }
@@ -290,7 +330,122 @@ impl ReverseResolverState {
             missing: HashSet::new(),
             target_names,
             lookups: 0,
+            calls: 0,
             snapshot: Snapshot::NotLoaded,
+        }
+    }
+
+    /// What: Look up the dependents of one level before they are recorded.
+    ///
+    /// Inputs:
+    /// - `names`: Dependents the walk is about to ask for; repeats and known names are fine.
+    ///
+    /// Output:
+    /// - Fills `cache`, `missing` or `snapshot`; names that could not be answered stay unknown.
+    ///
+    /// Details:
+    /// - Does nothing once the snapshot is loaded or has failed.
+    /// - Only saves pacman calls: [`Self::pkg_info`] asks again for every unanswered name and
+    ///   reports its error.
+    fn prefetch<'n>(&mut self, names: impl Iterator<Item = &'n String>) {
+        if !matches!(self.snapshot, Snapshot::NotLoaded) {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let unknown: Vec<&str> = names
+            .map(String::as_str)
+            .filter(|name| {
+                !name.is_empty()
+                    && !is_option_like(name)
+                    && !self.cache.contains_key(*name)
+                    && !self.missing.contains(*name)
+                    && seen.insert(*name)
+            })
+            .collect();
+        if unknown.is_empty() {
+            return;
+        }
+        self.fetch_level(&unknown);
+    }
+
+    /// What: Answer one level's lookups with a snapshot or one batched query.
+    ///
+    /// Inputs:
+    /// - `names`: Distinct names that are neither cached nor known to be missing.
+    ///
+    /// Output:
+    /// - Updates `snapshot`, `cache`, `missing`, `lookups` and `calls`.
+    ///
+    /// Details:
+    /// - Loads the snapshot when [`SNAPSHOT_AFTER_CALLS`] calls were made or these names would
+    ///   pass [`SNAPSHOT_AFTER_NAMES`]. One process answers a whole level, so all its records
+    ///   come from one database state.
+    /// - A single name is left to [`Self::pkg_info`].
+    fn fetch_level(&mut self, names: &[&str]) {
+        if self.calls >= SNAPSHOT_AFTER_CALLS || self.lookups + names.len() > SNAPSHOT_AFTER_NAMES {
+            self.load_snapshot();
+            return;
+        }
+        if names.len() < 2 {
+            return;
+        }
+        self.calls += 1;
+        let Some((found, missing)) = fetch_pkg_infos(names) else {
+            return;
+        };
+        self.lookups += found.len() + missing.len();
+        for info in found {
+            self.cache.insert(info.name.clone(), Rc::new(info));
+        }
+        self.missing.extend(missing);
+    }
+
+    /// What: Load the snapshot, once per analysis.
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - Updates `snapshot`.
+    ///
+    /// Details:
+    /// - None.
+    fn load_snapshot(&mut self) {
+        self.snapshot = load_snapshot().map_or(Snapshot::Failed, Snapshot::Loaded);
+    }
+
+    /// What: Ask pacman or the snapshot for one package.
+    ///
+    /// Inputs:
+    /// - `name`: Package that is neither cached nor known to be missing.
+    ///
+    /// Output:
+    /// - The lookup result, or `Err` when the query failed.
+    ///
+    /// Details:
+    /// - `pacman -Qi rust` answers with its provider `rustup`, the snapshot only knows exact
+    ///   names. Since 0.4.0 the ninth and every later lookup reads the snapshot, so a provider's
+    ///   record found that late is checked against it. Batches would otherwise change which
+    ///   roots count as installed.
+    fn look_up(&mut self, name: &str) -> Result<PkgInfoLookup> {
+        self.lookups += 1;
+        if matches!(self.snapshot, Snapshot::NotLoaded) {
+            if self.calls < SNAPSHOT_AFTER_CALLS {
+                self.calls += 1;
+                let lookup = fetch_pkg_info(name)?;
+                let by_provider =
+                    matches!(&lookup, PkgInfoLookup::Found(info) if info.name != name);
+                if !by_provider || self.lookups <= SNAPSHOT_AFTER_CALLS {
+                    return Ok(lookup);
+                }
+            }
+            self.load_snapshot();
+        }
+        match &self.snapshot {
+            Snapshot::Loaded(map) => Ok(map.get(name).map_or(PkgInfoLookup::NotFound, |info| {
+                PkgInfoLookup::Found(Rc::clone(info))
+            })),
+            Snapshot::NotLoaded | Snapshot::Failed => fetch_pkg_info(name),
         }
     }
 
@@ -305,7 +460,7 @@ impl ReverseResolverState {
     ///
     /// Details:
     /// - Memoizes hits and "not installed" misses across the traversal.
-    /// - The first [`SNAPSHOT_AFTER_LOOKUPS`] lookups run `pacman -Qi <name>`; the next one
+    /// - The first [`SNAPSHOT_AFTER_CALLS`] calls name their packages; the next one
     ///   loads a full `pacman -Qi` snapshot, which then answers every lookup (a name absent
     ///   from it is not installed). If the snapshot fails, lookups stay per package.
     /// - Failures are not memoized; the caller stops the analysis on the first one.
@@ -317,18 +472,7 @@ impl ReverseResolverState {
             return Ok(None);
         }
 
-        self.lookups += 1;
-        if matches!(self.snapshot, Snapshot::NotLoaded) && self.lookups > SNAPSHOT_AFTER_LOOKUPS {
-            self.snapshot = load_snapshot().map_or(Snapshot::Failed, Snapshot::Loaded);
-        }
-        let lookup = match &self.snapshot {
-            Snapshot::Loaded(map) => map.get(name).map_or(PkgInfoLookup::NotFound, |info| {
-                PkgInfoLookup::Found(Rc::clone(info))
-            }),
-            Snapshot::NotLoaded | Snapshot::Failed => fetch_pkg_info(name)?,
-        };
-
-        match lookup {
+        match self.look_up(name)? {
             PkgInfoLookup::Found(info) => {
                 self.cache.insert(name.to_string(), Rc::clone(&info));
                 Ok(Some(info))
@@ -765,7 +909,40 @@ fn parse_pkg_info_records(text: &str) -> Vec<PkgInfo> {
     records
 }
 
-/// What: Load every installed package with one full `pacman -Qi`.
+/// What: Query several installed packages with one `pacman -Qi`.
+///
+/// Inputs:
+/// - `names`: Distinct names, none starting with `-`.
+///
+/// Output:
+/// - Records of the asked names and the names that are not installed, or `None` when pacman
+///   failed in any other way.
+///
+/// Details:
+/// - A provider's record (`pacman -Qi rust` prints `rustup`) belongs to no asked name and is
+///   dropped, so that name is in neither list.
+fn fetch_pkg_infos(names: &[&str]) -> Option<(Vec<PkgInfo>, Vec<String>)> {
+    tracing::debug!("Running: pacman -Qi ({} packages)", names.len());
+    let output = ToolCommand::pacman()
+        .args(["-Qi"])
+        .operands(names)
+        .run()
+        .ok()?;
+    let missing = if output.status.success() {
+        HashSet::new()
+    } else {
+        unknown_names(&output, names)?
+    };
+    let asked: HashSet<&str> = names.iter().copied().collect();
+    let mut found = parse_pkg_info_records(&String::from_utf8_lossy(&output.stdout));
+    found.retain(|info| asked.contains(info.name.as_str()));
+    Some((
+        found,
+        missing.into_iter().map(ToString::to_string).collect(),
+    ))
+}
+
+/// What: Load every installed package for the rest of the analysis.
 ///
 /// Inputs:
 /// - None.
@@ -774,6 +951,7 @@ fn parse_pkg_info_records(text: &str) -> Vec<PkgInfo> {
 /// - `Some(map)` by package name, or `None` when pacman failed, timed out or was missing.
 ///
 /// Details:
+/// - One process, so that all records and their `Required By` come from one database state.
 /// - Uses the helper deadline (30 s) because the output covers the whole local database.
 /// - Failure is logged at `warn!`; the caller falls back to per-package queries.
 fn load_snapshot() -> Option<HashMap<String, Rc<PkgInfo>>> {
@@ -804,47 +982,6 @@ fn load_snapshot() -> Option<HashMap<String, Rc<PkgInfo>>> {
         "full pacman -Qi snapshot failed ({failure}); falling back to per-package queries"
     );
     None
-}
-
-/// What: Map package names to the sync repository pacman would install them from.
-///
-/// Inputs:
-/// - None.
-///
-/// Output:
-/// - `Some(name -> repo)` from `pacman -Sl`, or `None` when pacman cannot answer.
-///
-/// Details:
-/// - pacman lists repositories in pacman.conf order, so the first repository per name wins.
-/// - An installed package absent from the map is foreign (AUR or local).
-fn load_sync_repos() -> Option<HashMap<String, String>> {
-    tracing::debug!("Running: pacman -Sl");
-    let output = match ToolCommand::pacman().args(["-Sl"]).run() {
-        Ok(output) if output.status.success() => output,
-        Ok(output) => {
-            tracing::debug!(
-                "pacman -Sl failed ({:?}): {}; reverse dependents keep source Local",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-            return None;
-        }
-        Err(e) => {
-            tracing::debug!("pacman -Sl could not run: {e}; reverse dependents keep source Local");
-            return None;
-        }
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut repos = HashMap::new();
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        if let (Some(repo), Some(name)) = (fields.next(), fields.next()) {
-            repos
-                .entry(name.to_string())
-                .or_insert_with(|| repo.to_string());
-        }
-    }
-    Some(repos)
 }
 
 /// What: Parse pacman key-value output into a searchable map.
@@ -909,6 +1046,24 @@ fn split_ws_or_none(field: Option<&String>) -> Vec<String> {
     })
 }
 
+/// What: Query the installed names and one package's record at the same time.
+///
+/// Inputs:
+/// - `name`: Package name.
+///
+/// Output:
+/// - Results of [`get_installed_packages`] and [`fetch_pkg_info`].
+///
+/// Details:
+/// - None.
+fn installed_and_info(name: &str) -> (Result<HashSet<String>>, Result<PkgInfoLookup>) {
+    std::thread::scope(|scope| {
+        let installed = overlap(scope, get_installed_packages);
+        let info = fetch_pkg_info(name);
+        (installed.join(), info)
+    })
+}
+
 /// What: Check if a package has any installed packages in its "Required By" field.
 ///
 /// Inputs:
@@ -934,12 +1089,13 @@ fn split_ws_or_none(field: Option<&String>) -> Vec<String> {
 /// ```
 #[must_use]
 pub fn has_installed_required_by(name: &str) -> bool {
-    let Ok(installed) = get_installed_packages() else {
+    let (installed, info) = installed_and_info(name);
+    let Ok(installed) = installed else {
         tracing::debug!("Failed to get installed packages for has_installed_required_by");
         return false;
     };
 
-    match fetch_pkg_info(name) {
+    match info {
         Ok(PkgInfoLookup::Found(info)) => info
             .required_by
             .iter()
@@ -976,12 +1132,13 @@ pub fn has_installed_required_by(name: &str) -> bool {
 /// ```
 #[must_use]
 pub fn get_installed_required_by(name: &str) -> Vec<String> {
-    let Ok(installed) = get_installed_packages() else {
+    let (installed, info) = installed_and_info(name);
+    let Ok(installed) = installed else {
         tracing::debug!("Failed to get installed packages for get_installed_required_by");
         return Vec::new();
     };
 
-    match fetch_pkg_info(name) {
+    match info {
         Ok(PkgInfoLookup::Found(info)) => info
             .required_by
             .iter()
@@ -1937,6 +2094,164 @@ mod snapshot_tests {
             .expect("analyze");
         for name in ["vim", "bash"] {
             assert_eq!(origin(&report, name), (DependencySource::Local, false));
+        }
+    }
+
+    /// Number of `pacman -Qi` calls with any number of operands.
+    fn all_qi_calls(tools: &FakeTools) -> usize {
+        tools
+            .invocations("pacman")
+            .iter()
+            .filter(|args| args.first().is_some_and(|arg| arg == "-Qi"))
+            .count()
+    }
+
+    /// What: A level is read by one pacman process: a batch, or the full list when very wide.
+    ///
+    /// Inputs:
+    /// - Fake pacman modelling `root` with 399 or 400 dependents; `d009` is missing from `-Qq`.
+    ///
+    /// Output:
+    /// - Every dependent, `d009` included; one more `-Qi` call after the one for `root`.
+    ///
+    /// Details:
+    /// - `(1, 0)` and `(1, 1)` count single-name and full `-Qi` calls.
+    #[test]
+    fn level_is_read_by_one_process() {
+        for (width, single_and_full) in [(399, (1, 0)), (400, (1, 1))] {
+            let tools = FakeTools::new();
+            tools.script(
+                "pacman",
+                &r#"names=$(printf 'd%03d ' {1..WIDTH})
+case "$1" in
+  -Qq) printf '%s\n' root ${names/d009/}; exit 0 ;;
+  -Sl) for n in $names; do echo "extra $n 1-1 [installed]"; done; exit 0 ;;
+  -Qi) shift; [[ $# -gt 0 ]] && shift; [[ $# -eq 0 ]] && set -- root $names
+    for n in "$@"; do
+      [[ $n == root ]] && by=$names || by=None
+      printf 'Name : %s\nVersion : 1-1\nRequired By : %s\nInstall Reason : Explicitly installed\n\n' "$n" "$by"
+    done; exit 0 ;;
+esac
+exit 1"#
+                    .replace("WIDTH", &width.to_string()),
+            );
+            let _path = tools.isolate_path();
+            let report = ReverseDependencyAnalyzer::new()
+                .analyze(&[target("root")])
+                .expect("analyze");
+            assert_eq!(report.dependents.len(), width);
+            assert_eq!(qi_counts(&tools), single_and_full);
+            assert_eq!(all_qi_calls(&tools), 2);
+        }
+    }
+
+    /// What: Batches do not change whether a root resolves through its provider.
+    ///
+    /// Inputs:
+    /// - Roots `root` and `rust`; only `rustup`, needed by `tail`, is installed for `rust`;
+    ///   `root` has 6 to 10 dependents.
+    ///
+    /// Output:
+    /// - `tail` is reported while `rust` is at most the eighth lookup.
+    ///
+    /// Details:
+    /// - Pins the 0.4.0 result, where the ninth lookup was read from the snapshot.
+    #[test]
+    fn provider_root_result_does_not_depend_on_batches() {
+        for (width, tail_reported) in [(6, true), (7, false), (8, false), (10, false)] {
+            let tools = FakeTools::new();
+            tools.script(
+                "pacman",
+                &r#"names=$(printf 'd%02d ' {1..WIDTH})
+case "$1" in
+  -Qq) printf '%s\n' root rustup tail $names; exit 0 ;;
+  -Qi) shift; [[ $# -gt 0 ]] && shift; [[ $# -eq 0 ]] && set -- root rustup tail $names
+    for n in "$@"; do
+      by=None
+      [[ $n == root ]] && by=$names
+      [[ $n == rust || $n == rustup ]] && n=rustup by=tail
+      printf 'Name : %s\nVersion : 1-1\nRequired By : %s\nInstall Reason : Explicitly installed\n\n' "$n" "$by"
+    done; exit 0 ;;
+esac
+exit 1"#
+                    .replace("WIDTH", &width.to_string()),
+            );
+            let _path = tools.isolate_path();
+            let report = ReverseDependencyAnalyzer::new()
+                .analyze(&[target("root"), target("rust")])
+                .expect("analyze");
+            let reported = report.dependents.iter().any(|dep| dep.name == "tail");
+            assert_eq!(reported, tail_reported, "{width} dependents");
+        }
+    }
+
+    /// What: After a failed snapshot every package is asked for on its own.
+    ///
+    /// Inputs:
+    /// - A chain `p0` to `p8`, then a level with `a`, `b` and `c`; the full `-Qi` fails.
+    ///
+    /// Output:
+    /// - 11 dependents; 12 single-name calls, one full call, no batch.
+    ///
+    /// Details:
+    /// - None.
+    #[test]
+    fn failed_snapshot_stops_batches() {
+        let tools = FakeTools::new();
+        tools.script(
+            "pacman",
+            r#"[[ $1 == -Qi && $# -eq 3 ]] || exit 1
+case "$3" in
+  p8) by='a b c' ;;
+  p*) by=p$(( ${3#p} + 1 )) ;;
+  *) by=None ;;
+esac
+printf 'Name : %s\nVersion : 1-1\nRequired By : %s\nInstall Reason : Explicitly installed\n' "$3" "$by""#,
+        );
+        let _path = tools.isolate_path();
+        let report = ReverseDependencyAnalyzer::new()
+            .analyze(&[target("p0")])
+            .expect("analyze");
+        assert_eq!(report.dependents.len(), 11);
+        assert_eq!(qi_counts(&tools), (12, 1));
+        assert_eq!(all_qi_calls(&tools), 13);
+    }
+
+    /// What: A small level is asked for with one call, and a failed batch per package.
+    ///
+    /// Inputs:
+    /// - `root` with dependents `a` and `b`; the batch answers, or fails.
+    ///
+    /// Output:
+    /// - The same two dependents; 2 `-Qi` calls with the batch, 4 without.
+    ///
+    /// Details:
+    /// - None.
+    #[test]
+    fn small_level_is_batched_with_fallback() {
+        let both = record("a", "None") + "\n" + &record("b", "None");
+        for (batch, calls) in [
+            (FakeReply::ok(&both), 2),
+            (FakeReply::fail(1, "error: simulated\n"), 4),
+        ] {
+            let tools = FakeTools::new();
+            tools.canned(
+                "pacman",
+                &[
+                    ("-Qi root", FakeReply::ok(&record("root", "a b"))),
+                    ("-Qi a b", batch),
+                    ("-Qi a", FakeReply::ok(&record("a", "None"))),
+                    ("-Qi b", FakeReply::ok(&record("b", "None"))),
+                ],
+                &FakeReply::fail(1, "error: unexpected call\n"),
+            );
+            let _path = tools.isolate_path();
+            let report = ReverseDependencyAnalyzer::new()
+                .analyze(&[target("root")])
+                .expect("analyze");
+            let names: Vec<&str> = report.dependents.iter().map(|d| d.name.as_str()).collect();
+            assert_eq!(names, ["a", "b"]);
+            assert_eq!(all_qi_calls(&tools), calls);
         }
     }
 }

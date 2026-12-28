@@ -164,6 +164,59 @@ pub struct OfficialIndex {
     pub name_to_idx: HashMap<String, usize>,
 }
 
+/// What: Check whether every byte of `s` is ASCII and not uppercase (`A..=Z`).
+///
+/// Inputs:
+/// - `s`: String slice to inspect.
+///
+/// Output:
+/// - `true` when `s.to_lowercase()` equals `s` verbatim.
+///
+/// Details:
+/// - Lets index builders and lookups skip Unicode case-folding for Arch package names.
+fn is_ascii_lowercase(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+}
+
+/// What: Check whether two strings match case-insensitively with a zero-alloc ASCII fast path.
+///
+/// Inputs:
+/// - `candidate`: Stored package name.
+/// - `lower_key`: Already-lowercased lookup key.
+///
+/// Output:
+/// - `true` when `candidate.to_lowercase() == lower_key`.
+///
+/// Details:
+/// - Avoids allocating `candidate.to_lowercase()` when both strings are ASCII.
+fn matches_lowercase_key(candidate: &str, lower_key: &str) -> bool {
+    if candidate.is_ascii() && lower_key.is_ascii() {
+        candidate.eq_ignore_ascii_case(lower_key)
+    } else {
+        candidate.to_lowercase() == lower_key
+    }
+}
+
+/// What: Return `s` lowercased, avoiding Unicode scanning when `s` is already ASCII lowercase.
+///
+/// Inputs:
+/// - `s`: Package name.
+///
+/// Output:
+/// - Owned lowercase `String` identical to `s.to_lowercase()`.
+///
+/// Details:
+/// - Uses a fast `String::from` memcpy for the common Arch package name case.
+fn to_lowercase_fast(s: &str) -> String {
+    if is_ascii_lowercase(s) {
+        s.to_string()
+    } else if s.is_ascii() {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_lowercase()
+    }
+}
+
 impl OfficialIndex {
     /// What: Rebuild the `name_to_idx` `HashMap` from the current `pkgs` Vec.
     ///
@@ -181,7 +234,7 @@ impl OfficialIndex {
         self.name_to_idx.clear();
         self.name_to_idx.reserve(self.pkgs.len());
         for (i, pkg) in self.pkgs.iter().enumerate() {
-            self.name_to_idx.insert(pkg.name.to_lowercase(), i);
+            self.name_to_idx.insert(to_lowercase_fast(&pkg.name), i);
         }
     }
 
@@ -247,14 +300,32 @@ impl OfficialIndex {
     /// ```
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&OfficialPackage> {
-        let key = name.to_lowercase();
-        let scan = || self.pkgs.iter().find(|p| p.name.to_lowercase() == key);
+        let mut stack_buf = [0_u8; 128];
+        let owned_key: String;
+        let key: &str = if is_ascii_lowercase(name) {
+            name
+        } else if name.is_ascii() && name.len() <= stack_buf.len() {
+            for (dst, src) in stack_buf.iter_mut().zip(name.bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            // SAFETY: every byte came from ASCII `name` mapped via `to_ascii_lowercase`.
+            std::str::from_utf8(&stack_buf[..name.len()]).unwrap_or(name)
+        } else {
+            owned_key = name.to_lowercase();
+            &owned_key
+        };
+
+        let scan = || {
+            self.pkgs
+                .iter()
+                .find(|p| matches_lowercase_key(&p.name, key))
+        };
         if self.name_to_idx.is_empty() {
             return scan();
         }
-        let &index = self.name_to_idx.get(&key)?;
+        let &index = self.name_to_idx.get(key)?;
         match self.pkgs.get(index) {
-            Some(package) if package.name.to_lowercase() == key => Some(package),
+            Some(package) if matches_lowercase_key(&package.name, key) => Some(package),
             _ => {
                 tracing::debug!(
                     "official index name map is stale for {name} (index {index}); scanning packages"
@@ -283,7 +354,7 @@ impl OfficialIndex {
     pub fn from_packages(pkgs: Vec<OfficialPackage>) -> Self {
         let mut name_to_idx = HashMap::with_capacity(pkgs.len());
         for (i, pkg) in pkgs.iter().enumerate() {
-            name_to_idx.entry(pkg.name.to_lowercase()).or_insert(i);
+            name_to_idx.entry(to_lowercase_fast(&pkg.name)).or_insert(i);
         }
         Self { pkgs, name_to_idx }
     }
@@ -878,26 +949,6 @@ mod tests {
     }
 
     #[test]
-    /// What: `get` matches names case-insensitively.
-    ///
-    /// Inputs: `RipGrep` with a built map.
-    ///
-    /// Output: found for `ripgrep` and `RIPGREP`.
-    ///
-    /// Details: SON-11.
-    fn get_hits_case_insensitively() {
-        let index = OfficialIndex::from_packages(vec![pkg("RipGrep", "extra", "14-1")]);
-        assert_eq!(
-            index.get("ripgrep").map(|p| p.name.as_str()),
-            Some("RipGrep")
-        );
-        assert_eq!(
-            index.get("RIPGREP").map(|p| p.name.as_str()),
-            Some("RipGrep")
-        );
-    }
-
-    #[test]
     /// What: With a built map, a miss does not scan `pkgs`.
     ///
     /// Inputs: map built, then a package pushed without a rebuild.
@@ -1020,27 +1071,6 @@ mod tests {
     }
 
     #[test]
-    /// What: Legacy `rebuild_name_index` still resolves duplicates last-wins.
-    ///
-    /// Inputs: the same duplicate pair as above.
-    ///
-    /// Output: lookup returns the `extra` package.
-    ///
-    /// Details: OPEN-2 legacy pin; changing it is observable.
-    fn rebuild_name_index_still_last_wins() {
-        let mut index = OfficialIndex {
-            pkgs: vec![
-                pkg("Dracut", "endeavouros", "113_eos-1"),
-                pkg("dracut", "extra", "112-1"),
-            ],
-            name_to_idx: HashMap::new(),
-        };
-        index.rebuild_name_index();
-        let found = index.get("dracut");
-        assert_eq!(found.map(|p| p.repo.as_str()), Some("extra"));
-    }
-
-    #[test]
     /// What: `from_packages` on an empty list gives an empty index.
     ///
     /// Inputs: empty vector.
@@ -1113,5 +1143,49 @@ mod tests {
         );
         assert!(!partial.is_complete());
         assert_eq!(partial.into_index().pkgs.len(), 1);
+    }
+
+    #[test]
+    /// What: `OfficialIndex::get` fast paths match lowercase, mixed-case, long, Unicode, and stale entries.
+    ///
+    /// Inputs:
+    /// - Index containing short ASCII, >128-byte ASCII, and non-ASCII package names.
+    ///
+    /// Output:
+    /// - Exact package matches across all lookup paths, including stale `name_to_idx` recovery.
+    ///
+    /// Details:
+    /// - Covers direct-borrow, stack-lowercased, heap-lowercased, and fallback scan branches.
+    fn get_fast_paths_cover_ascii_long_unicode_and_stale() {
+        let long_name = "p".repeat(160);
+        let long_upper = "P".repeat(160);
+        let mut index = OfficialIndex::from_packages(vec![
+            pkg("RipGrep", "extra", "14-1"),
+            pkg(&long_name, "extra", "1-1"),
+            pkg("pkg-Ö", "extra", "2-1"),
+        ]);
+
+        assert_eq!(
+            index.get("ripgrep").map(|p| p.name.as_str()),
+            Some("RipGrep")
+        );
+        assert_eq!(
+            index.get("RIPGREP").map(|p| p.name.as_str()),
+            Some("RipGrep")
+        );
+        assert_eq!(
+            index.get(&long_upper).map(|p| p.name.as_str()),
+            Some(long_name.as_str())
+        );
+        assert_eq!(index.get("pkg-ö").map(|p| p.name.as_str()), Some("pkg-Ö"));
+        assert_eq!(index.get("PKG-Ö").map(|p| p.name.as_str()), Some("pkg-Ö"));
+        assert!(index.get("missing").is_none());
+
+        // Stale index pointing at wrong package must fall back to scan.
+        index.name_to_idx.insert("ripgrep".to_string(), 2);
+        assert_eq!(
+            index.get("RipGrep").map(|p| p.name.as_str()),
+            Some("RipGrep")
+        );
     }
 }

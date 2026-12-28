@@ -20,7 +20,7 @@
 use std::io::{self, Read};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, Scope, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
@@ -50,11 +50,14 @@ pub const MAX_STDERR_BYTES: usize = 1024 * 1024;
 /// process group closes every pipe end it held; only an escaped descendant exceeds this.
 const READER_GRACE: Duration = Duration::from_millis(200);
 
-/// Size of one pipe read.
-const READ_CHUNK_BYTES: usize = 64 * 1024;
+/// Size of one pipe read, on the stack of each reader thread.
+const READ_CHUNK_BYTES: usize = 16 * 1024;
 
 /// First and maximum sleep while polling for the exit of a child that closed its pipes.
 const POLL_START: Duration = Duration::from_millis(1);
+/// When one extra check happens before the first poll: pacman usually exits right after closing
+/// its pipes. All later checks stay at the same times.
+const POLL_EARLY: Duration = Duration::from_micros(50);
 /// Upper bound of the doubling poll interval.
 const POLL_MAX: Duration = Duration::from_millis(20);
 
@@ -638,6 +641,69 @@ impl ToolCommand {
     }
 }
 
+/// What: A read-only tool query running on its own thread, see [`overlap`].
+///
+/// Inputs:
+/// - Built by [`overlap`].
+///
+/// Output:
+/// - [`Overlapped::join`] returns the query's result.
+///
+/// Details:
+/// - Keeps the query so that `join` can run it inline when no thread could be started.
+pub struct Overlapped<'scope, T, F> {
+    /// Running thread; `None` when it could not be started.
+    handle: Option<ScopedJoinHandle<'scope, T>>,
+    /// The query itself.
+    run: F,
+}
+
+impl<T, F: Fn() -> T> Overlapped<'_, T, F> {
+    /// What: Wait for the query.
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - The query's result.
+    ///
+    /// Details:
+    /// - Runs the query on the calling thread when its thread could not be started.
+    pub fn join(self) -> T {
+        self.handle
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_else(self.run)
+    }
+}
+
+/// What: Start an independent read-only tool query while the caller runs another one.
+///
+/// Inputs:
+/// - `scope`: Thread scope that bounds the query's lifetime.
+/// - `run`: Query to run; every tool call in it keeps its own deadline.
+///
+/// Output:
+/// - [`Overlapped`] to join.
+///
+/// Details:
+/// - The caller's `tracing` subscriber and span also apply on the new thread, so logs do not
+///   depend on whether a query was overlapped.
+pub fn overlap<'scope, T, F>(scope: &'scope Scope<'scope, '_>, run: F) -> Overlapped<'scope, T, F>
+where
+    T: Send + 'scope,
+    F: Fn() -> T + Copy + Send + 'scope,
+{
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let span = tracing::Span::current();
+    let handle = std::thread::Builder::new()
+        .name("atk-query".to_string())
+        .spawn_scoped(scope, move || {
+            tracing::dispatcher::with_default(&dispatch, || span.in_scope(run))
+        })
+        .ok();
+    Overlapped { handle, run }
+}
+
 /// What: Start a thread draining one pipe into a capped buffer.
 ///
 /// Inputs:
@@ -683,7 +749,7 @@ fn spawn_reader<R: Read + Send + 'static>(
 /// - `Interrupted` reads are retried.
 fn drain_capped<R: Read>(mut pipe: R, stream: Stream, cap: usize) -> ReaderDone {
     let mut bytes = Vec::new();
-    let mut chunk = vec![0_u8; READ_CHUNK_BYTES];
+    let mut chunk = [0_u8; READ_CHUNK_BYTES];
     loop {
         match pipe.read(&mut chunk) {
             Ok(0) => break,
@@ -765,7 +831,12 @@ fn await_completion(child: &mut Child, readers: &mut Readers, deadline: Instant)
 /// Details:
 /// - The common case (the tool exited when it closed its pipes) returns on the first try.
 fn poll_exit(child: &mut Child, deadline: Instant) -> Completion {
-    let mut sleep = POLL_START;
+    let doubling = std::iter::successors(Some(POLL_START * 2), |pause| {
+        Some((*pause * 2).min(POLL_MAX))
+    });
+    let mut pauses = [POLL_EARLY, POLL_START.saturating_sub(POLL_EARLY)]
+        .into_iter()
+        .chain(doubling);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Completion::Exited(status),
@@ -776,8 +847,7 @@ fn poll_exit(child: &mut Child, deadline: Instant) -> Completion {
         if remaining.is_zero() {
             return Completion::TimedOut;
         }
-        std::thread::sleep(sleep.min(remaining));
-        sleep = (sleep * 2).min(POLL_MAX);
+        std::thread::sleep(pauses.next().unwrap_or(POLL_MAX).min(remaining));
     }
 }
 

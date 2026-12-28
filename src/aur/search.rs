@@ -503,77 +503,49 @@ mod tests {
         assert_eq!(packages.len(), 0);
     }
 
-    #[test]
-    fn test_search_parses_valid_response() {
-        let json = json!({
-            "results": [
-                {
-                    "Name": "yay",
-                    "Version": "12.3.4",
-                    "Description": "AUR helper",
-                    "Popularity": 3.0,
-                    "OutOfDate": null,
-                    "Maintainer": "someuser"
+    #[tokio::test]
+    /// What: Every field of a search row reaches the returned package.
+    ///
+    /// Inputs:
+    /// - A maintained row, an orphaned and flagged row, and a row without a name.
+    ///
+    /// Output:
+    /// - The two named packages with all their values.
+    ///
+    /// Details:
+    /// - Goes through the real request path against a local server.
+    async fn search_maps_every_field() {
+        let body = json!({"results": [
+            {"Name": "yay", "Version": "12.3.4", "Description": "AUR helper",
+             "Popularity": 3.0, "OutOfDate": null, "Maintainer": "someuser"},
+            {"Name": "paru", "Version": "1.2.3", "Description": "Another AUR helper",
+             "Popularity": 2.5, "OutOfDate": 1_234_567_890, "Maintainer": ""},
+            {"Version": "1"}
+        ]});
+        let packages = search_with_body(&body.to_string()).await.expect("search");
+        assert_eq!(
+            packages,
+            [
+                AurPackage {
+                    name: "yay".to_string(),
+                    version: "12.3.4".to_string(),
+                    description: "AUR helper".to_string(),
+                    popularity: Some(3.0),
+                    out_of_date: None,
+                    orphaned: false,
+                    maintainer: Some("someuser".to_string()),
                 },
-                {
-                    "Name": "paru",
-                    "Version": "1.2.3",
-                    "Description": "Another AUR helper",
-                    "Popularity": 2.5,
-                    "OutOfDate": 1_234_567_890,
-                    "Maintainer": ""
-                }
+                AurPackage {
+                    name: "paru".to_string(),
+                    version: "1.2.3".to_string(),
+                    description: "Another AUR helper".to_string(),
+                    popularity: Some(2.5),
+                    out_of_date: Some(1_234_567_890),
+                    orphaned: true,
+                    maintainer: None,
+                },
             ]
-        });
-
-        let results = json
-            .get("results")
-            .and_then(Value::as_array)
-            .expect("test JSON should have results array");
-        let mut packages = Vec::new();
-
-        for pkg in results {
-            let name = s(pkg, "Name");
-            if name.is_empty() {
-                continue;
-            }
-
-            let version = s(pkg, "Version");
-            let description = s(pkg, "Description");
-            let popularity = pkg.get("Popularity").and_then(Value::as_f64);
-
-            let out_of_date = pkg
-                .get("OutOfDate")
-                .and_then(Value::as_i64)
-                .and_then(|ts| u64::try_from(ts).ok())
-                .filter(|&ts| ts > 0);
-
-            let maintainer_str = s(pkg, "Maintainer");
-            let maintainer = if maintainer_str.is_empty() {
-                None
-            } else {
-                Some(maintainer_str)
-            };
-            let orphaned = maintainer.is_none();
-
-            packages.push(AurPackage {
-                name,
-                version,
-                description,
-                popularity,
-                out_of_date,
-                orphaned,
-                maintainer,
-            });
-        }
-
-        assert_eq!(packages.len(), 2);
-        assert_eq!(packages[0].name, "yay");
-        assert_eq!(packages[0].version, "12.3.4");
-        assert!(!packages[0].orphaned);
-        assert_eq!(packages[1].name, "paru");
-        assert!(packages[1].orphaned);
-        assert_eq!(packages[1].out_of_date, Some(1_234_567_890));
+        );
     }
 
     /// Empty but valid AUR RPC search reply.

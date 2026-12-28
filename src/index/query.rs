@@ -41,62 +41,62 @@ pub fn search_official(index: &OfficialIndex, query: &str, fuzzy: bool) -> Vec<I
 
     let mut results = Vec::new();
 
-    // Create fuzzy matcher if fuzzy matching is requested and available
-    #[cfg(feature = "fuzzy-search")]
-    let fuzzy_matcher = if fuzzy {
-        Some(fuzzy_matcher::skim::SkimMatcherV2::default())
-    } else {
-        None
-    };
-
     // If fuzzy-search feature is not available, always use substring matching
     // (fuzzy parameter is part of API but ignored when feature disabled)
     #[cfg(not(feature = "fuzzy-search"))]
-    let _ = fuzzy; // Acknowledge parameter exists but not used without feature
-    #[cfg(not(feature = "fuzzy-search"))]
-    let use_fuzzy = false;
+    let _ = fuzzy;
+
     #[cfg(feature = "fuzzy-search")]
-    let use_fuzzy = fuzzy;
-
-    // why: lowercasing the query once instead of per package; only substring matching reads it.
-    let query_lower = ql.to_lowercase();
-    for pkg in &index.pkgs {
-        let match_score = if use_fuzzy {
-            #[cfg(feature = "fuzzy-search")]
-            {
-                fuzzy_matcher.as_ref().and_then(|m| {
-                    use fuzzy_matcher::FuzzyMatcher;
-                    m.fuzzy_match(&pkg.name, ql)
-                })
-            }
-            #[cfg(not(feature = "fuzzy-search"))]
-            {
-                None
-            }
+    if fuzzy {
+        use fuzzy_matcher::FuzzyMatcher;
+        let fuzzy_matcher = fuzzy_matcher::skim::SkimMatcherV2::default();
+        let query_ascii = ql.is_ascii();
+        let query_lower_ascii = if query_ascii {
+            ql.to_ascii_lowercase()
         } else {
-            // Case-insensitive substring matching
-            let name_lower = pkg.name.to_lowercase();
-            if name_lower.contains(&query_lower) {
-                Some(0) // Use 0 as placeholder score for substring matches
-            } else {
-                None
-            }
+            String::new()
         };
-
-        if let Some(score) = match_score {
-            results.push(IndexQueryResult {
-                package: pkg.clone(),
-                fuzzy_score: if use_fuzzy { Some(score) } else { None },
-            });
+        let query_bytes = query_lower_ascii.as_bytes();
+        for pkg in &index.pkgs {
+            if query_ascii
+                && pkg.name.is_ascii()
+                && !is_ascii_subsequence_ci(pkg.name.as_bytes(), query_bytes)
+            {
+                continue;
+            }
+            if let Some(score) = fuzzy_matcher.fuzzy_match(&pkg.name, ql) {
+                results.push(IndexQueryResult {
+                    package: pkg.clone(),
+                    fuzzy_score: Some(score),
+                });
+            }
         }
-    }
-
-    if use_fuzzy {
         results.sort_by(|a, b| {
             b.fuzzy_score
                 .cmp(&a.fuzzy_score)
                 .then_with(|| a.package.name.cmp(&b.package.name))
         });
+        return results;
+    }
+
+    // why: lowercasing the query once instead of per package; ASCII packages avoid allocation.
+    let query_lower = ql.to_lowercase();
+    // why: the ASCII scan compares the whole query at each position, so long queries use the
+    // linear-time `str::contains`.
+    let query_ascii = query_lower.is_ascii() && query_lower.len() <= MAX_SCANNED_QUERY_BYTES;
+    let query_bytes = query_lower.as_bytes();
+    for pkg in &index.pkgs {
+        let matched = if query_ascii && pkg.name.is_ascii() {
+            contains_ascii_ci(pkg.name.as_bytes(), query_bytes)
+        } else {
+            pkg.name.to_lowercase().contains(&query_lower)
+        };
+        if matched {
+            results.push(IndexQueryResult {
+                package: pkg.clone(),
+                fuzzy_score: None,
+            });
+        }
     }
 
     results
@@ -126,6 +126,64 @@ pub fn search_official(index: &OfficialIndex, query: &str, fuzzy: bool) -> Vec<I
 #[must_use]
 pub fn all_official(index: &OfficialIndex) -> Vec<OfficialPackage> {
     index.pkgs.clone()
+}
+
+/// Longest query compared byte by byte; package names are shorter in practice.
+const MAX_SCANNED_QUERY_BYTES: usize = 64;
+
+/// What: Check whether ASCII `haystack` contains lowercase ASCII `needle` ignoring case.
+///
+/// Inputs:
+/// - `haystack`: ASCII bytes to search.
+/// - `needle`: Non-empty lowercase ASCII bytes.
+///
+/// Output:
+/// - `true` when `needle` occurs contiguously in `haystack` ignoring ASCII case.
+///
+/// Details:
+/// - Zero-allocation fast path for `search_official` substring matching.
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    let first = needle[0];
+    let rest = &needle[1..];
+    let Some(last_start) = haystack.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    let mut i = 0;
+    while i <= last_start {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i + 1..i + needle.len()].eq_ignore_ascii_case(rest)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// What: Check whether ASCII `haystack` contains lowercase ASCII `needle` as a subsequence.
+///
+/// Inputs:
+/// - `haystack`: ASCII bytes to scan.
+/// - `needle`: Lowercase ASCII bytes to find in order.
+///
+/// Output:
+/// - `true` when every byte of `needle` appears in order in `haystack` ignoring ASCII case.
+///
+/// Details:
+/// - Strict necessary condition for `SkimMatcherV2::fuzzy_match`: rejecting non-subsequences
+///   before calling the scorer produces identical scores while skipping most non-matches.
+#[cfg(feature = "fuzzy-search")]
+fn is_ascii_subsequence_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    let mut ni = 0;
+    for &b in haystack {
+        if b.to_ascii_lowercase() == needle[ni] {
+            ni += 1;
+            if ni == needle.len() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -345,5 +403,80 @@ mod tests {
         assert_eq!(names("ö"), ["pkg-ö"]);
         assert_eq!(names("Ö"), ["pkg-ö"]);
         assert_eq!(names("vIm"), ["Vim"]);
+    }
+
+    #[cfg(feature = "fuzzy-search")]
+    #[test]
+    /// What: ASCII subsequence pre-filter preserves exact smart-case and Unicode fuzzy scores.
+    ///
+    /// Inputs:
+    /// - Mixed-case ASCII and Unicode package names queried with lowercase, uppercase, and
+    ///   Unicode patterns.
+    ///
+    /// Output:
+    /// - Results match direct `SkimMatcherV2` scoring and tie-breaking.
+    ///
+    /// Details:
+    /// - Guards the pre-filter against rejecting valid fuzzy matches.
+    fn fuzzy_prefilter_matches_direct_skim_scorer() {
+        use fuzzy_matcher::FuzzyMatcher;
+        let index = OfficialIndex::from_packages(
+            ["RipGrep", "ripgrep-all", "rg", "pkg-ö-tool", "vim"]
+                .into_iter()
+                .map(|name| OfficialPackage {
+                    name: name.to_string(),
+                    repo: "extra".to_string(),
+                    arch: "x86_64".to_string(),
+                    version: "1-1".to_string(),
+                    description: String::new(),
+                })
+                .collect(),
+        );
+        let matcher = fuzzy_matcher::skim::SkimMatcherV2::default();
+        for query in ["rg", "RG", "Rg", "ö", "Ö", "zz"] {
+            let actual: Vec<(String, Option<i64>)> = search_official(&index, query, true)
+                .into_iter()
+                .map(|r| (r.package.name, r.fuzzy_score))
+                .collect();
+            let mut expected: Vec<(String, Option<i64>)> = index
+                .pkgs
+                .iter()
+                .filter_map(|p| {
+                    matcher
+                        .fuzzy_match(&p.name, query)
+                        .map(|s| (p.name.clone(), Some(s)))
+                })
+                .collect();
+            expected.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            assert_eq!(actual, expected, "query {query:?}");
+        }
+    }
+
+    #[test]
+    /// What: Queries around the scan limit match like `str::contains`.
+    ///
+    /// Inputs:
+    /// - Queries of 64 and 65 bytes, present and absent, in upper case.
+    ///
+    /// Output:
+    /// - Only the package that contains the query.
+    ///
+    /// Details:
+    /// - Longer queries leave the byte scan, whose time grows with the query length.
+    fn long_queries_match_like_short_ones() {
+        let name = "a".repeat(80) + "b";
+        let index = OfficialIndex::from_packages(vec![OfficialPackage {
+            name,
+            repo: "extra".to_string(),
+            arch: "x86_64".to_string(),
+            version: "1-1".to_string(),
+            description: String::new(),
+        }]);
+        for length in [MAX_SCANNED_QUERY_BYTES, MAX_SCANNED_QUERY_BYTES + 1] {
+            let present = "A".repeat(length - 1) + "B";
+            let absent = "A".repeat(length - 1) + "C";
+            assert_eq!(search_official(&index, &present, false).len(), 1);
+            assert!(search_official(&index, &absent, false).is_empty());
+        }
     }
 }

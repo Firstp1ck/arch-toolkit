@@ -3,8 +3,10 @@
 //! This module keeps graph expansion separate from the legacy synchronous host resolver so callers
 //! can inject verified `.SRCINFO` metadata without enabling the `aur` feature.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::deps::host_architecture;
@@ -15,8 +17,8 @@ use crate::error::{ArchToolkitError, Result};
 use crate::types::dependency::{
     DependencyConstraintRange, DependencyGraphConfig, DependencyGraphDiagnostic,
     DependencyGraphDiagnosticKind, DependencyGraphEdge, DependencyGraphNode,
-    DependencyGraphNodeStatus, DependencyGraphResolution, DependencyMetadata,
-    DependencyMetadataResponse, DependencyProvenance, DependencyVersionBound, PackageRef,
+    DependencyGraphNodeStatus, DependencyGraphResolution, DependencyMetadataResponse,
+    DependencyProvenance, DependencySource, DependencyVersionBound, PackageRef,
 };
 
 /// What: Fetch verified raw `.SRCINFO` metadata for graph-resolution requests.
@@ -73,8 +75,8 @@ struct PendingRequest {
     version_req: String,
     /// Edge depth from a root.
     depth: usize,
-    /// Actual package names active on the traversal path.
-    path: Vec<String>,
+    /// Actual package names active on the traversal path, shared by all siblings.
+    path: Rc<[String]>,
 }
 
 /// What: Validate graph-resolution bounds before metadata lookup.
@@ -124,8 +126,8 @@ type PendingKey = (usize, String, Option<String>, String, u64);
 ///   `remove(0)`, which was quadratic in the frontier size.
 #[derive(Debug, Default)]
 struct Frontier {
-    /// Requests keyed by processing order.
-    queue: BTreeMap<PendingKey, PendingRequest>,
+    /// Traversal path of each request; the key holds its other fields.
+    queue: BTreeMap<PendingKey, Rc<[String]>>,
     /// Next insertion sequence number.
     next_seq: u64,
 }
@@ -144,13 +146,13 @@ impl Frontier {
     fn push(&mut self, request: PendingRequest) {
         let key = (
             request.depth,
-            request.requested_name.clone(),
-            request.parent.clone(),
-            request.version_req.clone(),
+            request.requested_name,
+            request.parent,
+            request.version_req,
             self.next_seq,
         );
         self.next_seq += 1;
-        self.queue.insert(key, request);
+        self.queue.insert(key, request.path);
     }
 
     /// What: Remove the next request in processing order.
@@ -164,7 +166,17 @@ impl Frontier {
     /// Details:
     /// - None.
     fn pop_first(&mut self) -> Option<PendingRequest> {
-        self.queue.pop_first().map(|(_, request)| request)
+        self.queue
+            .pop_first()
+            .map(
+                |((depth, requested_name, parent, version_req, _), path)| PendingRequest {
+                    parent,
+                    requested_name,
+                    version_req,
+                    depth,
+                    path,
+                },
+            )
     }
 
     /// What: Requested names still queued, in processing order.
@@ -179,8 +191,70 @@ impl Frontier {
     /// - Used to fill provider batches with lookahead.
     fn requested_names(&self) -> impl Iterator<Item = &str> {
         self.queue
-            .values()
-            .map(|request| request.requested_name.as_str())
+            .keys()
+            .map(|(_, requested_name, ..)| requested_name.as_str())
+    }
+}
+
+/// What: Metadata of one selected package with its `.SRCINFO` already parsed.
+///
+/// Inputs:
+/// - Built once per provider response.
+///
+/// Output:
+/// - Shared by every request for the same name.
+///
+/// Details:
+/// - Replaces the raw text in the cache: a package is requested once per dependent, and
+///   parsing it each time dominated the resolution.
+#[derive(Debug)]
+struct ParsedMetadata {
+    /// Package output the provider selected.
+    package_name: String,
+    /// Verified source of the metadata.
+    source: DependencySource,
+    /// Parsed `.SRCINFO`.
+    data: GraphSrcinfoData,
+}
+
+/// What: Cached answer for one requested name.
+///
+/// Inputs:
+/// - Converted from a provider response.
+///
+/// Output:
+/// - Parsed metadata, or the response that explains its absence.
+///
+/// Details:
+/// - None.
+#[derive(Clone, Debug)]
+enum CachedResponse {
+    /// The provider found the package.
+    Found(Rc<ParsedMetadata>),
+    /// A `Missing` or `Failure` response.
+    Unavailable(DependencyMetadataResponse),
+}
+
+impl From<DependencyMetadataResponse> for CachedResponse {
+    /// What: Parse a found response, keep any other one.
+    ///
+    /// Inputs:
+    /// - `response`: Provider response.
+    ///
+    /// Output:
+    /// - Cache entry.
+    ///
+    /// Details:
+    /// - None.
+    fn from(response: DependencyMetadataResponse) -> Self {
+        match response {
+            DependencyMetadataResponse::Found(metadata) => Self::Found(Rc::new(ParsedMetadata {
+                data: parse_srcinfo_graph(&metadata.srcinfo, host_architecture()),
+                package_name: metadata.package_name,
+                source: metadata.source,
+            })),
+            unavailable => Self::Unavailable(unavailable),
+        }
     }
 }
 
@@ -248,7 +322,7 @@ fn push_diagnostic(
 fn cache_batch_responses(
     requests: &[String],
     responses: Vec<DependencyMetadataResponse>,
-    cache: &mut BTreeMap<String, DependencyMetadataResponse>,
+    cache: &mut BTreeMap<String, CachedResponse>,
     diagnostics: &mut Vec<DependencyGraphDiagnostic>,
 ) {
     let requested = requests.iter().collect::<BTreeSet<_>>();
@@ -275,7 +349,7 @@ fn cache_batch_responses(
             );
             continue;
         }
-        cache.insert(response_name, response);
+        cache.insert(response_name, response.into());
     }
     for request in requests {
         if !seen.contains(request) {
@@ -288,10 +362,10 @@ fn cache_batch_responses(
             );
             cache.insert(
                 request.clone(),
-                DependencyMetadataResponse::Failure {
+                CachedResponse::Unavailable(DependencyMetadataResponse::Failure {
                     requested_name: request.clone(),
                     message: "metadata provider omitted a response".to_string(),
-                },
+                }),
             );
         }
     }
@@ -822,27 +896,27 @@ fn process_unavailable_metadata(
 /// What: Select and validate a package output from injected `.SRCINFO` metadata.
 ///
 /// Inputs:
-/// - `metadata`: Provider-returned raw `.SRCINFO` metadata.
+/// - `metadata`: Parsed provider metadata.
 /// - `pending`: Dependency request that selected the metadata.
 /// - `diagnostics`: Resolution diagnostics.
 ///
 /// Output:
-/// - Returns the parsed data and selected package output when validation succeeds.
+/// - Returns the selected package output when validation succeeds.
 ///
 /// Details:
 /// - Split packages are selected strictly by `metadata.package_name`. Virtual provider selections
 ///   must prove the originally requested name through a matching `provides` entry.
-fn select_srcinfo_package(
-    metadata: &DependencyMetadata,
+fn select_srcinfo_package<'m>(
+    metadata: &'m ParsedMetadata,
     pending: &PendingRequest,
     diagnostics: &mut Vec<DependencyGraphDiagnostic>,
-) -> Option<(GraphSrcinfoData, String)> {
-    let data = parse_srcinfo_graph(&metadata.srcinfo, host_architecture());
-    if !data
+) -> Option<&'m SrcinfoPackage> {
+    let Some(package) = metadata
+        .data
         .packages
         .iter()
-        .any(|package| package.name == metadata.package_name)
-    {
+        .find(|package| package.name == metadata.package_name)
+    else {
         push_diagnostic(
             diagnostics,
             DependencyGraphDiagnosticKind::MalformedSrcinfo,
@@ -854,15 +928,10 @@ fn select_srcinfo_package(
             ),
         );
         return None;
-    }
-    let provider_verified = data
-        .packages
-        .iter()
-        .find(|package| package.name == metadata.package_name)
-        .is_some_and(|package| {
-            provider_satisfies_request(package, &pending.requested_name, &pending.version_req)
-        });
-    if metadata.package_name != pending.requested_name && !provider_verified {
+    };
+    let provider_verified =
+        || provider_satisfies_request(package, &pending.requested_name, &pending.version_req);
+    if metadata.package_name != pending.requested_name && !provider_verified() {
         push_diagnostic(
             diagnostics,
             DependencyGraphDiagnosticKind::MetadataProtocol,
@@ -875,7 +944,7 @@ fn select_srcinfo_package(
         );
         return None;
     }
-    Some((data, metadata.package_name.clone()))
+    Some(package)
 }
 
 /// What: Collect included dependency fields from a selected `.SRCINFO` package.
@@ -932,7 +1001,7 @@ fn selected_dependencies(
 #[allow(clippy::too_many_arguments)]
 fn process_found_metadata(
     pending: PendingRequest,
-    metadata: DependencyMetadata,
+    metadata: &ParsedMetadata,
     include_optdepends: bool,
     include_makedepends: bool,
     include_checkdepends: bool,
@@ -944,8 +1013,7 @@ fn process_found_metadata(
     frontier: &mut Frontier,
     expanded_depths: &mut BTreeMap<String, usize>,
 ) {
-    let Some((data, selected_name)) = select_srcinfo_package(&metadata, &pending, diagnostics)
-    else {
+    let Some(package) = select_srcinfo_package(metadata, &pending, diagnostics) else {
         let missing = missing_node(
             &pending.requested_name,
             pending.depth,
@@ -965,32 +1033,28 @@ fn process_found_metadata(
         }
         return;
     };
+    let data = &metadata.data;
+    let selected_name = package.name.clone();
     let is_provider = selected_name != pending.requested_name;
-    let node = DependencyGraphNode {
-        name: selected_name.clone(),
-        pkgbase: (!data.pkgbase.is_empty()).then_some(data.pkgbase.clone()),
-        version: srcinfo_version(&data),
-        provenance: DependencyProvenance {
-            requested_name: pending.requested_name.clone(),
-            source: Some(metadata.source),
-            provider: is_provider.then_some(selected_name.clone()),
-        },
-        status: DependencyGraphNodeStatus::Resolved,
-        constraints: DependencyConstraintRange::default(),
-        provides: data
-            .packages
-            .iter()
-            .find(|package| package.name == selected_name)
-            .map_or_else(Vec::new, |package| package.provides.clone()),
-        conflicts: data
-            .packages
-            .iter()
-            .find(|package| package.name == selected_name)
-            .map_or_else(Vec::new, |package| package.conflicts.clone()),
-        depth: pending.depth,
-    };
-    if !insert_node_if_allowed(node, nodes, config, diagnostics) {
-        return;
+    if !nodes.contains_key(&selected_name) {
+        let node = DependencyGraphNode {
+            name: selected_name.clone(),
+            pkgbase: (!data.pkgbase.is_empty()).then_some(data.pkgbase.clone()),
+            version: srcinfo_version(data),
+            provenance: DependencyProvenance {
+                requested_name: pending.requested_name.clone(),
+                source: Some(metadata.source.clone()),
+                provider: is_provider.then_some(selected_name.clone()),
+            },
+            status: DependencyGraphNodeStatus::Resolved,
+            constraints: DependencyConstraintRange::default(),
+            provides: package.provides.clone(),
+            conflicts: package.conflicts.clone(),
+            depth: pending.depth,
+        };
+        if !insert_node_if_allowed(node, nodes, config, diagnostics) {
+            return;
+        }
     }
     add_edge(
         edges,
@@ -1028,19 +1092,13 @@ fn process_found_metadata(
         return;
     }
     if pending.depth >= config.max_depth {
-        let has_dependencies = data
-            .packages
-            .iter()
-            .find(|package| package.name == selected_name)
-            .is_some_and(|package| {
-                !selected_dependencies(
-                    package,
-                    include_optdepends,
-                    include_makedepends,
-                    include_checkdepends,
-                )
-                .is_empty()
-            });
+        let has_dependencies = !selected_dependencies(
+            package,
+            include_optdepends,
+            include_makedepends,
+            include_checkdepends,
+        )
+        .is_empty();
         if has_dependencies {
             push_diagnostic(
                 diagnostics,
@@ -1055,15 +1113,12 @@ fn process_found_metadata(
         }
         return;
     }
-    let Some(package) = data
-        .packages
+    let next_path: Rc<[String]> = pending
+        .path
         .iter()
-        .find(|package| package.name == selected_name)
-    else {
-        return;
-    };
-    let mut next_path = pending.path;
-    next_path.push(selected_name.clone());
+        .chain(std::iter::once(&selected_name))
+        .cloned()
+        .collect();
     for dependency in selected_dependencies(
         package,
         include_optdepends,
@@ -1079,7 +1134,7 @@ fn process_found_metadata(
             requested_name: specification.name,
             version_req: specification.version_req,
             depth: pending.depth + 1,
-            path: next_path.clone(),
+            path: Rc::clone(&next_path),
         });
     }
 }
@@ -1152,6 +1207,31 @@ fn conflict_matches_node(conflict: &str, candidate: &DependencyGraphNode) -> boo
     })
 }
 
+/// What: Index graph nodes by the names they have or provide.
+///
+/// Inputs:
+/// - `nodes`: Graph nodes.
+///
+/// Output:
+/// - For each name the positions of its nodes, ascending and without repeats.
+///
+/// Details:
+/// - A node may provide one name in many versions. It is listed once, because a conflict check
+///   reads all its `provides` anyway.
+fn nodes_by_offered_name(nodes: &[&DependencyGraphNode]) -> HashMap<String, Vec<usize>> {
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, node) in nodes.iter().enumerate() {
+        let provided = node.provides.iter().map(|spec| parse_dep_spec(spec).name);
+        for name in std::iter::once(node.name.clone()).chain(provided) {
+            let indices = by_name.entry(name).or_default();
+            if indices.last() != Some(&index) {
+                indices.push(index);
+            }
+        }
+    }
+    by_name
+}
+
 /// What: Mark mutually conflicting graph nodes and preserve conflict diagnostics.
 ///
 /// Inputs:
@@ -1164,35 +1244,36 @@ fn conflict_matches_node(conflict: &str, candidate: &DependencyGraphNode) -> boo
 /// Details:
 /// - The check works for official, local, and AUR metadata because it relies only on verified
 ///   injected source metadata and does not infer a source from missing system commands.
+/// - Looks up each conflict among the nodes that have or provide its name, so the cost follows
+///   the number of declared conflicts instead of the number of node pairs.
 fn apply_conflicts(
     nodes: &mut BTreeMap<String, DependencyGraphNode>,
     diagnostics: &mut Vec<DependencyGraphDiagnostic>,
 ) {
-    let names = nodes.keys().cloned().collect::<Vec<_>>();
-    let mut matches = Vec::new();
-    for (index, left_name) in names.iter().enumerate() {
-        for right_name in names.iter().skip(index + 1) {
-            let (Some(left), Some(right)) = (nodes.get(left_name), nodes.get(right_name)) else {
-                continue;
-            };
-            if left.status != DependencyGraphNodeStatus::Resolved
-                || right.status != DependencyGraphNodeStatus::Resolved
-            {
-                continue;
-            }
-            if left
-                .conflicts
-                .iter()
-                .any(|conflict| conflict_matches_node(conflict, right))
-                || right
-                    .conflicts
-                    .iter()
-                    .any(|conflict| conflict_matches_node(conflict, left))
-            {
-                matches.push((left_name.clone(), right_name.clone()));
+    let resolved: Vec<&DependencyGraphNode> = nodes
+        .values()
+        .filter(|node| node.status == DependencyGraphNodeStatus::Resolved)
+        .collect();
+    if resolved.iter().all(|node| node.conflicts.is_empty()) {
+        return;
+    }
+    let by_name = nodes_by_offered_name(&resolved);
+    // Ordered by left, then right node, which is the order diagnostics are reported in.
+    let mut pairs = BTreeSet::new();
+    for (index, node) in resolved.iter().enumerate() {
+        for conflict in &node.conflicts {
+            let candidates = by_name.get(&parse_dep_spec(conflict).name);
+            for &other in candidates.into_iter().flatten() {
+                if other != index && conflict_matches_node(conflict, resolved[other]) {
+                    pairs.insert((index.min(other), index.max(other)));
+                }
             }
         }
     }
+    let matches: Vec<(String, String)> = pairs
+        .into_iter()
+        .map(|(left, right)| (resolved[left].name.clone(), resolved[right].name.clone()))
+        .collect();
     for (left_name, right_name) in matches {
         if let Some(left) = nodes.get_mut(&left_name) {
             left.status = DependencyGraphNodeStatus::Conflicting;
@@ -1229,7 +1310,7 @@ fn apply_conflicts(
 fn plan_batch(
     first: &str,
     frontier: &Frontier,
-    cache: &BTreeMap<String, DependencyMetadataResponse>,
+    cache: &BTreeMap<String, CachedResponse>,
     reserved: usize,
     config: &DependencyGraphConfig,
 ) -> Vec<String> {
@@ -1264,7 +1345,7 @@ fn fetch_batch<P: DependencyMetadataProvider>(
     provider: &P,
     batch: &[String],
     config: &DependencyGraphConfig,
-    cache: &mut BTreeMap<String, DependencyMetadataResponse>,
+    cache: &mut BTreeMap<String, CachedResponse>,
     diagnostics: &mut Vec<DependencyGraphDiagnostic>,
 ) {
     let started = Instant::now();
@@ -1327,7 +1408,7 @@ pub(super) fn resolve_dependency_graph<P: DependencyMetadataProvider>(
             requested_name: package.name.clone(),
             version_req: String::new(),
             depth: 0,
-            path: Vec::new(),
+            path: Rc::default(),
         });
     }
     let mut cache = BTreeMap::new();
@@ -1367,9 +1448,9 @@ pub(super) fn resolve_dependency_graph<P: DependencyMetadataProvider>(
             continue;
         };
         match response {
-            DependencyMetadataResponse::Found(metadata) => process_found_metadata(
+            CachedResponse::Found(metadata) => process_found_metadata(
                 request,
-                metadata,
+                &metadata,
                 include_optdepends,
                 include_makedepends,
                 include_checkdepends,
@@ -1381,7 +1462,7 @@ pub(super) fn resolve_dependency_graph<P: DependencyMetadataProvider>(
                 &mut frontier,
                 &mut expanded_depths,
             ),
-            unavailable => process_unavailable_metadata(
+            CachedResponse::Unavailable(unavailable) => process_unavailable_metadata(
                 &request,
                 &unavailable,
                 &mut nodes,
@@ -1451,15 +1532,18 @@ impl DependencyGraphResolution {
 /// - `node`: Graph node.
 ///
 /// Output:
-/// - `name`, or `name (for requested)` for a provider selected by another name.
+/// - Borrowed `name`, or owned `name (for requested)` for a provider selected by another name.
 ///
 /// Details:
-/// - None.
-fn render_label(node: &DependencyGraphNode) -> String {
+/// - Borrowing avoids a heap allocation for every non-provider node.
+fn render_label(node: &DependencyGraphNode) -> Cow<'_, str> {
     if node.provenance.requested_name == node.name {
-        node.name.clone()
+        Cow::Borrowed(node.name.as_str())
     } else {
-        format!("{} (for {})", node.name, node.provenance.requested_name)
+        Cow::Owned(format!(
+            "{} (for {})",
+            node.name, node.provenance.requested_name
+        ))
     }
 }
 
@@ -1467,8 +1551,8 @@ fn render_label(node: &DependencyGraphNode) -> String {
 struct RenderFrame<'graph> {
     /// Node name.
     name: &'graph str,
-    /// Prefix written before this node's connector.
-    prefix: String,
+    /// Prefix length in `TreeRenderer::prefix` before entering this frame's children.
+    prefix_len: usize,
     /// Whether a sibling follows this node.
     has_next: bool,
     /// Index of the next child to visit, or `None` before the node line is written.
@@ -1485,16 +1569,19 @@ struct RenderFrame<'graph> {
 ///
 /// Details:
 /// - Labels and lexical child lists are built once. `expanded` is shared across roots so every
-///   node's children are printed at most once.
+///   node's children are printed at most once. A single reusable `prefix` buffer avoids
+///   per-node string allocations.
 struct TreeRenderer<'graph> {
     /// Node labels by name; the first node with a name wins, as the 0.3.0 lookup did.
-    labels: HashMap<&'graph str, String>,
+    labels: HashMap<&'graph str, Cow<'graph, str>>,
     /// Lexical, deduplicated children by parent name.
     children: HashMap<&'graph str, Vec<&'graph str>>,
     /// Names on the active path (cycle detection).
     on_path: HashSet<&'graph str>,
     /// Names whose children were already printed.
     expanded: HashSet<&'graph str>,
+    /// Reusable indentation prefix for the current DFS path.
+    prefix: String,
     /// Rendered text.
     output: String,
 }
@@ -1509,30 +1596,37 @@ impl<'graph> TreeRenderer<'graph> {
     /// - Renderer with empty output.
     ///
     /// Details:
-    /// - Runs in `O(nodes + edges log edges)`.
+    /// - Runs in `O(nodes + edges log edges)` without allocating a `BTreeSet` per parent.
     fn new(graph: &'graph DependencyGraphResolution) -> Self {
-        let mut labels = HashMap::new();
+        let mut labels = HashMap::with_capacity(graph.nodes.len());
         for node in &graph.nodes {
             labels
                 .entry(node.name.as_str())
                 .or_insert_with(|| render_label(node));
         }
-        let mut sets: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::with_capacity(graph.nodes.len());
         for edge in &graph.edges {
-            sets.entry(edge.from.as_str())
+            children
+                .entry(edge.from.as_str())
                 .or_default()
-                .insert(edge.to.as_str());
+                .push(edge.to.as_str());
         }
-        let children = sets
-            .into_iter()
-            .map(|(parent, set)| (parent, set.into_iter().collect()))
-            .collect();
+        for kids in children.values_mut() {
+            kids.sort_unstable();
+            kids.dedup();
+        }
+        let capacity = graph
+            .edges
+            .len()
+            .saturating_mul(24)
+            .saturating_add(graph.nodes.len().saturating_mul(16));
         Self {
             labels,
             children,
-            on_path: HashSet::new(),
-            expanded: HashSet::new(),
-            output: String::new(),
+            on_path: HashSet::with_capacity(64),
+            expanded: HashSet::with_capacity(graph.nodes.len()),
+            prefix: String::with_capacity(128),
+            output: String::with_capacity(capacity),
         }
     }
 
@@ -1549,15 +1643,20 @@ impl<'graph> TreeRenderer<'graph> {
     /// - Explicit stack instead of recursion; emits the same lines as the 0.3.0 recursive render
     ///   except that a repeated expanded node is shown as `name (*)`.
     fn render_root(&mut self, root: &'graph str, has_next: bool) {
+        self.prefix.clear();
         let mut stack = vec![RenderFrame {
             name: root,
-            prefix: String::new(),
+            prefix_len: 0,
             has_next,
             next_child: None,
         }];
         while let Some(frame) = stack.last_mut() {
             let Some(index) = frame.next_child else {
                 if self.enter(frame) {
+                    // why: roots also get a connector, so every child prefix extends its parent's
+                    // prefix, as in 0.3.0.
+                    self.prefix
+                        .push_str(if frame.has_next { "│   " } else { "    " });
                     frame.next_child = Some(0);
                 } else {
                     stack.pop();
@@ -1567,22 +1666,17 @@ impl<'graph> TreeRenderer<'graph> {
             let kids = self.children.get(frame.name).map_or(&[][..], Vec::as_slice);
             let Some(child) = kids.get(index).copied() else {
                 self.on_path.remove(frame.name);
+                self.prefix.truncate(frame.prefix_len);
                 stack.pop();
                 continue;
             };
             frame.next_child = Some(index + 1);
-            // why: roots also get a connector, so every child prefix extends its parent's
-            // prefix, as in 0.3.0.
-            let prefix = format!(
-                "{}{}",
-                frame.prefix,
-                if frame.has_next { "│   " } else { "    " }
-            );
-            let has_next = index + 1 < kids.len();
+            let child_has_next = index + 1 < kids.len();
+            let child_prefix_len = self.prefix.len();
             stack.push(RenderFrame {
                 name: child,
-                prefix,
-                has_next,
+                prefix_len: child_prefix_len,
+                has_next: child_has_next,
                 next_child: None,
             });
         }
@@ -1606,7 +1700,7 @@ impl<'graph> TreeRenderer<'graph> {
         let repeated = has_children
             && !self.on_path.contains(frame.name)
             && self.expanded.contains(frame.name);
-        self.output.push_str(&frame.prefix);
+        self.output.push_str(&self.prefix);
         self.output.push_str(if frame.has_next {
             "├── "
         } else {
@@ -1621,7 +1715,7 @@ impl<'graph> TreeRenderer<'graph> {
         }
         self.output.push('\n');
         if self.on_path.contains(frame.name) {
-            self.output.push_str(&frame.prefix);
+            self.output.push_str(&self.prefix);
             self.output.push_str("    ↺\n");
             return false;
         }
@@ -2054,5 +2148,114 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    /// What: Build a graph node for the conflict tests.
+    ///
+    /// Inputs:
+    /// - `name`, `provides`, `conflicts`: Package fields; the version is always `2-1`.
+    ///
+    /// Output:
+    /// - Resolved node.
+    ///
+    /// Details:
+    /// - None.
+    fn conflict_node(name: &str, provides: &[&str], conflicts: &[&str]) -> DependencyGraphNode {
+        let owned = |values: &[&str]| values.iter().map(ToString::to_string).collect();
+        DependencyGraphNode {
+            version: Some("2-1".to_string()),
+            status: DependencyGraphNodeStatus::Resolved,
+            provides: owned(provides),
+            conflicts: owned(conflicts),
+            ..missing_node(name, 0, None)
+        }
+    }
+
+    #[test]
+    /// What: A node that provides one name in many versions is a candidate once.
+    ///
+    /// Inputs:
+    /// - `a` providing `virt` in three versions and its own name; `b` providing `virt`.
+    ///
+    /// Output:
+    /// - One position per node and name.
+    ///
+    /// Details:
+    /// - Repeats made the conflict check quadratic in the number of versions.
+    fn offered_names_list_each_node_once() {
+        let a = conflict_node("a", &["virt=1", "virt=2", "virt=3", "a=2"], &[]);
+        let b = conflict_node("b", &["virt"], &[]);
+        let by_name = nodes_by_offered_name(&[&a, &b]);
+        assert_eq!(by_name["virt"], [0, 1]);
+        assert_eq!(by_name["a"], [0]);
+        assert_eq!(by_name["b"], [1]);
+    }
+
+    #[test]
+    /// What: The indexed conflict lookup reports each conflicting pair once, in name order.
+    ///
+    /// Inputs:
+    /// - Conflicts by name, by virtual name and by version; mutual conflicts; a package that
+    ///   conflicts with what it provides itself; a missing node; an empty conflict name.
+    ///
+    /// Output:
+    /// - The same pairs as checking every node against every other one.
+    ///
+    /// Details:
+    /// - Guards the order of the diagnostics and the statuses, which callers can observe.
+    fn apply_conflicts_matches_pairwise_check() {
+        let mut missing = conflict_node("m", &["virt"], &["a"]);
+        missing.status = DependencyGraphNodeStatus::Missing;
+        let mut nodes: BTreeMap<String, DependencyGraphNode> = [
+            conflict_node("a", &["virt=1"], &["virt", "z>=2", ">=1"]),
+            conflict_node("b", &["virt=3", "virt"], &["a", "z<2"]),
+            conflict_node("c", &[], &["virt>=2", "m", "absent"]),
+            conflict_node("d", &["other"], &["other"]),
+            missing,
+            conflict_node("z", &[], &["a"]),
+        ]
+        .into_iter()
+        .map(|node| (node.name.clone(), node))
+        .collect();
+        let conflicts_with = |left: &DependencyGraphNode, right: &DependencyGraphNode| {
+            left.conflicts
+                .iter()
+                .any(|conflict| conflict_matches_node(conflict, right))
+        };
+        let resolved: Vec<_> = nodes
+            .values()
+            .filter(|node| node.status == DependencyGraphNodeStatus::Resolved)
+            .collect();
+        let mut expected = Vec::new();
+        for (index, left) in resolved.iter().enumerate() {
+            for right in &resolved[index + 1..] {
+                if conflicts_with(left, right) || conflicts_with(right, left) {
+                    expected.push((left.name.clone(), right.name.clone()));
+                }
+            }
+        }
+
+        let mut diagnostics = Vec::new();
+        apply_conflicts(&mut nodes, &mut diagnostics);
+
+        let reported: Vec<_> = diagnostics
+            .into_iter()
+            .map(|found| {
+                (
+                    found.package,
+                    found.related_package.expect("related package"),
+                )
+            })
+            .collect();
+        assert_eq!(reported, expected);
+        let pairs: Vec<_> = reported
+            .iter()
+            .map(|(left, right)| (left.as_str(), right.as_str()))
+            .collect();
+        assert_eq!(pairs, [("a", "b"), ("a", "z"), ("b", "c")]);
+        let status = |name: &str| nodes[name].status.clone();
+        assert_eq!(status("d"), DependencyGraphNodeStatus::Resolved);
+        assert_eq!(status("m"), DependencyGraphNodeStatus::Missing);
+        assert_eq!(status("c"), DependencyGraphNodeStatus::Conflicting);
     }
 }

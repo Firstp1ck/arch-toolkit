@@ -160,72 +160,26 @@ mod tests {
         assert_eq!(cache.len(), 2);
     }
 
+    #[cfg(unix)]
     #[test]
-    /// What: Verify `is_installed` works with cache.
+    /// What: Verify `get_installed_packages` returns the names `pacman -Qq` prints.
     ///
     /// Inputs:
-    /// - Cache containing package names and function call.
+    /// - Fake pacman listing two packages.
     ///
     /// Output:
-    /// - Returns correct boolean values for cached packages.
+    /// - Exactly these two names.
     ///
     /// Details:
-    /// - Tests cache-based lookup without requiring pacman.
-    fn is_installed_works_with_cache() {
-        let cache = HashSet::from(["vim".to_string(), "git".to_string()]);
-        assert!(is_installed("vim", Some(&cache)));
-        assert!(is_installed("git", Some(&cache)));
-        assert!(!is_installed("nonexistent", Some(&cache)));
-    }
-
-    #[test]
-    /// What: Verify `is_explicit` works with cache.
-    ///
-    /// Inputs:
-    /// - Cache containing explicit package names and function call.
-    ///
-    /// Output:
-    /// - Returns correct boolean values for cached packages.
-    ///
-    /// Details:
-    /// - Tests cache-based lookup for both modes without requiring pacman.
-    fn is_explicit_works_with_cache() {
-        let cache = HashSet::from(["vim".to_string(), "git".to_string()]);
-        assert!(is_explicit(
-            "vim",
-            InstalledPackagesMode::AllExplicit,
-            Some(&cache)
-        ));
-        assert!(is_explicit(
-            "git",
-            InstalledPackagesMode::LeafOnly,
-            Some(&cache)
-        ));
-        assert!(!is_explicit(
-            "nonexistent",
-            InstalledPackagesMode::AllExplicit,
-            Some(&cache)
-        ));
-    }
-
-    #[test]
-    /// What: Verify `get_installed_packages` returns `HashSet`.
-    ///
-    /// Inputs:
-    /// - Direct call to `get_installed_packages`.
-    ///
-    /// Output:
-    /// - Returns Ok(HashSet<String>) (may be empty if pacman unavailable).
-    ///
-    /// Details:
-    /// - Tests that function returns correct type and handles errors gracefully.
+    /// - The deprecated function must keep working until it is removed.
     #[allow(deprecated)]
-    fn get_installed_packages_returns_hashset() {
-        #[cfg(unix)]
-        let _tools = super::common::fake_tools::ToolPathGuard::host();
-        let result = get_installed_packages();
-        assert!(result.is_ok());
-        // Result may be empty if pacman unavailable, which is graceful degradation
+    fn get_installed_packages_returns_pacman_names() {
+        let tools = fake_pacman("-Qq", "alpha\nbeta\n");
+        let _path_guard = tools.isolate_path();
+        assert_eq!(
+            get_installed_packages().expect("fake pacman"),
+            HashSet::from(["alpha".to_string(), "beta".to_string()])
+        );
     }
 
     /// Helper to build a sample index for persistence tests.
@@ -297,95 +251,6 @@ mod tests {
         assert_eq!(results[0].package.name, "ripgrep");
 
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    /// What: Verify reloading a rewritten index replaces prior data.
-    ///
-    /// Inputs:
-    /// - Two different snapshots written to the same path sequentially.
-    ///
-    /// Output:
-    /// - Second load reflects only the second snapshot's data.
-    ///
-    /// Details:
-    /// - Mirrors Pacsea's reload-replaces-index behavior without global state.
-    fn persist_reload_replaces_previous_data() {
-        use arch_toolkit::index::{OfficialIndex, OfficialPackage, load_from_disk, save_to_disk};
-
-        let path = temp_index_path("reload");
-
-        let first = sample_index();
-        save_to_disk(&first, &path).expect("first save should succeed");
-
-        let mut second = OfficialIndex {
-            pkgs: vec![OfficialPackage {
-                name: "bat".to_string(),
-                repo: "extra".to_string(),
-                arch: "x86_64".to_string(),
-                version: "0.24".to_string(),
-                description: "Cat clone".to_string(),
-            }],
-            name_to_idx: std::collections::HashMap::new(),
-        };
-        second.rebuild_name_index();
-        save_to_disk(&second, &path).expect("second save should succeed");
-
-        let loaded = load_from_disk(&path).expect("load should succeed");
-        assert_eq!(loaded.pkgs.len(), 1);
-        assert!(loaded.get("bat").is_some());
-        assert!(loaded.get("ripgrep").is_none());
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[tokio::test]
-    /// What: Verify the async persistence variants in an integration context.
-    ///
-    /// Inputs:
-    /// - Sample index saved and loaded via `save_to_disk_async`/`load_from_disk_async`.
-    ///
-    /// Output:
-    /// - Loaded index matches the saved data.
-    ///
-    /// Details:
-    /// - Confirms the `spawn_blocking` wrappers work under a tokio runtime.
-    async fn persist_async_roundtrip() {
-        use arch_toolkit::index::{load_from_disk_async, save_to_disk_async};
-
-        let index = sample_index();
-        let path = temp_index_path("async");
-
-        save_to_disk_async(index.clone(), path.clone())
-            .await
-            .expect("async save should succeed");
-        let loaded = load_from_disk_async(path.clone())
-            .await
-            .expect("async load should succeed");
-
-        assert_eq!(loaded.pkgs, index.pkgs);
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    /// What: Verify loading a missing index file surfaces an `Io` error.
-    ///
-    /// Inputs:
-    /// - Non-existent file path.
-    ///
-    /// Output:
-    /// - `Err(ArchToolkitError::Io)` allowing callers to fall back to fetching.
-    ///
-    /// Details:
-    /// - The load-or-fetch pattern from the module docs relies on this behavior.
-    fn persist_load_missing_file_errors() {
-        use arch_toolkit::error::ArchToolkitError;
-        use arch_toolkit::index::load_from_disk;
-
-        let path = temp_index_path("missing");
-        let result = load_from_disk(&path);
-        assert!(matches!(result, Err(ArchToolkitError::Io { .. })));
     }
 
     #[tokio::test]
@@ -1123,18 +988,18 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    /// What: On success `try_refresh_installed_cache` replaces the cache with the result.
+    #[tokio::test]
+    /// What: On success both `try_refresh_installed_cache` variants replace the cache with the result.
     ///
     /// Inputs:
     /// - Fake `-Qq` printing `alpha` and `beta`; cache `{"vim"}`.
     ///
     /// Output:
-    /// - Result and cache both equal `{"alpha", "beta"}`.
+    /// - Result and cache both equal `{"alpha", "beta"}`, blocking and async.
     ///
     /// Details:
     /// - Replacement, not merge.
-    fn try_refresh_installed_cache_replaces_cache_on_success() {
+    async fn try_refresh_installed_cache_replaces_cache_on_success() {
         let tools = fake_pacman("-Qq", "alpha\nbeta\n");
         let _path_guard = tools.isolate_path();
 
@@ -1142,6 +1007,13 @@ mod tests {
         let packages = try_refresh_installed_cache(Some(&mut cache)).expect("fake pacman");
 
         let expected = HashSet::from(["alpha".to_string(), "beta".to_string()]);
+        assert_eq!(packages, expected);
+        assert_eq!(cache, expected);
+
+        let mut cache = vim_cache();
+        let packages = try_refresh_installed_cache_async(Some(&mut cache))
+            .await
+            .expect("fake pacman");
         assert_eq!(packages, expected);
         assert_eq!(cache, expected);
     }

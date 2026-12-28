@@ -111,34 +111,39 @@ pub fn is_privilege_tool_available(tool: PrivilegeTool) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
-    /// What: Verify detection functions return consistent results with availability checks.
+    /// What: Detection and the availability checks agree with the tools on `PATH`.
     ///
     /// Inputs:
-    /// - Current system `PATH` (environment-dependent).
+    /// - A `PATH` with only `yay` and `sudo`, then one that also has `paru` and `doas`.
     ///
     /// Output:
-    /// - When detection returns a helper/tool, its availability check agrees.
+    /// - The only tool is found and the missing one is unavailable; with both, `paru` and `doas`
+    ///   are preferred.
     ///
     /// Details:
-    /// - Cannot assert specific tools exist (CI environments differ), so this
-    ///   validates internal consistency and preference ordering instead.
-    fn detection_consistency() {
-        #[cfg(unix)]
-        let _tools = crate::test_support::ToolPathGuard::host();
-        if let Some(helper) = detect_aur_helper() {
-            assert!(is_aur_helper_available(helper));
-            // Preference: if paru is available, it must be chosen over yay.
-            if is_aur_helper_available(AurHelper::Paru) {
-                assert_eq!(helper, AurHelper::Paru);
-            }
-        }
-        if let Some(tool) = detect_privilege_tool() {
-            assert!(is_privilege_tool_available(tool));
-            // Preference: if doas is available, it must be chosen over sudo.
-            if is_privilege_tool_available(PrivilegeTool::Doas) {
-                assert_eq!(tool, PrivilegeTool::Doas);
-            }
-        }
+    /// - Uses fake tools, so the result does not depend on the host.
+    fn detection_matches_availability() {
+        use crate::test_support::{FakeReply, FakeTools};
+        let tools = FakeTools::new();
+        let _path = tools.isolate_path();
+        let add = |name: &str| tools.canned(name, &[], &FakeReply::ok(""));
+
+        add("yay");
+        add("sudo");
+        assert_eq!(detect_aur_helper(), Some(AurHelper::Yay));
+        assert_eq!(detect_privilege_tool(), Some(PrivilegeTool::Sudo));
+        assert!(is_aur_helper_available(AurHelper::Yay));
+        assert!(!is_aur_helper_available(AurHelper::Paru));
+        assert!(is_privilege_tool_available(PrivilegeTool::Sudo));
+        assert!(!is_privilege_tool_available(PrivilegeTool::Doas));
+
+        add("paru");
+        add("doas");
+        assert_eq!(detect_aur_helper(), Some(AurHelper::Paru));
+        assert_eq!(detect_privilege_tool(), Some(PrivilegeTool::Doas));
+        assert!(is_aur_helper_available(AurHelper::Paru));
+        assert!(is_privilege_tool_available(PrivilegeTool::Doas));
     }
 }

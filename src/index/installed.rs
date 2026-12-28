@@ -359,47 +359,6 @@ mod tests {
     use super::*;
 
     #[test]
-    /// What: Verify `refresh_installed_cache` updates cache when provided.
-    ///
-    /// Inputs:
-    /// - Empty cache and function call with cache parameter.
-    ///
-    /// Output:
-    /// - Cache is populated with results (if pacman is available).
-    ///
-    /// Details:
-    /// - Tests that cache parameter is updated correctly.
-    #[allow(deprecated)]
-    fn refresh_installed_cache_updates_cache() {
-        #[cfg(unix)]
-        let _tools = crate::test_support::ToolPathGuard::host();
-        let mut cache = HashSet::new();
-        let _result = refresh_installed_cache(Some(&mut cache));
-        // Cache should be updated (may be empty if pacman unavailable, which is OK)
-        // We can't assert specific contents without knowing system state
-    }
-
-    #[test]
-    /// What: Verify `refresh_installed_cache` works without cache parameter.
-    ///
-    /// Inputs:
-    /// - Function call without cache parameter.
-    ///
-    /// Output:
-    /// - Returns `HashSet` (may be empty if pacman unavailable).
-    ///
-    /// Details:
-    /// - Tests that function works correctly when no cache is provided.
-    #[allow(deprecated)]
-    fn refresh_installed_cache_without_cache() {
-        #[cfg(unix)]
-        let _tools = crate::test_support::ToolPathGuard::host();
-        let result = refresh_installed_cache(None);
-        assert!(result.is_ok());
-        // Result may be empty if pacman unavailable, which is graceful degradation
-    }
-
-    #[test]
     /// What: Verify `is_installed` uses cache when provided.
     ///
     /// Inputs:
@@ -415,66 +374,5 @@ mod tests {
         assert!(is_installed("vim", Some(&cache)));
         assert!(is_installed("git", Some(&cache)));
         assert!(!is_installed("nonexistent", Some(&cache)));
-    }
-
-    #[test]
-    /// What: Verify `is_installed` queries pacman when cache is not provided.
-    ///
-    /// Inputs:
-    /// - Package name without cache parameter.
-    ///
-    /// Output:
-    /// - Returns result from pacman query (may be false if pacman unavailable).
-    ///
-    /// Details:
-    /// - Tests that function falls back to direct pacman query.
-    fn is_installed_without_cache() {
-        #[cfg(unix)]
-        let _tools = crate::test_support::ToolPathGuard::host();
-        // This will query pacman directly
-        // Result depends on system state, but should not panic
-        let _result = is_installed("vim", None);
-    }
-
-    #[test]
-    /// What: Verify `get_installed_packages` returns `HashSet`.
-    ///
-    /// Inputs:
-    /// - None: Direct query to pacman.
-    ///
-    /// Output:
-    /// - Returns `Ok(HashSet<String>)` (may be empty if pacman unavailable).
-    ///
-    /// Details:
-    /// - Tests that function returns correct type and handles errors gracefully.
-    #[allow(deprecated)]
-    fn get_installed_packages_returns_hashset() {
-        #[cfg(unix)]
-        let _tools = crate::test_support::ToolPathGuard::host();
-        let result = get_installed_packages();
-        assert!(result.is_ok());
-        // Result may be empty if pacman unavailable, which is graceful degradation
-    }
-
-    #[cfg(feature = "index")]
-    #[tokio::test]
-    /// What: Verify `refresh_installed_cache_async` works asynchronously.
-    ///
-    /// Inputs:
-    /// - Async function call with optional cache.
-    ///
-    /// Output:
-    /// - Returns future that resolves to `HashSet`.
-    ///
-    /// Details:
-    /// - Tests that async version works correctly.
-    #[allow(deprecated)]
-    async fn refresh_installed_cache_async_works() {
-        #[cfg(unix)]
-        let _tools = crate::test_support::ToolPathGuard::host();
-        let mut cache = HashSet::new();
-        let result = refresh_installed_cache_async(Some(&mut cache)).await;
-        assert!(result.is_ok());
-        // Result may be empty if pacman unavailable, which is graceful degradation
     }
 }

@@ -1930,58 +1930,72 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test]
-    fn test_arch_client_new() {
-        let client = ArchClient::new();
-        assert!(client.is_ok(), "ArchClient::new() should succeed");
-    }
-
-    #[test]
-    fn test_arch_client_builder_defaults() {
-        let client = ArchClient::builder().build();
-        assert!(
-            client.is_ok(),
-            "ArchClientBuilder with defaults should succeed"
-        );
-    }
-
-    #[test]
-    fn test_arch_client_builder_custom_timeout() {
+    #[tokio::test]
+    /// What: Values set on the builder reach the client and its HTTP requests.
+    ///
+    /// Inputs:
+    /// - Timeout, user agent, health check timeout and retry policy, all different from the
+    ///   defaults; a local server with one immediate and one very slow path.
+    ///
+    /// Output:
+    /// - The client holds the values, sends the user agent, and gives up on the slow path.
+    ///
+    /// Details:
+    /// - The slow path would take a minute, so only the configured timeout can end it.
+    /// - The other request has its own limit, so a busy machine cannot make it time out.
+    async fn builder_setters_reach_the_client() {
+        use wiremock::matchers::{header, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(path("/agent"))
+            .and(header("user-agent", "my-app/2.0"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(path("/slow"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_mins(1)))
+            .mount(&server)
+            .await;
         let client = ArchClient::builder()
-            .timeout(Duration::from_mins(1))
-            .build();
-        assert!(
-            client.is_ok(),
-            "ArchClientBuilder with custom timeout should succeed"
-        );
-    }
-
-    #[test]
-    fn test_arch_client_builder_custom_user_agent() {
-        let client = ArchClient::builder().user_agent("test-agent/1.0").build();
-        assert!(
-            client.is_ok(),
-            "ArchClientBuilder with custom user agent should succeed"
-        );
-    }
-
-    #[test]
-    fn test_arch_client_builder_all_options() {
-        let client = ArchClient::builder()
-            .timeout(Duration::from_secs(45))
+            .timeout(Duration::from_millis(250))
             .user_agent("my-app/2.0")
-            .build();
-        assert!(
-            client.is_ok(),
-            "ArchClientBuilder with all options should succeed"
-        );
+            .health_check_timeout(Duration::from_secs(10))
+            .retry_policy(RetryPolicy {
+                max_retries: 7,
+                ..Default::default()
+            })
+            .build()
+            .expect("client");
+
+        assert_eq!(client.timeout, Duration::from_millis(250));
+        assert_eq!(client.user_agent, "my-app/2.0");
+        assert_eq!(client.health_check_timeout, Duration::from_secs(10));
+        assert_eq!(client.retry_policy().max_retries, 7);
+
+        let get = |page: &str| client.http_client().get(format!("{}/{page}", server.uri()));
+        let agent = get("agent").timeout(Duration::from_secs(30)).send().await;
+        assert_eq!(agent.expect("agent").status(), 200);
+        assert!(get("slow").send().await.expect_err("slow").is_timeout());
     }
 
     #[test]
-    fn test_arch_client_aur_access() {
-        let client = ArchClient::new().expect("client creation should succeed");
-        let _aur = client.aur();
-        // Just verify we can get the Aur wrapper
+    /// What: `ArchClient::new` builds a client with the documented defaults.
+    ///
+    /// Inputs:
+    /// - No configuration.
+    ///
+    /// Output:
+    /// - Default timeouts, user agent and retry policy, and no cache.
+    ///
+    /// Details:
+    /// - The only offline test that calls `new` itself; the others use the builder.
+    fn new_uses_the_defaults() {
+        let client = ArchClient::new().expect("client");
+        assert_eq!(client.timeout, Duration::from_secs(30));
+        assert_eq!(client.health_check_timeout, Duration::from_secs(5));
+        assert_eq!(client.user_agent, DEFAULT_USER_AGENT);
+        assert_eq!(client.retry_policy().max_retries, 3);
+        assert!(client.cache().is_none());
     }
 
     #[test]
@@ -1996,19 +2010,6 @@ mod tests {
         assert!(policy.retry_info);
         assert!(policy.retry_comments);
         assert!(policy.retry_pkgbuild);
-    }
-
-    #[test]
-    fn test_arch_client_builder_retry_policy() {
-        let policy = RetryPolicy {
-            max_retries: 5,
-            ..Default::default()
-        };
-        let client = ArchClient::builder().retry_policy(policy).build();
-        assert!(
-            client.is_ok(),
-            "ArchClientBuilder with retry policy should succeed"
-        );
     }
 
     #[test]
@@ -2047,58 +2048,146 @@ mod tests {
         assert!(client.retry_policy().retry_search); // Other operations still enabled
     }
 
-    #[test]
-    fn test_retry_policy_clone() {
-        let policy1 = RetryPolicy::default();
-        let policy2 = policy1.clone();
-        assert_eq!(policy1.max_retries, policy2.max_retries);
-        assert_eq!(policy1.enabled, policy2.enabled);
+    /// What: Build a client that cannot reach any server.
+    ///
+    /// Inputs:
+    /// - `cache_config`: Cache settings of the client.
+    ///
+    /// Output:
+    /// - A client whose only route is a closed loopback port, without retries.
+    ///
+    /// Details:
+    /// - Every request fails at once, so an `Ok` answer can only come from the cache.
+    fn offline_client(cache_config: CacheConfig) -> ArchClient {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let closed = listener.local_addr().expect("address");
+        drop(listener);
+        let http = ReqwestClient::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{closed}")).expect("proxy url"))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("http client");
+        ArchClient::builder()
+            .http_client(http)
+            .retry_enabled(false)
+            .cache_config(cache_config)
+            .build()
+            .expect("client")
     }
 
     #[tokio::test]
-    #[ignore = "reaches aur.archlinux.org; run manually with --ignored"]
-    async fn test_health_check_integration() {
-        // Integration test - requires network
-        let client = ArchClient::new().expect("client creation should succeed");
-        let result = client.health_check().await;
-        // Don't assert success - network may not be available in CI
-        // Just verify it doesn't panic and returns a Result
-        if result.is_ok() {
-            // Network is available and health check succeeded
-        } else {
-            // Network is not available or health check failed
-            // This is acceptable in CI environments
-        }
+    /// What: The health methods report an unreachable service.
+    ///
+    /// Inputs:
+    /// - A client without a route to the AUR.
+    ///
+    /// Output:
+    /// - `health_status` is `Unreachable` and `health_check` is `false`; neither is an error.
+    ///
+    /// Details:
+    /// - The classification of real replies is tested in `health.rs`.
+    async fn health_methods_report_unreachable_service() {
+        let _limiter = LimiterReset::new();
+        let client = offline_client(CacheConfig::default());
+        let status = client.health_status().await.expect("status");
+        assert_eq!(status.aur_api, crate::types::ServiceStatus::Unreachable);
+        assert!(!client.health_check().await.expect("check"));
+    }
+
+    /// What: Store one entry per cached AUR operation for `yay`.
+    ///
+    /// Inputs:
+    /// - `client`: Client with a cache.
+    ///
+    /// Output:
+    /// - None; the entries are in the client's cache.
+    ///
+    /// Details:
+    /// - Every value is marked `cached`, which no server would send.
+    fn seed_cached_replies(client: &ArchClient) {
+        use crate::cache::{
+            cache_key_comments, cache_key_info, cache_key_pkgbuild, cache_key_search,
+        };
+        let cache = client.cache().expect("cache");
+        let ttl = Duration::from_mins(5);
+        let search = serde_json::json!([{
+            "name": "yay", "version": "cached", "description": "", "popularity": null,
+            "out_of_date": null, "orphaned": false, "maintainer": null
+        }]);
+        let info = vec![crate::types::AurPackageDetails {
+            name: "yay".to_string(),
+            version: "cached".to_string(),
+            ..Default::default()
+        }];
+        let comments = serde_json::json!([{"author": "a", "date": "d", "content": "cached"}]);
+        cache
+            .set(&cache_key_search("yay"), &search, ttl)
+            .expect("search");
+        cache
+            .set(&cache_key_info(&["yay"]), &info, ttl)
+            .expect("info");
+        cache
+            .set(&cache_key_comments("yay"), &comments, ttl)
+            .expect("comments");
+        cache
+            .set(&cache_key_pkgbuild("yay"), &"cached".to_string(), ttl)
+            .expect("pkgbuild");
     }
 
     #[tokio::test]
-    #[ignore = "reaches aur.archlinux.org; run manually with --ignored"]
-    async fn test_health_status_integration() {
-        // Integration test - requires network
-        let client = ArchClient::new().expect("client creation should succeed");
-        let result = client.health_status().await;
-        // Don't assert success - network may not be available in CI
-        // Just verify it doesn't panic and returns a Result
-        if let Ok(status) = result {
-            // Verify status has valid structure
-            let _ = status.aur_api;
-            let _ = status.latency;
-            let _ = status.checked_at;
-        } else {
-            // Network is not available or health check failed
-            // This is acceptable in CI environments
-        }
-    }
-
-    #[test]
-    fn test_arch_client_builder_health_check_timeout() {
-        let client = ArchClient::builder()
-            .health_check_timeout(Duration::from_secs(10))
-            .build();
-        assert!(
-            client.is_ok(),
-            "ArchClientBuilder with health_check_timeout should succeed"
+    /// What: A cached reply is returned without a request.
+    ///
+    /// Inputs:
+    /// - A client without a route to the AUR and one cached entry per operation.
+    ///
+    /// Output:
+    /// - All four operations return the cached value.
+    ///
+    /// Details:
+    /// - A lookup that is skipped or uses another key ends in a connection error.
+    async fn cached_replies_need_no_request() {
+        let _limiter = LimiterReset::new();
+        let client = offline_client(CacheConfig {
+            enable_search: true,
+            enable_info: true,
+            enable_comments: true,
+            enable_pkgbuild: true,
+            ..CacheConfig::default()
+        });
+        seed_cached_replies(&client);
+        let aur = client.aur();
+        assert_eq!(
+            aur.search("yay").await.expect("search")[0].version,
+            "cached"
         );
+        assert_eq!(aur.info(&["yay"]).await.expect("info")[0].version, "cached");
+        assert_eq!(
+            aur.comments("yay").await.expect("comments")[0].content,
+            "cached"
+        );
+        assert_eq!(aur.pkgbuild("yay").await.expect("pkgbuild"), "cached");
+    }
+
+    #[tokio::test]
+    /// What: An operation whose cache is disabled does not read cached entries.
+    ///
+    /// Inputs:
+    /// - The same entries, but every `enable_*` flag is off.
+    ///
+    /// Output:
+    /// - All four operations try the network and fail.
+    ///
+    /// Details:
+    /// - The client has no route to the AUR, so an `Ok` would prove a cache read.
+    async fn disabled_operations_ignore_the_cache() {
+        let _limiter = LimiterReset::new();
+        let client = offline_client(CacheConfig::default());
+        seed_cached_replies(&client);
+        let aur = client.aur();
+        assert!(aur.search("yay").await.is_err());
+        assert!(aur.info(&["yay"]).await.is_err());
+        assert!(aur.comments("yay").await.is_err());
+        assert!(aur.pkgbuild("yay").await.is_err());
     }
 
     #[test]
@@ -2195,19 +2284,36 @@ mod tests {
     }
 
     #[test]
+    /// What: `ARCH_TOOLKIT_CACHE_SIZE` limits the memory cache of the built client.
+    ///
+    /// Inputs:
+    /// - Size 1 from the environment, merged over a cache configuration set in code.
+    ///
+    /// Output:
+    /// - The second entry evicts the first.
+    ///
+    /// Details:
+    /// - `with_env` comes after `cache_config`, because a later `cache_config` replaces the
+    ///   value from the environment.
     fn test_arch_client_builder_from_env_cache_size() {
         let env = lock_env();
-        env.set("ARCH_TOOLKIT_CACHE_SIZE", "200");
-        let cache_config = crate::cache::CacheConfigBuilder::new()
-            .enable_search(true)
-            .build();
-        let client = ArchClientBuilder::from_env()
-            .cache_config(cache_config)
-            .build();
-        assert!(
-            client.is_ok(),
-            "ArchClientBuilder::from_env() with cache size should succeed"
-        );
+        env.set("ARCH_TOOLKIT_CACHE_SIZE", "1");
+        let client = ArchClient::builder()
+            .cache_config(CacheConfig {
+                enable_search: true,
+                ..CacheConfig::default()
+            })
+            .with_env()
+            .build()
+            .expect("client");
+        let cache = client.cache().expect("cache");
+        for key in ["search:first", "search:second"] {
+            cache
+                .set(key, &"v".to_string(), Duration::from_mins(5))
+                .expect("set");
+        }
+        assert_eq!(cache.get::<String>("search:first"), None);
+        assert_eq!(cache.get::<String>("search:second").as_deref(), Some("v"));
     }
 
     #[test]

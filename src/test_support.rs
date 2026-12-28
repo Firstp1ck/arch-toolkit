@@ -242,14 +242,14 @@ impl FakeTools {
     /// - The script runs under `/bin/bash` with its own `PATH=/usr/bin:/bin`, so it works
     ///   while the test `PATH` contains only the fake directory.
     /// - A prelude logs each call to `.invocations.log` (program name, then each argument
-    ///   after a `\x1f` separator, one `printf` per argument so a call without arguments
-    ///   logs none). Arguments containing newlines are not supported.
+    ///   after a `\x1f` separator) with a single write, so calls running at the same time
+    ///   cannot mix their lines. Arguments containing newlines are not supported.
     /// - Example body for timeout tests: `exec sleep 3600`.
     pub fn script(&self, name: &str, body: &str) -> PathBuf {
         let path = self.bin_dir().join(name);
         let log = shell_quote(&self.log_path().to_string_lossy());
         let content = format!(
-            "#!/bin/bash\nexport PATH=/usr/bin:/bin\n{{ printf '%s' \"${{0##*/}}\"; for arg in \"$@\"; do printf '\\x1f%s' \"$arg\"; done; printf '\\n'; }} >> {log}\n{body}"
+            "#!/bin/bash\nexport PATH=/usr/bin:/bin\nline=\"${{0##*/}}\"; if (($#)); then printf -v rest '\\x1f%s' \"$@\"; line+=\"$rest\"; fi; printf '%s\\n' \"$line\" >> {log}\n{body}"
         );
         let staging_dir = self.dir.path().join(".staging");
         std::fs::create_dir_all(&staging_dir).expect("create fake-tool staging directory");

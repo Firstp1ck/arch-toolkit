@@ -9,7 +9,7 @@ use super::date::normalize_feed_date;
 /// URL of the official Arch Linux news RSS feed.
 pub const ARCH_NEWS_FEED_URL: &str = "https://archlinux.org/feeds/news/";
 
-/// What: Extract the substring between two markers.
+/// What: Borrow the substring between two markers without allocating.
 ///
 /// Inputs:
 /// - `s`: Haystack to search.
@@ -17,15 +17,14 @@ pub const ARCH_NEWS_FEED_URL: &str = "https://archlinux.org/feeds/news/";
 /// - `end`: Closing marker (searched after `start`).
 ///
 /// Output:
-/// - `Some(inner)` when both markers are found in order, `None` otherwise.
+/// - `Some(&str)` when both markers are found in order, `None` otherwise.
 ///
 /// Details:
-/// - Ported from Pacsea's `news/utils.rs`; used for lightweight feed parsing
-///   without a full XML parser dependency.
-pub fn extract_between(s: &str, start: &str, end: &str) -> Option<String> {
+/// - Used internally by feed parsers to avoid temporary `String` allocations.
+pub(super) fn extract_between_str<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
     let i = s.find(start)? + start.len();
     let j = s[i..].find(end)? + i;
-    Some(s[i..j].to_string())
+    Some(&s[i..j])
 }
 
 /// What: Decode the five predefined XML entities in feed text.
@@ -45,12 +44,35 @@ pub fn unescape_xml(s: &str) -> String {
         .strip_prefix("<![CDATA[")
         .and_then(|rest| rest.strip_suffix("]]>"))
         .unwrap_or(s);
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&")
+    let Some(first_amp) = s.find('&') else {
+        return s.to_string();
+    };
+    let mut out = String::with_capacity(s.len());
+    out.push_str(&s[..first_amp]);
+    let mut rest = &s[first_amp..];
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        let matched = [
+            ("&lt;", '<'),
+            ("&gt;", '>'),
+            ("&quot;", '"'),
+            ("&apos;", '\''),
+            ("&#39;", '\''),
+            ("&amp;", '&'),
+        ]
+        .into_iter()
+        .find_map(|(entity, ch)| after.strip_prefix(entity).map(|tail| (ch, tail)));
+        if let Some((ch, tail)) = matched {
+            out.push(ch);
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// What: Parse Arch Linux news RSS content into news items.
@@ -88,7 +110,7 @@ pub fn parse_arch_news_rss(
     limit: usize,
     cutoff_date: Option<&str>,
 ) -> Vec<ArchNewsItem> {
-    let mut items: Vec<ArchNewsItem> = Vec::new();
+    let mut items: Vec<ArchNewsItem> = Vec::with_capacity(limit.min(64));
     let mut pos = 0;
     while items.len() < limit {
         let Some(start) = body[pos..].find("<item>") else {
@@ -97,22 +119,20 @@ pub fn parse_arch_news_rss(
         let s = pos + start;
         let end = body[s..].find("</item>").map_or(body.len(), |e| s + e + 7);
         let chunk = &body[s..end];
-        let title = extract_between(chunk, "<title>", "</title>")
-            .map(|t| unescape_xml(&t))
-            .unwrap_or_default();
-        let link = extract_between(chunk, "<link>", "</link>")
-            .map(|l| l.trim().to_string())
-            .unwrap_or_default();
-        let raw_date = extract_between(chunk, "<pubDate>", "</pubDate>")
-            .map(|d| d.trim().to_string())
-            .unwrap_or_default();
-        let date = normalize_feed_date(&raw_date);
+        let raw_date = extract_between_str(chunk, "<pubDate>", "</pubDate>").map_or("", str::trim);
+        let date = normalize_feed_date(raw_date);
         // Early date filtering: stop when items become older than the cutoff
         if let Some(cutoff) = cutoff_date
             && date.as_str() < cutoff
         {
             break;
         }
+        let title = extract_between_str(chunk, "<title>", "</title>")
+            .map(unescape_xml)
+            .unwrap_or_default();
+        let link = extract_between_str(chunk, "<link>", "</link>")
+            .map(|l| l.trim().to_string())
+            .unwrap_or_default();
         items.push(ArchNewsItem {
             date,
             title,

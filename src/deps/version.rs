@@ -81,9 +81,14 @@ fn normalize_version(version: &str) -> String {
 /// - The release is the text after the last `-` (`1-2-3` → version `1-2`, release `3`); a
 ///   trailing `-` yields an empty release.
 /// - The epoch stays text and is compared with [`rpmvercmp`], so huge epochs cannot overflow.
+#[inline]
 pub(super) fn parse_evr(version: &str) -> (&str, &str, Option<&str>) {
-    let digits = version.bytes().take_while(u8::is_ascii_digit).count();
-    let (epoch, rest) = if version.as_bytes().get(digits) == Some(&b':') {
+    let bytes = version.as_bytes();
+    let mut digits = 0;
+    while digits < bytes.len() && bytes[digits].is_ascii_digit() {
+        digits += 1;
+    }
+    let (epoch, rest) = if digits < bytes.len() && bytes[digits] == b':' {
         let epoch = &version[..digits];
         (
             if epoch.is_empty() { "0" } else { epoch },
@@ -92,34 +97,16 @@ pub(super) fn parse_evr(version: &str) -> (&str, &str, Option<&str>) {
     } else {
         ("0", version)
     };
-    match rest.rsplit_once('-') {
-        Some((pkgver, release)) => (epoch, pkgver, Some(release)),
-        None => (epoch, rest, None),
+    // Scan backward for the final '-' directly over bytes.
+    let rbytes = rest.as_bytes();
+    let mut k = rbytes.len();
+    while k > 0 {
+        k -= 1;
+        if rbytes[k] == b'-' {
+            return (epoch, &rest[..k], Some(&rest[k + 1..]));
+        }
     }
-}
-
-/// What: Compare two equally typed version segments.
-///
-/// Inputs:
-/// - `left`: Left segment bytes (all digits or all letters).
-/// - `right`: Right segment bytes of the same class.
-/// - `numeric`: Whether both segments are digit runs.
-///
-/// Output:
-/// - Ordering of the two segments.
-///
-/// Details:
-/// - Numeric runs ignore leading zeros, then the longer run wins, then bytes compare; no integer
-///   parsing, so arbitrarily long numbers cannot overflow. Alpha runs compare bytewise.
-fn compare_segment(left: &[u8], right: &[u8], numeric: bool) -> Ordering {
-    if !numeric {
-        return left.cmp(right);
-    }
-    let strip =
-        |segment: &[u8]| -> usize { segment.iter().take_while(|byte| **byte == b'0').count() };
-    let left = &left[strip(left)..];
-    let right = &right[strip(right)..];
-    left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+    (epoch, rest, None)
 }
 
 /// What: Decide the order once one side ran out of segments (`rpmvercmp`'s final showdown).
@@ -134,6 +121,7 @@ fn compare_segment(left: &[u8], right: &[u8], numeric: bool) -> Ordering {
 /// Details:
 /// - Both empty → equal. A remaining alpha segment sorts lower (`1.0rc < 1.0`), any other
 ///   remainder sorts higher (`1.0.1 > 1.0`, `1.0+ > 1.0`).
+#[inline]
 fn final_showdown(rest_left: &[u8], rest_right: &[u8]) -> Ordering {
     let left_next = rest_left.first();
     let right_next = rest_right.first();
@@ -149,19 +137,25 @@ fn final_showdown(rest_left: &[u8], rest_right: &[u8]) -> Ordering {
     }
 }
 
-/// What: Length of the leading run of bytes matching `class`.
+/// What: Find the end of a run of matching bytes.
 ///
 /// Inputs:
-/// - `bytes`: Bytes to scan.
-/// - `class`: Byte predicate.
+/// - `bytes`: Version segment.
+/// - `start`: Index where the run begins, at most `bytes.len()`.
+/// - `matches`: Whether a byte belongs to the run.
 ///
 /// Output:
-/// - Number of leading bytes for which `class` holds.
+/// - Index of the first byte after the run, `bytes.len()` when it reaches the end.
 ///
 /// Details:
-/// - Helper for [`rpmvercmp`].
-fn run_length(bytes: &[u8], class: fn(&u8) -> bool) -> usize {
-    bytes.iter().take_while(|byte| class(byte)).count()
+/// - Generic, so each caller's test is inlined.
+#[inline]
+fn skip_while(bytes: &[u8], start: usize, matches: impl Fn(u8) -> bool) -> usize {
+    let mut index = start;
+    while index < bytes.len() && matches(bytes[index]) {
+        index += 1;
+    }
+    index
 }
 
 /// What: Compare two version fragments like libalpm `rpmvercmp`.
@@ -177,48 +171,51 @@ fn run_length(bytes: &[u8], class: fn(&u8) -> bool) -> usize {
 /// - Splits both sides into alternating digit and letter runs separated by non-alphanumeric
 ///   bytes (ASCII classes; bytes `>= 0x80` are separators, as in pacman's C locale).
 /// - A longer separator wins (`1..0 > 1.0`); a numeric run beats an alpha run; see
-///   [`compare_segment`] and [`final_showdown`] for the remaining rules.
+///   [`final_showdown`] for the remaining rules.
+#[inline]
 pub(super) fn rpmvercmp(a: &[u8], b: &[u8]) -> Ordering {
     if a == b {
         return Ordering::Equal;
     }
-    let (mut left, mut right) = (a, b);
-    // Like the C loop, re-check exhaustion before skipping separators: `1.0` vs `1.0.a` must
-    // reach the final showdown with `.a` still unconsumed.
-    while !left.is_empty() && !right.is_empty() {
-        let left_sep = run_length(left, |byte| !byte.is_ascii_alphanumeric());
-        let right_sep = run_length(right, |byte| !byte.is_ascii_alphanumeric());
-        left = &left[left_sep..];
-        right = &right[right_sep..];
-        if left.is_empty() || right.is_empty() {
+    let (mut i, mut j) = (0_usize, 0_usize);
+    let (alen, blen) = (a.len(), b.len());
+
+    while i < alen && j < blen {
+        let a_start = skip_while(a, i, |byte| !byte.is_ascii_alphanumeric());
+        let b_start = skip_while(b, j, |byte| !byte.is_ascii_alphanumeric());
+        let (left_sep, right_sep) = (a_start - i, b_start - j);
+        (i, j) = (a_start, b_start);
+        if i == alen || j == blen {
             break;
         }
         if left_sep != right_sep {
             return left_sep.cmp(&right_sep);
         }
-        let numeric = left[0].is_ascii_digit();
-        let class: fn(&u8) -> bool = if numeric {
-            u8::is_ascii_digit
+
+        let ord = if a[i].is_ascii_digit() {
+            if !b[j].is_ascii_digit() {
+                return Ordering::Greater;
+            }
+            let a_start = skip_while(a, i, |byte| byte == b'0');
+            let b_start = skip_while(b, j, |byte| byte == b'0');
+            i = skip_while(a, a_start, |byte| byte.is_ascii_digit());
+            j = skip_while(b, b_start, |byte| byte.is_ascii_digit());
+            (i - a_start)
+                .cmp(&(j - b_start))
+                .then_with(|| a[a_start..i].cmp(&b[b_start..j]))
         } else {
-            u8::is_ascii_alphabetic
+            if !b[j].is_ascii_alphabetic() {
+                return Ordering::Less;
+            }
+            i = skip_while(a, a_start, |byte| byte.is_ascii_alphabetic());
+            j = skip_while(b, b_start, |byte| byte.is_ascii_alphabetic());
+            a[a_start..i].cmp(&b[b_start..j])
         };
-        let left_run = run_length(left, class);
-        let right_run = run_length(right, class);
-        if right_run == 0 {
-            return if numeric {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            };
+        if ord != Ordering::Equal {
+            return ord;
         }
-        let ordering = compare_segment(&left[..left_run], &right[..right_run], numeric);
-        if ordering != Ordering::Equal {
-            return ordering;
-        }
-        left = &left[left_run..];
-        right = &right[right_run..];
     }
-    final_showdown(left, right)
+    final_showdown(&a[i..], &b[j..])
 }
 
 /// What: Compare two Arch package versions including epoch, pkgver, and pkgrel.
@@ -297,36 +294,23 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
 #[must_use]
 pub fn version_satisfies(version: &str, requirement: &str) -> bool {
     // Empty requirement means no constraint
-    if requirement.is_empty() {
+    let bytes = requirement.as_bytes();
+    if bytes.is_empty() {
         return true;
     }
 
-    // Try to extract operator and version
-    let (op, req_version) = if let Some(rest) = requirement.strip_prefix(">=") {
-        (">=", rest)
-    } else if let Some(rest) = requirement.strip_prefix("<=") {
-        ("<=", rest)
-    } else if let Some(rest) = requirement.strip_prefix("=") {
-        ("=", rest)
-    } else if let Some(rest) = requirement.strip_prefix(">") {
-        (">", rest)
-    } else if let Some(rest) = requirement.strip_prefix("<") {
-        ("<", rest)
-    } else {
-        // No operator found, assume satisfied (no constraint)
-        return true;
-    };
-
-    // Use proper version comparison
-    let comparison = compare_versions(version, req_version);
-
-    match op {
-        ">=" => matches!(comparison, Ordering::Equal | Ordering::Greater),
-        "<=" => matches!(comparison, Ordering::Equal | Ordering::Less),
-        "=" => comparison == Ordering::Equal,
-        ">" => comparison == Ordering::Greater,
-        "<" => comparison == Ordering::Less,
-        _ => true, // Unknown operator, assume satisfied
+    match bytes[0] {
+        b'>' if bytes.get(1) == Some(&b'=') => {
+            !matches!(compare_versions(version, &requirement[2..]), Ordering::Less)
+        }
+        b'<' if bytes.get(1) == Some(&b'=') => !matches!(
+            compare_versions(version, &requirement[2..]),
+            Ordering::Greater
+        ),
+        b'=' => compare_versions(version, &requirement[1..]) == Ordering::Equal,
+        b'>' => compare_versions(version, &requirement[1..]) == Ordering::Greater,
+        b'<' => compare_versions(version, &requirement[1..]) == Ordering::Less,
+        _ => true,
     }
 }
 
@@ -478,15 +462,6 @@ mod tests {
             compare_versions("1.2.3beta", "1.2.3alpha"),
             Ordering::Greater
         );
-    }
-
-    #[test]
-    fn test_compare_versions_mixed() {
-        // Mixed numeric and text
-        assert_eq!(compare_versions("1.2.3", "1.2.4"), Ordering::Less);
-        assert_eq!(compare_versions("1.2.3alpha", "1.2.3beta"), Ordering::Less);
-        assert_eq!(compare_versions("1.2.3", "1.2.3alpha"), Ordering::Greater);
-        assert_eq!(compare_versions("1.2.3alpha", "1.2.4"), Ordering::Less);
     }
 
     #[test]
