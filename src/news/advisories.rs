@@ -3,7 +3,7 @@
 use crate::error::Result;
 use crate::types::news::{AdvisorySeverity, SecurityAdvisory};
 
-use super::arch::{extract_between, unescape_xml};
+use super::arch::{extract_between_str, unescape_xml};
 use super::date::normalize_feed_date;
 
 /// URL of the official Arch Linux security advisory Atom feed.
@@ -57,30 +57,31 @@ pub fn parse_advisories_atom(
         let end = body[s..].find("</entry>").map_or(body.len(), |e| s + e + 8);
         let chunk = &body[s..end];
 
-        let title = extract_between(chunk, "<title>", "</title>")
-            .map(|t| unescape_xml(&t))
-            .unwrap_or_default();
-        let link = extract_link_href(chunk).unwrap_or_default();
-        let raw_date = extract_between(chunk, "<updated>", "</updated>")
-            .or_else(|| extract_between(chunk, "<published>", "</published>"))
-            .unwrap_or_default();
-        let date = normalize_feed_date(&raw_date);
+        let raw_date = extract_between_str(chunk, "<updated>", "</updated>")
+            .or_else(|| extract_between_str(chunk, "<published>", "</published>"))
+            .unwrap_or("");
+        let date = normalize_feed_date(raw_date);
         // Early date filtering: stop when entries become older than the cutoff
         if let Some(cutoff) = cutoff_date
             && date.as_str() < cutoff
         {
             break;
         }
-        let summary = extract_between(chunk, "<summary>", "</summary>")
-            .map(|t| unescape_xml(&t))
+        let title = extract_between_str(chunk, "<title>", "</title>")
+            .map(unescape_xml)
+            .unwrap_or_default();
+        let link = extract_link_href(chunk).unwrap_or_default();
+        let summary = extract_between_str(chunk, "<summary>", "</summary>")
+            .map(unescape_xml)
             .filter(|t| !t.is_empty());
-        let entry_id = extract_between(chunk, "<id>", "</id>")
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
+        let entry_id = extract_between_str(chunk, "<id>", "</id>")
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
         let id = entry_id.clone().unwrap_or_else(|| {
             if link.is_empty() {
                 if title.is_empty() {
-                    raw_date.clone()
+                    raw_date.to_string()
                 } else {
                     title.clone()
                 }
@@ -323,17 +324,18 @@ fn parse_content_fields(content: &str) -> (AdvisorySeverity, Vec<String>) {
             continue;
         };
         let value = value.trim().trim_end_matches("</pre>").trim();
-        match key.trim().to_ascii_lowercase().as_str() {
-            "severity" => severity = AdvisorySeverity::parse(value),
-            "package" | "packages" => {
-                packages = value
-                    .split_whitespace()
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(ToString::to_string)
-                    .collect();
-            }
-            _ => {}
+        let key_trimmed = key.trim();
+        if key_trimmed.eq_ignore_ascii_case("severity") {
+            severity = AdvisorySeverity::parse(value);
+        } else if key_trimmed.eq_ignore_ascii_case("package")
+            || key_trimmed.eq_ignore_ascii_case("packages")
+        {
+            packages = value
+                .split_whitespace()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(ToString::to_string)
+                .collect();
         }
         if severity != AdvisorySeverity::Unknown && !packages.is_empty() {
             break;
@@ -399,13 +401,21 @@ fn extract_packages(title: &str) -> Vec<String> {
 /// - The Atom feed usually omits severity, so `Unknown` is the common case
 ///   (matching Pacsea's behavior).
 fn extract_severity(title: &str, summary: Option<&str>) -> AdvisorySeverity {
+    const PATTERNS: [(&str, &str, AdvisorySeverity); 4] = [
+        (
+            "(critical)",
+            "severity: critical",
+            AdvisorySeverity::Critical,
+        ),
+        ("(high)", "severity: high", AdvisorySeverity::High),
+        ("(medium)", "severity: medium", AdvisorySeverity::Medium),
+        ("(low)", "severity: low", AdvisorySeverity::Low),
+    ];
     for text in [Some(title), summary].into_iter().flatten() {
         let lower = text.to_ascii_lowercase();
-        for candidate in ["critical", "high", "medium", "low"] {
-            if lower.contains(&format!("({candidate})"))
-                || lower.contains(&format!("severity: {candidate}"))
-            {
-                return AdvisorySeverity::parse(candidate);
+        for (paren, label, severity) in PATTERNS {
+            if lower.contains(paren) || lower.contains(label) {
+                return severity;
             }
         }
     }

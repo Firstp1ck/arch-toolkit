@@ -1,5 +1,7 @@
 //! Safe, bounded HTML-to-text extraction for news article pages.
 
+use std::borrow::Cow;
+
 use crate::error::{ArchToolkitError, Result};
 
 /// Maximum HTML response size accepted for one article extraction.
@@ -35,7 +37,7 @@ const MAX_LINK_BYTES: usize = 4 * 1024;
 pub fn extract_article_text(html: &str, base_url: &str) -> Result<String> {
     ensure_article_input_bound(html)?;
     let base = parse_article_base_url(base_url)?;
-    let mut extractor = ArticleTextExtractor::new();
+    let mut extractor = ArticleTextExtractor::with_capacity((html.len() / 8).min(32 * 1024));
     scan_article_html(html, &base, &mut extractor)?;
     extractor.finish()
 }
@@ -315,12 +317,14 @@ fn scan_html_comment(input: &str, terminator_absent: bool) -> CommentToken<'_> {
 /// Details:
 /// - Quoted attribute values may contain `>` and must not terminate a tag.
 fn find_tag_end(input: &str) -> Option<usize> {
-    let mut quote = None;
-    for (index, character) in input.char_indices().skip(1) {
-        match (quote, character) {
-            (None, '\'' | '"') => quote = Some(character),
-            (Some(active), current) if active == current => quote = None,
-            (None, '>') => return Some(index),
+    let mut quote = 0_u8;
+    // why: ASCII quotes and `>` cannot appear inside multi-byte UTF-8 sequences, so scanning
+    // bytes matches `char_indices()` while skipping UTF-8 decoding.
+    for (offset, &byte) in input.as_bytes().get(1..)?.iter().enumerate() {
+        match (quote, byte) {
+            (0, b'\'' | b'"') => quote = byte,
+            (active, current) if active == current => quote = 0,
+            (0, b'>') => return Some(offset + 1),
             _ => {}
         }
     }
@@ -344,6 +348,9 @@ struct OpenLink {
     destination: Option<String>,
 }
 
+/// Longest tag name recognized by the article extractor (`"blockquote"`).
+const MAX_KNOWN_TAG_LEN: usize = 10;
+
 /// What: Maintain bounded structural state while scanning article HTML.
 ///
 /// Inputs:
@@ -359,7 +366,7 @@ struct ArticleTextExtractor {
     /// Accumulated extracted text.
     output: String,
     /// Nested tags whose text must be discarded.
-    suppressed_tags: Vec<String>,
+    suppressed_tags: Vec<&'static str>,
     /// Nesting depth for preformatted code blocks.
     pre_depth: usize,
     /// Nesting depth for inline code tags outside preformatted blocks.
@@ -369,18 +376,19 @@ struct ArticleTextExtractor {
 }
 
 impl ArticleTextExtractor {
-    /// What: Create empty extraction state.
+    /// What: Create empty extraction state with a pre-sized output buffer.
     ///
-    /// Inputs: None.
+    /// Inputs:
+    /// - `capacity`: Initial byte capacity for the accumulated text buffer.
     ///
     /// Output:
     /// - Fresh parser state with no visible text or open structures.
     ///
     /// Details:
     /// - All state remains local to one extraction call.
-    const fn new() -> Self {
+    fn with_capacity(capacity: usize) -> Self {
         Self {
-            output: String::new(),
+            output: String::with_capacity(capacity),
             suppressed_tags: Vec::new(),
             pre_depth: 0,
             inline_code_depth: 0,
@@ -401,6 +409,9 @@ impl ArticleTextExtractor {
     /// - Text inside suppressed elements is ignored.
     fn append_text(&mut self, text: &str) -> Result<()> {
         if !self.suppressed_tags.is_empty() || text.is_empty() {
+            return Ok(());
+        }
+        if self.pre_depth == 0 && text.bytes().all(|b| b.is_ascii_whitespace()) {
             return Ok(());
         }
         let decoded = decode_html_entities(text);
@@ -430,18 +441,27 @@ impl ArticleTextExtractor {
     /// - Unknown tags are ignored while their text remains visible.
     /// - Script-like elements are suppressed before their content is observed.
     fn handle_tag(&mut self, raw_tag: &str, base_url: &reqwest::Url) -> Result<()> {
-        let Some((tag_name, attributes, closing, self_closing)) = parse_tag(raw_tag) else {
+        let Some((raw_name, attributes, closing, self_closing)) = parse_tag(raw_tag) else {
             return Ok(());
         };
-        if self.handle_suppressed_tag(&tag_name, closing, self_closing) {
+        if raw_name.len() > MAX_KNOWN_TAG_LEN {
+            return Ok(());
+        }
+        // why: stack-lowercasing short ASCII tag names eliminates a String allocation per HTML tag.
+        let mut lower_buf = [0_u8; MAX_KNOWN_TAG_LEN];
+        for (dst, src) in lower_buf.iter_mut().zip(raw_name.bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let tag_name = std::str::from_utf8(&lower_buf[..raw_name.len()]).unwrap_or("");
+        if self.handle_suppressed_tag(tag_name, closing, self_closing) {
             return Ok(());
         }
         if closing {
-            self.close_tag(&tag_name)?;
+            self.close_tag(tag_name)?;
         } else {
-            self.open_tag(&tag_name, attributes, base_url)?;
+            self.open_tag(tag_name, attributes, base_url)?;
             if self_closing {
-                self.close_tag(&tag_name)?;
+                self.close_tag(tag_name)?;
             }
         }
         self.ensure_output_bound()
@@ -461,14 +481,17 @@ impl ArticleTextExtractor {
     /// - Nested suppressed tags are tracked by name, avoiding accidental exit
     ///   when malformed markup contains unrelated closing tags.
     fn handle_suppressed_tag(&mut self, tag_name: &str, closing: bool, self_closing: bool) -> bool {
-        if let Some(open_tag) = self.suppressed_tags.last() {
+        if let Some(&open_tag) = self.suppressed_tags.last() {
             if closing && open_tag == tag_name {
                 let _ = self.suppressed_tags.pop();
             }
             return true;
         }
-        if !closing && !self_closing && is_suppressed_tag(tag_name) {
-            self.suppressed_tags.push(tag_name.to_string());
+        if !closing
+            && !self_closing
+            && let Some(canonical) = suppressed_tag_static(tag_name)
+        {
+            self.suppressed_tags.push(canonical);
             return true;
         }
         false
@@ -642,12 +665,15 @@ impl ArticleTextExtractor {
     /// Details:
     /// - Punctuation following a link or word does not gain a spurious space.
     fn needs_word_separator(&self, word: &str) -> bool {
-        let Some(previous) = self.output.chars().last() else {
+        let Some(&last_byte) = self.output.as_bytes().last() else {
             return false;
         };
-        !previous.is_whitespace()
-            && !matches!(previous, '[' | '`')
-            && !word_starts_with_punctuation(word)
+        let prev_is_space_or_delim = if last_byte.is_ascii() {
+            char::from(last_byte).is_whitespace() || matches!(last_byte, b'[' | b'`')
+        } else {
+            self.output.chars().last().is_some_and(char::is_whitespace)
+        };
+        !prev_is_space_or_delim && !word_starts_with_punctuation(word)
     }
 
     /// What: Ensure a requested number of trailing line breaks.
@@ -661,10 +687,15 @@ impl ArticleTextExtractor {
     /// Details:
     /// - Whitespace before a block boundary is removed to keep output stable.
     fn ensure_line_breaks(&mut self, count: usize) {
-        while self.output.ends_with([' ', '\t']) {
-            let _ = self.output.pop();
-        }
-        let existing = self.output.chars().rev().take_while(|c| *c == '\n').count();
+        let trimmed_len = self.output.trim_end_matches([' ', '\t']).len();
+        self.output.truncate(trimmed_len);
+        let existing = self
+            .output
+            .as_bytes()
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\n')
+            .count();
         for _ in existing..count {
             self.output.push('\n');
         }
@@ -699,26 +730,31 @@ impl ArticleTextExtractor {
     /// - Trimmed human-readable article text.
     ///
     /// Details:
-    /// - Unterminated structures retain their already-visible label or code
-    ///   content but cannot create executable HTML.
-    fn finish(self) -> Result<String> {
+    /// - Trims in place so finalizing does not allocate a second full-size copy of `output`.
+    fn finish(mut self) -> Result<String> {
         self.ensure_output_bound()?;
-        Ok(self.output.trim().to_string())
+        let trimmed_end = self.output.trim_end().len();
+        self.output.truncate(trimmed_end);
+        let leading = self.output.len() - self.output.trim_start().len();
+        if leading > 0 {
+            self.output.drain(..leading);
+        }
+        Ok(self.output)
     }
 }
 
-/// What: Parse a tag into name, attributes, closing state, and self-closing state.
+/// What: Parse a tag into raw name, attributes, closing state, and self-closing state.
 ///
 /// Inputs:
 /// - `raw_tag`: Tag text excluding `<` and `>` delimiters.
 ///
 /// Output:
-/// - Normalized tag metadata, or `None` for declarations and malformed tags.
+/// - Borrowed tag metadata, or `None` for declarations and malformed tags.
 ///
 /// Details:
 /// - Tag names are restricted to ASCII HTML-style identifier characters to
 ///   keep downstream matching simple and deterministic.
-fn parse_tag(raw_tag: &str) -> Option<(String, &str, bool, bool)> {
+fn parse_tag(raw_tag: &str) -> Option<(&str, &str, bool, bool)> {
     let trimmed = raw_tag.trim();
     if trimmed.is_empty() || trimmed.starts_with('!') || trimmed.starts_with('?') {
         return None;
@@ -726,30 +762,32 @@ fn parse_tag(raw_tag: &str) -> Option<(String, &str, bool, bool)> {
     let closing = trimmed.starts_with('/');
     let without_marker = trimmed.trim_start_matches('/').trim_start();
     let name_end = without_marker
-        .find(|character: char| !is_tag_name_character(character))
+        .as_bytes()
+        .iter()
+        .position(|&b| !is_tag_name_byte(b))
         .unwrap_or(without_marker.len());
     if name_end == 0 {
         return None;
     }
-    let tag_name = without_marker[..name_end].to_ascii_lowercase();
+    let tag_name = &without_marker[..name_end];
     let attributes = &without_marker[name_end..];
     let self_closing = !closing && attributes.trim_end().ends_with('/');
     Some((tag_name, attributes, closing, self_closing))
 }
 
-/// What: Decide whether a character is valid in an HTML-style tag or attribute name.
+/// What: Decide whether a byte is valid in an HTML-style tag or attribute name.
 ///
 /// Inputs:
-/// - `character`: Candidate identifier character.
+/// - `byte`: Candidate ASCII byte.
 ///
 /// Output:
 /// - `true` for ASCII letters, digits, `-`, `_`, or `:`.
 ///
 /// Details:
-/// - Restricting names to these characters avoids treating punctuation in
-///   malformed markup as a supported tag or attribute.
-const fn is_tag_name_character(character: char) -> bool {
-    character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | ':')
+/// - Equivalent to checking `char::is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')`
+///   without UTF-8 decoding.
+const fn is_tag_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':')
 }
 
 /// What: Extract one case-insensitive attribute value from a raw tag suffix.
@@ -764,11 +802,13 @@ const fn is_tag_name_character(character: char) -> bool {
 /// Details:
 /// - Handles single-quoted, double-quoted, and unquoted values without using
 ///   a browser parser. Boolean and malformed attributes are ignored.
-fn attribute_value(attributes: &str, wanted: &str) -> Option<String> {
+fn attribute_value<'a>(attributes: &'a str, wanted: &str) -> Option<Cow<'a, str>> {
     let mut remaining = attributes.trim();
     while !remaining.is_empty() {
         let name_end = remaining
-            .find(|character: char| !is_tag_name_character(character))
+            .as_bytes()
+            .iter()
+            .position(|&b| !is_tag_name_byte(b))
             .unwrap_or(remaining.len());
         if name_end == 0 {
             let skip = remaining.chars().next().map_or(1, char::len_utf8);
@@ -851,24 +891,37 @@ fn resolve_http_link(base_url: &reqwest::Url, href: &str) -> Option<String> {
 /// - Prevents a URL containing parentheses or backslashes from injecting text
 ///   outside the generated link destination.
 fn escape_markdown_destination(url: &str) -> String {
-    url.replace('\\', "\\\\")
-        .replace('(', "\\(")
-        .replace(')', "\\)")
+    if !url.bytes().any(|b| matches!(b, b'\\' | b'(' | b')')) {
+        return url.to_string();
+    }
+    let mut out = String::with_capacity(url.len() + 4);
+    for ch in url.chars() {
+        if matches!(ch, '\\' | '(' | ')') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
-/// What: Identify tags whose contents are not article text.
+/// What: Identify tags whose contents are not article text and return their static name.
 ///
 /// Inputs:
-/// - `tag_name`: Normalized tag name.
+/// - `tag_name`: Lowercased tag name.
 ///
 /// Output:
-/// - `true` for tags that should suppress all nested text.
+/// - `Some(&'static str)` for tags that should suppress all nested text, else `None`.
 ///
 /// Details:
-/// - These tags commonly contain executable, styling, fallback, or templating
-///   content rather than readable article prose.
-fn is_suppressed_tag(tag_name: &str) -> bool {
-    matches!(tag_name, "script" | "style" | "template" | "noscript")
+/// - Returning a static slice lets `ArticleTextExtractor::suppressed_tags` avoid allocations.
+fn suppressed_tag_static(tag_name: &str) -> Option<&'static str> {
+    match tag_name {
+        "script" => Some("script"),
+        "style" => Some("style"),
+        "template" => Some("template"),
+        "noscript" => Some("noscript"),
+        _ => None,
+    }
 }
 
 /// What: Identify HTML tags that form visible text block boundaries.
@@ -928,16 +981,20 @@ fn word_starts_with_punctuation(word: &str) -> bool {
 /// Details:
 /// - Entity decoding happens before whitespace handling and link resolution so
 ///   visible text and relative query strings are represented correctly.
-fn decode_html_entities(input: &str) -> String {
+fn decode_html_entities(input: &str) -> Cow<'_, str> {
+    let Some(first_amp) = input.find('&') else {
+        return Cow::Borrowed(input);
+    };
     let mut output = String::with_capacity(input.len());
-    let mut remaining = input;
+    output.push_str(&input[..first_amp]);
+    let mut remaining = &input[first_amp..];
     while let Some(start) = remaining.find('&') {
         output.push_str(&remaining[..start]);
         let after_ampersand = &remaining[start + 1..];
         let Some(end) = after_ampersand.find(';') else {
             output.push('&');
             output.push_str(after_ampersand);
-            return output;
+            return Cow::Owned(output);
         };
         let entity = &after_ampersand[..end];
         if let Some(decoded) = decode_entity(entity) {
@@ -950,7 +1007,7 @@ fn decode_html_entities(input: &str) -> String {
         remaining = &after_ampersand[end + 1..];
     }
     output.push_str(remaining);
-    output
+    Cow::Owned(output)
 }
 
 /// What: Decode one named or numeric HTML entity.
@@ -1002,6 +1059,23 @@ fn decode_numeric_entity(entity: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::{CommentToken, MAX_ARTICLE_HTML_BYTES, extract_article_text, scan_html_comment};
+
+    #[test]
+    /// What: A vertical tab counts as whitespace before a link.
+    ///
+    /// Inputs:
+    /// - Preformatted text ending in U+000B, followed by a link.
+    ///
+    /// Output:
+    /// - No extra space before the link text.
+    ///
+    /// Details:
+    /// - `u8::is_ascii_whitespace` leaves U+000B out; `char::is_whitespace` does not.
+    fn vertical_tab_separates_words() {
+        let html = "<pre>&#11;<a href='/x'>link</a></pre>";
+        let text = extract_article_text(html, "https://archlinux.org/").expect("text");
+        assert!(text.contains("\u{b}[link]"), "{text:?}");
+    }
 
     #[test]
     /// What: Verify supported article structures become safe readable text.
