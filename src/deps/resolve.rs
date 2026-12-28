@@ -3,33 +3,24 @@
 //! This module provides functions to resolve dependencies for packages, determine
 //! dependency status, and handle batch operations for efficient dependency resolution.
 
-use crate::cli_operands::is_option_like;
+use crate::deps::deptest::DepTest;
 use crate::deps::graph::{
     DependencyMetadataProvider, intersect_requirement, resolve_dependency_graph,
 };
-use crate::deps::parse::{
-    optdepend_spec, parse_dep_spec, parse_pacman_si_conflict_specs, parse_pacman_si_deps,
-    parse_pacman_si_field_deps, parse_pacman_si_optdeps,
-};
-use crate::deps::pkgbuild::parse_pkgbuild_deps;
-use crate::deps::query::{
-    get_available_full_version, get_installed_full_version, get_installed_packages,
-    get_provided_packages, get_upgradable_packages, query_installed_package,
-};
+use crate::deps::host_facts::{HostFacts, HostState};
+use crate::deps::package_info::{batch_fetch_official_info, conflict_specs, fetch_root_info};
+use crate::deps::parse::parse_dep_spec;
+use crate::deps::query::{get_available_full_version, query_installed_package};
 use crate::deps::run_deptest;
-use crate::deps::source::{determine_dependency_source, is_system_package};
+use crate::deps::source::is_system_package;
 use crate::deps::version::version_satisfies;
 use crate::error::Result;
-use crate::process::ToolCommand;
 use crate::types::dependency::{
     Dependency, DependencyConstraintRange, DependencyGraphConfig, DependencyGraphResolution,
     DependencySource, DependencyStatus, PackageRef, PackageSource, ResolverConfig,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
-
-/// Type alias for PKGBUILD cache callback function.
-type PkgbuildCacheFn = dyn Fn(&str) -> Option<String> + Send + Sync;
 
 /// What: Evaluate a dependency's installation status relative to required versions.
 ///
@@ -83,43 +74,124 @@ pub fn determine_status<S: BuildHasher>(
     let installed_version = query_installed_package(name)
         .ok()
         .and_then(|(package, version)| (package == name).then_some(version));
-    let spec = format!("{name}{version_req}");
-    let locally_satisfied = version_req.is_empty()
-        || installed_version
-            .as_deref()
-            .is_some_and(|version| version_satisfies(version, version_req));
+    let ask = status_questions(name, version_req, in_sets, installed_version.as_deref());
+    let facts = StatusFacts {
+        in_sets,
+        installed_version: installed_version.as_deref(),
+        upgradable: upgradable.contains(name),
+        deptest: &run_deptest(&ask),
+    };
+    classify_status(name, version_req, &facts, || {
+        get_available_full_version(name)
+    })
+}
 
+/// What: Host data that decides a dependency's status.
+///
+/// Inputs:
+/// - Filled by [`determine_status`] for one dependency and by the resolver for many.
+///
+/// Output:
+/// - Read by [`classify_status`].
+///
+/// Details:
+/// - None.
+pub(super) struct StatusFacts<'a> {
+    /// Whether the name is in the installed or provided set.
+    pub in_sets: bool,
+    /// Full version of the installed package with exactly this name.
+    pub installed_version: Option<&'a str>,
+    /// Whether pacman reports the package as upgradable.
+    pub upgradable: bool,
+    /// Answers to [`status_questions`].
+    pub deptest: &'a DepTest,
+}
+
+/// What: Whether the installed version alone satisfies a requirement.
+///
+/// Inputs:
+/// - `version_req`: Requirement, or empty.
+/// - `installed_version`: Full version of the package with that exact name.
+///
+/// Output:
+/// - `true` without a requirement or when the version satisfies it.
+///
+/// Details:
+/// - None.
+fn locally_satisfied(version_req: &str, installed_version: Option<&str>) -> bool {
+    version_req.is_empty()
+        || installed_version.is_some_and(|version| version_satisfies(version, version_req))
+}
+
+/// What: Specs that only `pacman -T` can decide for one dependency.
+///
+/// Inputs:
+/// - `name`, `version_req`: The dependency.
+/// - `in_sets`: Whether the name is in the installed or provided set.
+/// - `installed_version`: Full version of the package with that exact name.
+///
+/// Output:
+/// - The name, the full spec, both or neither.
+///
+/// Details:
+/// - Another package may provide a name that is not installed, or a version the installed
+///   package does not have.
+pub(super) fn status_questions(
+    name: &str,
+    version_req: &str,
+    in_sets: bool,
+    installed_version: Option<&str>,
+) -> Vec<String> {
     let mut ask = Vec::new();
     if !in_sets && installed_version.is_none() {
         ask.push(name.to_string());
     }
-    if !locally_satisfied {
-        ask.push(spec.clone());
+    if !locally_satisfied(version_req, installed_version) {
+        ask.push(format!("{name}{version_req}"));
     }
-    let deptest = run_deptest(&ask);
+    ask
+}
 
-    let present = in_sets || installed_version.is_some() || deptest.satisfied(name) == Some(true);
+/// What: Decide a dependency's status from host data.
+///
+/// Inputs:
+/// - `name`, `version_req`: The dependency.
+/// - `facts`: Host data, including the answers to [`status_questions`].
+/// - `available`: Looks up the repository version; called only for an upgradable package.
+///
+/// Output:
+/// - The status described at [`determine_status`].
+///
+/// Details:
+/// - None.
+pub(super) fn classify_status(
+    name: &str,
+    version_req: &str,
+    facts: &StatusFacts<'_>,
+    available: impl FnOnce() -> Option<String>,
+) -> DependencyStatus {
+    let present = facts.in_sets
+        || facts.installed_version.is_some()
+        || facts.deptest.satisfied(name) == Some(true);
     if !present {
         return DependencyStatus::ToInstall;
     }
-    let current = || {
-        installed_version
-            .clone()
-            .unwrap_or_else(|| "installed".to_string())
-    };
-    if !locally_satisfied && deptest.satisfied(&spec) != Some(true) {
+    let current = facts.installed_version.unwrap_or("installed").to_string();
+    if !locally_satisfied(version_req, facts.installed_version)
+        && facts.deptest.satisfied(&format!("{name}{version_req}")) != Some(true)
+    {
         return DependencyStatus::ToUpgrade {
-            current: current(),
+            current,
             required: version_req.to_string(),
         };
     }
-    if upgradable.contains(name) {
+    if facts.upgradable {
         return DependencyStatus::ToUpgrade {
-            current: current(),
-            required: get_available_full_version(name).unwrap_or_else(|| "newer".to_string()),
+            current,
+            required: available().unwrap_or_else(|| "newer".to_string()),
         };
     }
-    DependencyStatus::Installed { version: current() }
+    DependencyStatus::Installed { version: current }
 }
 
 /// What: Batch fetch dependency lists for multiple official packages using `pacman -Si`.
@@ -152,188 +224,6 @@ pub fn batch_fetch_official_deps(names: &[&str]) -> HashMap<String, Vec<String>>
         .collect()
 }
 
-/// What: Dependency lists of one package, by category.
-///
-/// Inputs:
-/// - Filled from `-Si`/`-Qi` output or a PKGBUILD.
-///
-/// Output:
-/// - Specs per category; a source that does not list a category leaves it empty.
-///
-/// Details:
-/// - [`select_categories`] picks the categories a `ResolverConfig` asks for.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct DepCategories {
-    /// `depends` / `Depends On`.
-    depends: Vec<String>,
-    /// `optdepends` / `Optional Deps`, as specs without descriptions.
-    optdepends: Vec<String>,
-    /// `makedepends` / `Make Deps`.
-    makedepends: Vec<String>,
-    /// `checkdepends` / `Check Deps`.
-    checkdepends: Vec<String>,
-}
-
-impl DepCategories {
-    /// What: Read every category from pacman or helper info output.
-    ///
-    /// Inputs:
-    /// - `text`: One package's `-Si`/`-Qi` record.
-    ///
-    /// Output:
-    /// - Categories found in the record.
-    ///
-    /// Details:
-    /// - pacman prints `Depends On` and `Optional Deps`; paru and yay also print `Make Deps` and
-    ///   `Check Deps` for AUR packages.
-    fn from_info(text: &str) -> Self {
-        Self {
-            depends: parse_pacman_si_deps(text),
-            optdepends: parse_pacman_si_optdeps(text),
-            makedepends: parse_pacman_si_field_deps(text, "Make Deps"),
-            checkdepends: parse_pacman_si_field_deps(text, "Check Deps"),
-        }
-    }
-}
-
-/// What: Dependency specs selected by the resolver's category flags.
-///
-/// Inputs:
-/// - `categories`: All categories of one package.
-/// - `config`: Resolver flags.
-///
-/// Output:
-/// - `depends`, then optional, make and check deps when included, deduplicated first-seen.
-///
-/// Details:
-/// - None.
-fn select_categories(categories: DepCategories, config: &ResolverConfig) -> Vec<String> {
-    let mut selected = categories.depends;
-    if config.include_optdepends {
-        selected.extend(categories.optdepends);
-    }
-    if config.include_makedepends {
-        selected.extend(categories.makedepends);
-    }
-    if config.include_checkdepends {
-        selected.extend(categories.checkdepends);
-    }
-    let mut seen = HashSet::new();
-    selected.retain(|spec| seen.insert(spec.clone()));
-    selected
-}
-
-/// What: Split multi-package `pacman -Si` output into per-package records.
-///
-/// Inputs:
-/// - `text`: Output for several packages, separated by blank lines.
-///
-/// Output:
-/// - Records, each newline-terminated.
-///
-/// Details:
-/// - None.
-fn split_info_records(text: &str) -> Vec<String> {
-    let mut records = Vec::new();
-    let mut current = String::new();
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            if !current.is_empty() {
-                records.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push_str(line);
-            current.push('\n');
-        }
-    }
-    if !current.is_empty() {
-        records.push(current);
-    }
-    records
-}
-
-/// What: Batch fetch dependency categories for official packages using `pacman -Si`.
-///
-/// Inputs:
-/// - `names`: Official (non-local) package names.
-///
-/// Output:
-/// - Map from package name to its categories; names whose chunk failed are absent.
-///
-/// Details:
-/// - Chunks of 50 names. A failed chunk is skipped (W1-D1: it used to stop the loop and drop
-///   every later chunk); callers resolve absent names individually.
-fn batch_fetch_official_info(names: &[&str]) -> HashMap<String, DepCategories> {
-    const BATCH_SIZE: usize = 50;
-    let mut result_map = HashMap::new();
-
-    for chunk in names.chunks(BATCH_SIZE) {
-        let operands: Vec<&str> = chunk
-            .iter()
-            .copied()
-            .filter(|name| {
-                let skip = is_option_like(name);
-                if skip {
-                    tracing::debug!("Skipping pacman -Si {}: operand starts with '-'", name);
-                }
-                !skip
-            })
-            .collect();
-        if operands.is_empty() {
-            continue;
-        }
-        let output = match ToolCommand::pacman()
-            .args(["-Si"])
-            .operands(&operands)
-            .run()
-        {
-            Ok(output) if output.status.success() => output,
-            Ok(output) => {
-                tracing::debug!(
-                    "pacman -Si batch of {} names failed with status {:?}; resolving them individually",
-                    operands.len(),
-                    output.status.code()
-                );
-                continue;
-            }
-            Err(error) => {
-                tracing::debug!(
-                    "pacman -Si batch of {} names failed: {error}; resolving them individually",
-                    operands.len()
-                );
-                continue;
-            }
-        };
-        let text = String::from_utf8_lossy(&output.stdout);
-        for record in split_info_records(&text) {
-            if let Some(name_line) = record.lines().find(|l| l.trim_start().starts_with("Name"))
-                && let Some((_, name)) = name_line.split_once(':')
-            {
-                result_map.insert(name.trim().to_string(), DepCategories::from_info(&record));
-            }
-        }
-    }
-    result_map
-}
-
-/// What: Check if a command is available in PATH.
-///
-/// Inputs:
-/// - `cmd`: Command name to check.
-///
-/// Output:
-/// - Returns true if the command exists and can be executed.
-///
-/// Details:
-/// - Uses a simple version check to verify command availability.
-fn is_command_available(cmd: &str) -> bool {
-    ToolCommand::tool(cmd)
-        .args(["--version"])
-        .discard_stderr()
-        .run()
-        .is_ok()
-}
-
 /// What: Check if a package name should be filtered out (virtual package or self-reference).
 ///
 /// Inputs:
@@ -354,510 +244,64 @@ fn should_filter_dependency(pkg_name: &str, parent_name: &str) -> bool {
         || pkg_lower.contains(".so=")
 }
 
-/// What: Convert a dependency spec into a `Dependency` record.
+/// What: Parse a package's dependency specs and drop the ones that are not packages to resolve.
 ///
 /// Inputs:
-/// - `dep_spec`: Dependency specification string (may include version requirements).
-/// - `parent_name`: Name of the package that requires this dependency.
-/// - `installed`: Set of locally installed packages.
-/// - `provided`: Set of package names provided by installed packages.
-/// - `upgradable`: Set of packages flagged for upgrades.
+/// - `dep_specs`: Dependency specs, may include version requirements.
+/// - `parent_name`: Package that lists them.
 ///
 /// Output:
-/// - Returns Some(Dependency) if the dependency should be included, None if filtered.
+/// - `(name, version requirement)` pairs in input order.
 ///
 /// Details:
-/// - Parses the dependency spec, filters out virtual packages and self-references,
-///   and determines status, source, and system package flags.
-fn process_dependency_spec<S: BuildHasher>(
-    dep_spec: &str,
+/// - See [`should_filter_dependency`].
+fn relevant_specs(dep_specs: &[String], parent_name: &str) -> Vec<(String, String)> {
+    dep_specs
+        .iter()
+        .map(|dep_spec| parse_dep_spec(dep_spec))
+        .filter(|spec| {
+            let skip = should_filter_dependency(&spec.name, parent_name);
+            if skip {
+                tracing::debug!(
+                    "Skipping virtual package or self-reference {} of {parent_name}",
+                    spec.name
+                );
+            }
+            !skip
+        })
+        .map(|spec| (spec.name, spec.version_req))
+        .collect()
+}
+
+/// What: Build the `Dependency` record of one dependency.
+///
+/// Inputs:
+/// - `name`, `version_req`: The dependency.
+/// - `parent_name`: Package that requires it.
+/// - `facts`: Host facts covering the dependency.
+///
+/// Output:
+/// - Record with status, source and system flags.
+///
+/// Details:
+/// - None.
+fn dependency_record(
+    name: String,
+    version_req: String,
     parent_name: &str,
-    installed: &HashSet<String, S>,
-    provided: &HashSet<String, S>,
-    upgradable: &HashSet<String, S>,
-) -> Option<Dependency> {
-    let spec = parse_dep_spec(dep_spec);
-    let pkg_name = spec.name;
-    let version_req = spec.version_req;
-
-    if should_filter_dependency(&pkg_name, parent_name) {
-        if pkg_name == parent_name {
-            tracing::debug!("Skipping self-reference: {} == {}", pkg_name, parent_name);
-        } else {
-            tracing::debug!("Filtering out virtual package: {}", pkg_name);
-        }
-        return None;
-    }
-
-    let status = determine_status(&pkg_name, &version_req, installed, provided, upgradable);
-    let (source, is_core) = determine_dependency_source(&pkg_name, installed);
-    let is_system = is_core || is_system_package(&pkg_name);
-
-    Some(Dependency {
-        name: pkg_name,
-        version_req,
-        status,
+    facts: &HostFacts,
+) -> Dependency {
+    let (source, is_core) = facts.source(&name);
+    Dependency {
+        status: facts.status(&name, &version_req),
         source,
         required_by: vec![parent_name.to_string()],
         depends_on: Vec::new(),
         is_core,
-        is_system,
-    })
-}
-
-/// What: Process a list of dependency specs into `Dependency` records.
-///
-/// Inputs:
-/// - `dep_specs`: Vector of dependency specification strings.
-/// - `parent_name`: Name of the package that requires these dependencies.
-/// - `installed`: Set of locally installed packages.
-/// - `provided`: Set of package names provided by installed packages.
-/// - `upgradable`: Set of packages flagged for upgrades.
-///
-/// Output:
-/// - Returns a vector of `Dependency` records (filtered).
-///
-/// Details:
-/// - Processes each dependency spec and collects valid dependencies.
-fn process_dependency_specs<S: BuildHasher>(
-    dep_specs: Vec<String>,
-    parent_name: &str,
-    installed: &HashSet<String, S>,
-    provided: &HashSet<String, S>,
-    upgradable: &HashSet<String, S>,
-) -> Vec<Dependency> {
-    dep_specs
-        .into_iter()
-        .filter_map(|dep_spec| {
-            process_dependency_spec(&dep_spec, parent_name, installed, provided, upgradable)
-        })
-        .collect()
-}
-
-/// What: Resolve dependencies for a local package using pacman -Qi.
-///
-/// Inputs:
-/// - `name`: Package name.
-/// - `installed`: Set of locally installed packages.
-/// - `provided`: Set of package names provided by installed packages.
-/// - `upgradable`: Set of packages flagged for upgrades.
-/// - `config`: Dependency category flags.
-///
-/// Output:
-/// - Returns a vector of `Dependency` records or an error string.
-///
-/// Details:
-/// - Uses pacman -Qi to get dependency information for locally installed packages.
-fn resolve_local_package_deps<S: BuildHasher>(
-    name: &str,
-    installed: &HashSet<String, S>,
-    provided: &HashSet<String, S>,
-    upgradable: &HashSet<String, S>,
-    config: &ResolverConfig,
-) -> Result<Vec<Dependency>> {
-    if is_option_like(name) {
-        tracing::debug!("Skipping pacman -Qi {}: operand starts with '-'", name);
-        return Ok(Vec::new());
+        is_system: is_core || is_system_package(&name),
+        name,
+        version_req,
     }
-    tracing::debug!("Running: pacman -Qi {} (local package)", name);
-    let output = ToolCommand::pacman()
-        .args(["-Qi"])
-        .operands([name])
-        .run()
-        .map_err(|e| {
-            tracing::error!("Failed to execute pacman -Qi {}: {}", name, e);
-            crate::error::ArchToolkitError::Parse(format!("pacman -Qi failed: {e}"))
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        tracing::warn!(
-            "pacman -Qi {} failed with status {:?}: {}",
-            name,
-            output.status.code(),
-            stderr
-        );
-        return Ok(Vec::new());
-    }
-
-    let text = String::from_utf8_lossy(&output.stdout);
-    tracing::debug!("pacman -Qi {} output ({} bytes)", name, text.len());
-
-    let dep_names = select_categories(DepCategories::from_info(&text), config);
-    tracing::debug!(
-        "Parsed {} dependency names from pacman -Qi output",
-        dep_names.len()
-    );
-
-    Ok(process_dependency_specs(
-        dep_names, name, installed, provided, upgradable,
-    ))
-}
-
-/// What: Resolve dependencies for an official package using pacman -Si.
-///
-/// Inputs:
-/// - `name`: Package name.
-/// - `repo`: Repository name (for logging).
-/// - `installed`: Set of locally installed packages.
-/// - `provided`: Set of package names provided by installed packages.
-/// - `upgradable`: Set of packages flagged for upgrades.
-/// - `config`: Dependency category flags.
-///
-/// Output:
-/// - Returns a vector of `Dependency` records or an error string.
-///
-/// Details:
-/// - Uses pacman -Si to get dependency information for official packages.
-fn resolve_official_package_deps<S: BuildHasher>(
-    name: &str,
-    repo: &str,
-    installed: &HashSet<String, S>,
-    provided: &HashSet<String, S>,
-    upgradable: &HashSet<String, S>,
-    config: &ResolverConfig,
-) -> Result<Vec<Dependency>> {
-    if is_option_like(name) {
-        tracing::debug!("Skipping pacman -Si {}: operand starts with '-'", name);
-        return Err(crate::error::ArchToolkitError::Parse(format!(
-            "pacman -Si failed for {name}: operand starts with '-'"
-        )));
-    }
-    tracing::debug!("Running: pacman -Si {} (repo: {})", name, repo);
-    let output = ToolCommand::pacman()
-        .args(["-Si"])
-        .operands([name])
-        .run()
-        .map_err(|e| {
-            tracing::error!("Failed to execute pacman -Si {}: {}", name, e);
-            crate::error::ArchToolkitError::Parse(format!("pacman -Si failed: {e}"))
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        tracing::error!(
-            "pacman -Si {} failed with status {:?}: {}",
-            name,
-            output.status.code(),
-            stderr
-        );
-        return Err(crate::error::ArchToolkitError::Parse(format!(
-            "pacman -Si failed for {name}: {stderr}"
-        )));
-    }
-
-    let text = String::from_utf8_lossy(&output.stdout);
-    tracing::debug!("pacman -Si {} output ({} bytes)", name, text.len());
-
-    let dep_names = select_categories(DepCategories::from_info(&text), config);
-    tracing::debug!(
-        "Parsed {} dependency names from pacman -Si output",
-        dep_names.len()
-    );
-
-    Ok(process_dependency_specs(
-        dep_names, name, installed, provided, upgradable,
-    ))
-}
-
-/// What: Try to resolve dependencies using an AUR helper (paru or yay).
-///
-/// Inputs:
-/// - `helper`: Helper command name ("paru" or "yay").
-/// - `name`: Package name.
-/// - `installed`: Set of locally installed packages.
-/// - `provided`: Set of package names provided by installed packages.
-/// - `upgradable`: Set of packages flagged for upgrades.
-/// - `config`: Dependency category flags.
-///
-/// Output:
-/// - Returns Some(Vec<Dependency>) if successful, None otherwise.
-///
-/// Details:
-/// - Executes helper -Si command and parses the output for dependencies.
-fn try_helper_resolution<S: BuildHasher>(
-    helper: &str,
-    name: &str,
-    installed: &HashSet<String, S>,
-    provided: &HashSet<String, S>,
-    upgradable: &HashSet<String, S>,
-    config: &ResolverConfig,
-) -> Option<Vec<Dependency>> {
-    if is_option_like(name) {
-        tracing::debug!("Skipping {} -Si {}: operand starts with '-'", helper, name);
-        return None;
-    }
-    tracing::debug!("Trying {} -Si {} for dependency resolution", helper, name);
-    let output = ToolCommand::helper(helper)
-        .args(["-Si"])
-        .operands([name])
-        .run()
-        .ok()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        tracing::debug!(
-            "{} -Si {} failed (will try other methods): {}",
-            helper,
-            name,
-            stderr.trim()
-        );
-        return None;
-    }
-
-    let text = String::from_utf8_lossy(&output.stdout);
-    tracing::debug!("{} -Si {} output ({} bytes)", helper, name, text.len());
-    let dep_names = select_categories(DepCategories::from_info(&text), config);
-
-    if dep_names.is_empty() {
-        return None;
-    }
-
-    tracing::info!(
-        "Using {} to resolve runtime dependencies for {} (will fetch .SRCINFO for build-time deps)",
-        helper,
-        name
-    );
-
-    let deps = process_dependency_specs(dep_names, name, installed, provided, upgradable);
-    Some(deps)
-}
-
-/// What: Enhance dependency list with .SRCINFO data.
-///
-/// Inputs:
-/// - `name`: Package name.
-/// - `deps`: Existing dependency list to enhance.
-/// - `installed`: Set of locally installed packages.
-/// - `provided`: Set of package names provided by installed packages.
-/// - `upgradable`: Set of packages flagged for upgrades.
-///
-/// Output:
-/// - Returns the enhanced dependency list.
-///
-/// Details:
-/// - Fetches and parses .SRCINFO to add missing depends entries.
-/// - Requires `feature = "aur"` to be enabled.
-#[cfg(feature = "aur")]
-fn enhance_with_srcinfo<S: BuildHasher>(
-    name: &str,
-    deps: Vec<Dependency>,
-    _installed: &HashSet<String, S>,
-    _provided: &HashSet<String, S>,
-    _upgradable: &HashSet<String, S>,
-) -> Vec<Dependency> {
-    // Note: fetch_srcinfo is async and requires a reqwest client, so we can't use it here
-    // in the sync context. This is a limitation - callers should fetch .SRCINFO separately
-    // if needed, or use the async API when available.
-    tracing::debug!(
-        "Skipping .SRCINFO enhancement for {} (requires async context)",
-        name
-    );
-    deps
-}
-
-/// What: Enhance dependency list with .SRCINFO data (no-op when AUR feature is disabled).
-///
-/// Inputs:
-/// - `name`: Package name (unused).
-/// - `deps`: Existing dependency list to return as-is.
-/// - `installed`: Set of locally installed packages (unused).
-/// - `provided`: Set of package names provided by installed packages (unused).
-/// - `upgradable`: Set of packages flagged for upgrades (unused).
-///
-/// Output:
-/// - Returns the dependency list unchanged.
-///
-/// Details:
-/// - This is a no-op when `feature = "aur"` is not enabled.
-#[cfg(not(feature = "aur"))]
-const fn enhance_with_srcinfo<S: BuildHasher>(
-    _name: &str,
-    deps: Vec<Dependency>,
-    _installed: &HashSet<String, S>,
-    _provided: &HashSet<String, S>,
-    _upgradable: &HashSet<String, S>,
-) -> Vec<Dependency> {
-    deps
-}
-
-/// What: Fallback to cached PKGBUILD for dependency resolution.
-///
-/// Inputs:
-/// - `name`: Package name.
-/// - `pkgbuild_cache`: Optional callback to fetch PKGBUILD from cache.
-/// - `installed`: Set of locally installed packages.
-/// - `provided`: Set of package names provided by installed packages.
-/// - `upgradable`: Set of packages flagged for upgrades.
-/// - `config`: Dependency category flags.
-///
-/// Output:
-/// - Returns a vector of `Dependency` records if `PKGBUILD` is found, empty vector otherwise.
-///
-/// Details:
-/// - Attempts to use cached PKGBUILD when .SRCINFO is unavailable (offline fallback).
-fn fallback_to_pkgbuild<S: BuildHasher>(
-    name: &str,
-    pkgbuild_cache: Option<&PkgbuildCacheFn>,
-    installed: &HashSet<String, S>,
-    provided: &HashSet<String, S>,
-    upgradable: &HashSet<String, S>,
-    config: &ResolverConfig,
-) -> Vec<Dependency> {
-    let Some(pkgbuild_text) = pkgbuild_cache.and_then(|f| f(name)) else {
-        tracing::debug!(
-            "No cached PKGBUILD available for {} (offline, no dependencies resolved)",
-            name
-        );
-        return Vec::new();
-    };
-
-    tracing::info!(
-        "Using cached PKGBUILD for {} to resolve dependencies (offline fallback)",
-        name
-    );
-    let (depends, makedepends, checkdepends, optdepends) = parse_pkgbuild_deps(&pkgbuild_text);
-    let categories = DepCategories {
-        depends,
-        optdepends: optdepends
-            .iter()
-            .map(|entry| optdepend_spec(entry).to_string())
-            .filter(|spec| !spec.is_empty())
-            .collect(),
-        makedepends,
-        checkdepends,
-    };
-    let dep_specs = select_categories(categories, config);
-
-    let deps = process_dependency_specs(dep_specs, name, installed, provided, upgradable);
-    tracing::info!(
-        "Resolved {} dependencies from cached PKGBUILD for {}",
-        deps.len(),
-        name
-    );
-    deps
-}
-
-/// What: Resolve dependencies for an AUR package.
-///
-/// Inputs:
-/// - `name`: Package name.
-/// - `installed`: Set of locally installed packages.
-/// - `provided`: Set of package names provided by installed packages.
-/// - `upgradable`: Set of packages flagged for upgrades.
-/// - `pkgbuild_cache`: Optional callback to fetch PKGBUILD from cache.
-/// - `config`: Dependency category flags.
-///
-/// Output:
-/// - Returns a vector of `Dependency` records.
-///
-/// Details:
-/// - Tries paru/yay first, then falls back to .SRCINFO and cached PKGBUILD.
-fn resolve_aur_package_deps<S: BuildHasher>(
-    name: &str,
-    installed: &HashSet<String, S>,
-    provided: &HashSet<String, S>,
-    upgradable: &HashSet<String, S>,
-    pkgbuild_cache: Option<&PkgbuildCacheFn>,
-    config: &ResolverConfig,
-) -> Vec<Dependency> {
-    tracing::debug!(
-        "Attempting to resolve AUR package: {} (will skip if not found)",
-        name
-    );
-
-    // Try paru first
-    let (mut deps, mut used_helper) = if is_command_available("paru")
-        && let Some(helper_deps) =
-            try_helper_resolution("paru", name, installed, provided, upgradable, config)
-    {
-        (helper_deps, true)
-    } else {
-        (Vec::new(), false)
-    };
-
-    // Try yay if paru didn't work
-    if !used_helper
-        && is_command_available("yay")
-        && let Some(helper_deps) =
-            try_helper_resolution("yay", name, installed, provided, upgradable, config)
-    {
-        deps = helper_deps;
-        used_helper = true;
-    }
-
-    if !used_helper {
-        tracing::debug!(
-            "Skipping AUR API for {} - paru/yay failed or not available (likely not a real package)",
-            name
-        );
-    }
-
-    // Always try to enhance with .SRCINFO
-    deps = enhance_with_srcinfo(name, deps, installed, provided, upgradable);
-
-    // Fallback to PKGBUILD if no dependencies were found
-    if !used_helper && deps.is_empty() {
-        deps = fallback_to_pkgbuild(
-            name,
-            pkgbuild_cache,
-            installed,
-            provided,
-            upgradable,
-            config,
-        );
-    }
-
-    deps
-}
-
-/// What: Resolve direct dependency metadata for a single package.
-///
-/// Inputs:
-/// - `name`: Package identifier whose dependencies should be enumerated.
-/// - `source`: Source enum describing whether the package is official or AUR.
-/// - `installed`: Set of locally installed packages for status determination.
-/// - `provided`: Set of package names provided by installed packages.
-/// - `upgradable`: Set of packages flagged for upgrades, used to detect stale dependencies.
-/// - `config`: Category flags and the optional PKGBUILD cache callback.
-///
-/// Output:
-/// - Returns a vector of `Dependency` records or an error string when resolution fails.
-///
-/// Details:
-/// - Invokes pacman or AUR helpers depending on source, filtering out virtual entries and self references.
-fn resolve_package_deps<S: BuildHasher>(
-    name: &str,
-    source: &PackageSource,
-    installed: &HashSet<String, S>,
-    provided: &HashSet<String, S>,
-    upgradable: &HashSet<String, S>,
-    config: &ResolverConfig,
-) -> Result<Vec<Dependency>> {
-    let pkgbuild_cache = config
-        .pkgbuild_cache
-        .as_ref()
-        .map(|f| f.as_ref() as &PkgbuildCacheFn);
-    let deps = match source {
-        PackageSource::Official { repo, .. } => {
-            if repo == "local" {
-                resolve_local_package_deps(name, installed, provided, upgradable, config)?
-            } else {
-                resolve_official_package_deps(name, repo, installed, provided, upgradable, config)?
-            }
-        }
-        PackageSource::Aur => resolve_aur_package_deps(
-            name,
-            installed,
-            provided,
-            upgradable,
-            pkgbuild_cache,
-            config,
-        ),
-    };
-
-    tracing::debug!("Resolved {} dependencies for package {}", deps.len(), name);
-    Ok(deps)
 }
 
 /// What: Fetch conflicts for a package from pacman or AUR sources.
@@ -892,106 +336,11 @@ fn resolve_package_deps<S: BuildHasher>(
 #[allow(clippy::must_use_candidate)]
 pub fn fetch_package_conflicts(name: &str, source: &PackageSource) -> Vec<String> {
     let mut seen = HashSet::new();
-    fetch_package_conflict_specs(name, source)
+    conflict_specs(name, source)
         .into_iter()
         .map(|spec| parse_dep_spec(&spec).name)
         .filter(|conflict| seen.insert(conflict.clone()))
         .collect()
-}
-
-/// What: Fetch full conflict specs (with version constraints) for a package.
-///
-/// Inputs:
-/// - `name`: Package identifier.
-/// - `source`: Official repository (including `local`) or AUR.
-///
-/// Output:
-/// - Specs such as `foo<1` or `bar`; empty on error or when the name starts with `-`.
-///
-/// Details:
-/// - Same queries as [`fetch_package_conflicts`] (`pacman -Qi`/`-Si`, `paru`/`yay -Si`, all
-///   with `--`); the public function maps these specs to names.
-fn fetch_package_conflict_specs(name: &str, source: &PackageSource) -> Vec<String> {
-    if is_option_like(name) {
-        tracing::debug!(
-            "Skipping conflict query for {}: operand starts with '-'",
-            name
-        );
-        return Vec::new();
-    }
-    match source {
-        PackageSource::Official { repo, .. } => {
-            // Handle local packages specially - use pacman -Qi instead of -Si
-            if repo == "local" {
-                tracing::debug!("Running: pacman -Qi {} (local package, conflicts)", name);
-                if let Ok(output) = ToolCommand::pacman().args(["-Qi"]).operands([name]).run()
-                    && output.status.success()
-                {
-                    let text = String::from_utf8_lossy(&output.stdout);
-                    return parse_pacman_si_conflict_specs(&text);
-                }
-                return Vec::new();
-            }
-
-            // Use pacman -Si to get conflicts
-            tracing::debug!("Running: pacman -Si {} (conflicts)", name);
-            if let Ok(output) = ToolCommand::pacman().args(["-Si"]).operands([name]).run()
-                && output.status.success()
-            {
-                let text = String::from_utf8_lossy(&output.stdout);
-                return parse_pacman_si_conflict_specs(&text);
-            }
-        }
-        PackageSource::Aur => {
-            // Try paru/yay first
-            let has_paru = is_command_available("paru");
-            let has_yay = is_command_available("yay");
-
-            if has_paru {
-                tracing::debug!("Trying paru -Si {} for conflicts", name);
-                if let Ok(output) = ToolCommand::helper("paru")
-                    .args(["-Si"])
-                    .operands([name])
-                    .run()
-                    && output.status.success()
-                {
-                    let text = String::from_utf8_lossy(&output.stdout);
-                    let conflicts = parse_pacman_si_conflict_specs(&text);
-                    if !conflicts.is_empty() {
-                        return conflicts;
-                    }
-                }
-            }
-
-            if has_yay {
-                tracing::debug!("Trying yay -Si {} for conflicts", name);
-                if let Ok(output) = ToolCommand::helper("yay")
-                    .args(["-Si"])
-                    .operands([name])
-                    .run()
-                    && output.status.success()
-                {
-                    let text = String::from_utf8_lossy(&output.stdout);
-                    let conflicts = parse_pacman_si_conflict_specs(&text);
-                    if !conflicts.is_empty() {
-                        return conflicts;
-                    }
-                }
-            }
-
-            // Fall back to .SRCINFO
-            // Note: fetch_srcinfo is async, so we can't use it here in sync context
-            // This is a limitation - conflicts from .SRCINFO won't be detected in sync mode
-            #[cfg(feature = "aur")]
-            {
-                tracing::debug!(
-                    "Skipping .SRCINFO conflict check for {} (requires async context)",
-                    name
-                );
-            }
-        }
-    }
-    Vec::new()
 }
 
 /// What: Get priority value for dependency status (lower = more urgent).
@@ -1013,7 +362,7 @@ const fn dependency_priority(status: &DependencyStatus) -> u8 {
 /// Inputs:
 /// - `conflict_name`: Package name from the conflict spec.
 /// - `conflict_req`: Version constraint from the spec (`<1`), or empty.
-/// - `installed`: Names of installed packages.
+/// - `host`: Installed packages.
 /// - `roots`: Packages being resolved.
 ///
 /// Output:
@@ -1023,16 +372,16 @@ const fn dependency_priority(status: &DependencyStatus) -> u8 {
 /// - Installed: an unknown installed version counts as conflicting (conservative).
 /// - Root: an empty `PackageRef.version` counts as conflicting (conservative).
 /// - Unversioned conflicts behave as in 0.3.0.
-fn conflict_applies<S: BuildHasher>(
+fn conflict_applies(
     conflict_name: &str,
     conflict_req: &str,
-    installed: &HashSet<String, S>,
+    host: &HostState,
     roots: &[PackageRef],
 ) -> bool {
-    let installed_hit = installed.contains(conflict_name)
+    let installed_hit = host.is_installed(conflict_name)
         && (conflict_req.is_empty()
-            || get_installed_full_version(conflict_name)
-                .ok()
+            || host
+                .installed_version(conflict_name)
                 .is_none_or(|version| version_satisfies(&version, conflict_req)));
     installed_hit
         || roots.iter().any(|root| {
@@ -1043,36 +392,29 @@ fn conflict_applies<S: BuildHasher>(
         })
 }
 
-/// What: Record conflicts declared by the root packages.
+/// What: Conflicts declared by the root packages that hold on this host.
 ///
 /// Inputs:
 /// - `packages`: Root packages.
-/// - `installed`, `provided`, `upgradable`: Host sets passed to `merge_dependency`.
-/// - `deps`: Dependency map to update.
-/// - `conflicts`: Conflicting names, appended in first-seen order.
+/// - `specs`: Conflict specs per root package, in the same order.
+/// - `host`: Installed packages.
 ///
 /// Output:
-/// - Adds a `Conflict { "Conflicts with <root>" }` entry for every applying conflict.
+/// - `(root name, Conflict entry)` for every applying conflict, in order.
 ///
 /// Details:
-/// - Uses the conflict specs from `pacman -Si` so versioned conflicts (`foo<1`) are checked
-///   through [`conflict_applies`].
-fn record_root_conflicts<S: BuildHasher>(
-    packages: &[PackageRef],
-    installed: &HashSet<String, S>,
-    provided: &HashSet<String, S>,
-    upgradable: &HashSet<String, S>,
-    deps: &mut HashMap<String, Dependency>,
-    conflicts: &mut Vec<String>,
-) {
-    for package in packages {
-        for spec in fetch_package_conflict_specs(&package.name, &package.source) {
-            let parsed = parse_dep_spec(&spec);
-            if !conflict_applies(&parsed.name, &parsed.version_req, installed, packages) {
+/// - Versioned conflicts (`foo<1`) are checked through [`conflict_applies`].
+fn root_conflicts<'p>(
+    packages: &'p [PackageRef],
+    specs: &[Vec<String>],
+    host: &HostState,
+) -> Vec<(&'p str, Dependency)> {
+    let mut applying = Vec::new();
+    for (package, specs) in packages.iter().zip(specs) {
+        for spec in specs {
+            let parsed = parse_dep_spec(spec);
+            if !conflict_applies(&parsed.name, &parsed.version_req, host, packages) {
                 continue;
-            }
-            if !conflicts.contains(&parsed.name) {
-                conflicts.push(parsed.name.clone());
             }
             let dep = Dependency {
                 name: parsed.name,
@@ -1086,9 +428,10 @@ fn record_root_conflicts<S: BuildHasher>(
                 is_core: false,
                 is_system: false,
             };
-            merge_dependency(&dep, &package.name, installed, provided, upgradable, deps);
+            applying.push((package.name.as_str(), dep));
         }
     }
+    applying
 }
 
 /// What: Strip the pkgrel from a requirement, keeping its operator.
@@ -1264,9 +607,7 @@ fn mark_incompatible_requirements(
 /// Inputs:
 /// - `dep`: Dependency to merge.
 /// - `parent_name`: Name of the package that requires this dependency.
-/// - `installed`: Set of installed package names.
-/// - `provided`: Set of provided packages.
-/// - `upgradable`: Set of upgradable package names.
+/// - `status_of`: Status of a dependency name for a version requirement.
 /// - `deps`: Mutable reference to the dependency map to update.
 ///
 /// Output:
@@ -1274,12 +615,10 @@ fn mark_incompatible_requirements(
 ///
 /// Details:
 /// - Merges status (keeps worst), version requirements (keeps more restrictive), and `required_by` lists.
-fn merge_dependency<S: BuildHasher>(
+fn merge_dependency(
     dep: &Dependency,
     parent_name: &str,
-    installed: &HashSet<String, S>,
-    provided: &HashSet<String, S>,
-    upgradable: &HashSet<String, S>,
+    status_of: impl Fn(&str, &str) -> DependencyStatus,
     deps: &mut HashMap<String, Dependency>,
 ) {
     let dep_name = dep.name.clone();
@@ -1332,20 +671,8 @@ fn merge_dependency<S: BuildHasher>(
             entry.version_req.clone_from(&dep.version_req);
         } else {
             // Check which version requirement is more restrictive
-            let existing_status = determine_status(
-                &entry.name,
-                &entry.version_req,
-                installed,
-                provided,
-                upgradable,
-            );
-            let new_status = determine_status(
-                &entry.name,
-                &dep.version_req,
-                installed,
-                provided,
-                upgradable,
-            );
+            let existing_status = status_of(&entry.name, &entry.version_req);
+            let new_status = status_of(&entry.name, &dep.version_req);
             let existing_req_priority = dependency_priority(&existing_status);
             let new_req_priority = dependency_priority(&new_status);
 
@@ -1525,110 +852,45 @@ impl DependencyResolver {
         let mut missing: Vec<String> = Vec::new();
         let mut requirements: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
 
-        // Get installed packages set
-        tracing::info!("Fetching list of installed packages...");
-        let installed = get_installed_packages()?;
-        tracing::info!("Found {} installed packages", installed.len());
-
-        // Get all provided packages (e.g., rustup provides rust)
-        // Note: Provides are checked lazily on-demand for performance, not built upfront
-        tracing::debug!(
-            "Provides will be checked lazily on-demand (not building full set for performance)"
-        );
-        let provided = get_provided_packages(&installed);
-
-        // Get list of upgradable packages to detect if dependencies need upgrades
-        let upgradable = get_upgradable_packages()?;
-        tracing::info!("Found {} upgradable packages", upgradable.len());
-
-        tracing::info!("Checking conflicts for {} package(s)", packages.len());
-        record_root_conflicts(
-            packages,
-            &installed,
-            &provided,
-            &upgradable,
-            &mut deps,
-            &mut conflicts,
-        );
-
-        // Batch fetch official package dependencies to reduce pacman command overhead
-        let official_packages: Vec<&str> = packages
-            .iter()
-            .filter_map(|pkg| {
-                if let PackageSource::Official { repo, .. } = &pkg.source {
-                    if repo == "local" {
-                        None
-                    } else {
-                        Some(pkg.name.as_str())
-                    }
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let batched_deps_cache = if official_packages.is_empty() {
-            HashMap::new()
-        } else {
-            batch_fetch_official_info(&official_packages)
-        };
+        let (host, roots) = HostState::load_during(|| fetch_root_info(packages, &self.config));
+        let (conflict_specs, depends): (Vec<_>, Vec<_>) = roots
+            .into_iter()
+            .map(|root| (root.conflicts, root.depends))
+            .unzip();
+        let root_conflicts = root_conflicts(packages, &conflict_specs, &host);
 
         // Resolve ONLY direct dependencies (non-recursive)
         // This is faster and avoids resolving transitive dependencies which can be slow and error-prone
-        for package in packages {
-            // Check if we have batched results for this official package
-            let use_batched = matches!(package.source, PackageSource::Official { ref repo, .. } if repo != "local")
-                && batched_deps_cache.contains_key(package.name.as_str());
+        let depends: Vec<_> = packages
+            .iter()
+            .zip(depends)
+            .map(|(package, specs)| specs.map(|specs| relevant_specs(&specs, &package.name)))
+            .collect();
+        let facts = host.facts(&depends.iter().flatten().flatten().cloned().collect());
 
-            let resolved_deps = if use_batched {
-                // Use batched dependency list
-                let dep_names = select_categories(
-                    batched_deps_cache
-                        .get(package.name.as_str())
-                        .cloned()
-                        .unwrap_or_default(),
-                    &self.config,
-                );
-                process_dependency_specs(
-                    dep_names,
-                    &package.name,
-                    &installed,
-                    &provided,
-                    &upgradable,
-                )
-            } else {
-                // Resolve individually
-                match resolve_package_deps(
-                    &package.name,
-                    &package.source,
-                    &installed,
-                    &provided,
-                    &upgradable,
-                    &self.config,
-                ) {
-                    Ok(deps) => deps,
-                    Err(e) => {
-                        tracing::warn!(
-                            "  Failed to resolve dependencies for {}: {}",
-                            package.name,
-                            e
-                        );
-                        // Mark as missing
-                        if !missing.contains(&package.name) {
-                            missing.push(package.name.clone());
-                        }
-                        continue;
+        for (parent, dep) in &root_conflicts {
+            if !conflicts.contains(&dep.name) {
+                conflicts.push(dep.name.clone());
+            }
+            merge_dependency(dep, parent, |name, req| facts.status(name, req), &mut deps);
+        }
+        for (package, specs) in packages.iter().zip(depends) {
+            let specs = match specs {
+                Ok(specs) => specs,
+                Err(reason) => {
+                    tracing::warn!(
+                        "  Failed to resolve dependencies for {}: {reason}",
+                        package.name
+                    );
+                    if !missing.contains(&package.name) {
+                        missing.push(package.name.clone());
                     }
+                    continue;
                 }
             };
-
-            tracing::debug!(
-                "  Found {} dependencies for {}",
-                resolved_deps.len(),
-                package.name
-            );
-
-            for dep in resolved_deps {
-                // Check if dependency is missing
+            tracing::debug!("  Found {} dependencies for {}", specs.len(), package.name);
+            for (name, version_req) in specs {
+                let dep = dependency_record(name, version_req, &package.name, &facts);
                 if matches!(dep.status, DependencyStatus::Missing) && !missing.contains(&dep.name) {
                     missing.push(dep.name.clone());
                 }
@@ -1638,18 +900,12 @@ impl DependencyResolver {
                         .or_default()
                         .push((dep.version_req.clone(), package.name.clone()));
                 }
-
                 merge_dependency(
                     &dep,
                     &package.name,
-                    &installed,
-                    &provided,
-                    &upgradable,
+                    |name, req| facts.status(name, req),
                     &mut deps,
                 );
-
-                // DON'T recursively resolve dependencies - only show direct dependencies
-                // This prevents resolving transitive dependencies which can be slow and error-prone
             }
         }
 
@@ -1706,49 +962,6 @@ mod tests {
 
         let status = determine_status("nonexistent", "", &installed, &provided, &upgradable);
         assert!(matches!(status, DependencyStatus::ToInstall));
-    }
-
-    #[test]
-    fn test_batch_fetch_official_deps_parsing() {
-        let sample_output = "Name            : firefox\nDepends On      : glibc\n\nName            : vim\nDepends On      : glibc\n";
-        let package_blocks = split_info_records(sample_output);
-        assert_eq!(package_blocks.len(), 2);
-        assert!(package_blocks[0].contains("firefox"));
-        assert!(package_blocks[1].contains("vim"));
-    }
-
-    /// What: Category selection keeps `depends` first and deduplicates.
-    ///
-    /// Inputs:
-    /// - Categories sharing `glibc`; all flags on.
-    ///
-    /// Output:
-    /// - `depends`, optional, make, check order without the repeat.
-    ///
-    /// Details:
-    /// - None.
-    #[test]
-    fn select_categories_orders_and_dedups() {
-        let categories = DepCategories {
-            depends: vec!["glibc".into()],
-            optdepends: vec!["cups".into(), "glibc".into()],
-            makedepends: vec!["cmake".into()],
-            checkdepends: vec!["check".into()],
-        };
-        let all = ResolverConfig {
-            include_optdepends: true,
-            include_makedepends: true,
-            include_checkdepends: true,
-            ..ResolverConfig::default()
-        };
-        assert_eq!(
-            select_categories(categories.clone(), &all),
-            ["glibc", "cups", "cmake", "check"]
-        );
-        assert_eq!(
-            select_categories(categories, &ResolverConfig::default()),
-            ["glibc"]
-        );
     }
 
     /// What: Build a `(version_req, parent)` list for requirement tests.
@@ -2204,5 +1417,382 @@ exit 1"#,
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let result = batch_fetch_official_deps(&refs);
         assert_eq!(result.get("n50"), Some(&vec!["x".to_string()]));
+    }
+
+    /// `-Si` record of the fake official package `name` depending on `depends`.
+    #[cfg(unix)]
+    fn sync_record(name: &str, depends: &str) -> String {
+        format!(
+            "Repository      : extra\nName            : {name}\nDepends On      : {depends}\nConflicts With  : old<2\n\n"
+        )
+    }
+
+    /// Official root package from `extra`.
+    #[cfg(unix)]
+    fn official(name: &str) -> PackageRef {
+        PackageRef {
+            name: name.to_string(),
+            version: "1-1".to_string(),
+            source: PackageSource::Official {
+                repo: "extra".to_string(),
+                arch: "x86_64".to_string(),
+            },
+        }
+    }
+
+    /// Resolution as `(name, version_req, status, source, required_by)` rows plus lists.
+    #[cfg(unix)]
+    fn resolution_text(names: &[&str]) -> String {
+        let roots: Vec<PackageRef> = names.iter().map(|name| official(name)).collect();
+        let resolution = DependencyResolver::new().resolve(&roots).expect("resolve");
+        let mut text = String::new();
+        for dep in &resolution.dependencies {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                text,
+                "{}{} {:?} {:?} {}",
+                dep.name,
+                dep.version_req,
+                dep.status,
+                dep.source,
+                dep.required_by.join(",")
+            );
+        }
+        text + &format!(
+            "conflicts {:?} missing {:?}",
+            resolution.conflicts, resolution.missing
+        )
+    }
+
+    /// What: Replies of a host with every status and source the resolver distinguishes.
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - Canned per-name replies, without the batched queries.
+    ///
+    /// Details:
+    /// - `lib` is installed and upgradable, `own` is installed but in no repository, `virt` is
+    ///   provided, `new` is only in a repository, `gone` nowhere, `old` 1-1 is installed.
+    #[cfg(unix)]
+    fn single_replies() -> Vec<(&'static str, crate::test_support::FakeReply)> {
+        use crate::test_support::FakeReply;
+        let ok = FakeReply::ok;
+        let unknown =
+            |name: &str| FakeReply::fail(1, &format!("error: package '{name}' was not found\n"));
+        let entry = |repo: &str, version: &str| {
+            FakeReply::ok(&format!(
+                "Repository      : {repo}\nVersion         : {version}\n"
+            ))
+        };
+        vec![
+            ("-Qq", ok("lib\nold\nown\n")),
+            ("-Qu", ok("lib 1-1 -> 2-1\n")),
+            ("-Q lib", ok("lib 1-1\n")),
+            ("-Q old", ok("old 1-1\n")),
+            ("-Q own", ok("own 5-1\n")),
+            ("-Q virt", ok("provider 9-1\n")),
+            ("-Si a", ok(&sync_record("a", "lib own virt>=3 gone"))),
+            ("-Si b", ok(&sync_record("b", "lib>=4 new"))),
+            ("-Si ghost", unknown("ghost")),
+            ("-Si lib", entry("Core", "2-1")),
+            ("-Si new", entry("extra", "7-1")),
+            ("-Si own", unknown("own")),
+            ("-Si virt", unknown("virt")),
+            ("-Si gone", unknown("gone")),
+            ("-T gone", FakeReply::new(127, "gone\n", "")),
+            ("-T new", FakeReply::new(127, "new\n", "")),
+            ("-T lib>=4", FakeReply::new(127, "lib>=4\n", "")),
+            ("-T virt virt>=3", ok("")),
+        ]
+    }
+
+    /// Resolution of `a`, `ghost` and `b` against [`single_replies`].
+    ///
+    /// A dependency lists its first parent twice; callers have seen that since 0.3.0.
+    #[cfg(unix)]
+    const MIXED_RESOLUTION: &str = r#"old Conflict { reason: "Conflicts with a" } Local a,a,b
+gone ToInstall Aur a,a
+new ToInstall Official { repo: "extra" } b,b
+lib>=4 ToUpgrade { current: "1-1", required: "2-1" } Official { repo: "core" } a,a,b
+own Installed { version: "5-1" } Local a,a
+virt>=3 Installed { version: "installed" } Aur a,a
+conflicts ["old"] missing ["ghost"]"#;
+
+    /// What: Every status and source comes out of a fixed number of pacman calls.
+    ///
+    /// Inputs:
+    /// - Roots `a`, `ghost` (unknown) and `b`; batched `-Q`, `-Sl`, `-Si` and `-T` answers.
+    ///
+    /// Output:
+    /// - [`MIXED_RESOLUTION`] from five calls; the unknown root does not affect the others.
+    ///
+    /// Details:
+    /// - The same expectation holds for per-name queries, see
+    ///   `resolve_falls_back_to_single_queries`.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_batches_host_queries() {
+        use crate::test_support::{FakeReply, FakeTools};
+        let tools = FakeTools::new();
+        let records = sync_record("a", "lib own virt>=3 gone") + &sync_record("b", "lib>=4 new");
+        tools.canned(
+            "pacman",
+            &[
+                ("-Q", FakeReply::ok("lib 1-1\nold 1-1\nown 5-1\n")),
+                ("-Qu", FakeReply::ok("lib 1-1 -> 2-1\n")),
+                (
+                    "-Sl",
+                    FakeReply::ok("Core lib 2-1 [installed: 1-1]\nextra lib 1-9\nextra new 7-1\n"),
+                ),
+                (
+                    "-Si a ghost b",
+                    FakeReply::new(1, &records, "error: package 'ghost' was not found\n"),
+                ),
+                (
+                    "-T gone lib>=4 new virt virt>=3",
+                    FakeReply::new(127, "gone\nlib>=4\nnew\n", ""),
+                ),
+            ],
+            &FakeReply::fail(1, "unexpected call\n"),
+        );
+        let _path = tools.isolate_path();
+        assert_eq!(resolution_text(&["a", "ghost", "b"]), MIXED_RESOLUTION);
+        assert_eq!(tools.invocation_count("pacman"), 5);
+    }
+
+    /// What: Failed batches are replaced by one query per name with the same result.
+    ///
+    /// Inputs:
+    /// - The roots of `resolve_batches_host_queries`; `-Q`, `-Sl` and every batch fail.
+    ///
+    /// Output:
+    /// - [`MIXED_RESOLUTION`].
+    ///
+    /// Details:
+    /// - Covers the `-Qq` fallback, per-name `-Q`, `-Si` and per-dependency `-T`.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_falls_back_to_single_queries() {
+        use crate::test_support::{FakeReply, FakeTools};
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &single_replies(),
+            &FakeReply::fail(1, "error: database is busy\n"),
+        );
+        let _path = tools.isolate_path();
+        assert_eq!(resolution_text(&["a", "ghost", "b"]), MIXED_RESOLUTION);
+    }
+
+    /// What: Records next to an unexpected pacman error are not trusted.
+    ///
+    /// Inputs:
+    /// - A batch that prints a wrong record for `a` and a database error; correct single replies.
+    ///
+    /// Output:
+    /// - [`MIXED_RESOLUTION`].
+    ///
+    /// Details:
+    /// - A not-found line next to another error does not make the batch usable.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_distrusts_batch_with_other_errors() {
+        use crate::test_support::{FakeReply, FakeTools};
+        let tools = FakeTools::new();
+        let mut replies = single_replies();
+        replies.push((
+            "-Si a ghost b",
+            FakeReply::new(
+                1,
+                &sync_record("a", "wrong"),
+                "error: package 'ghost' was not found\nerror: could not open database\n",
+            ),
+        ));
+        tools.canned("pacman", &replies, &FakeReply::fail(1, ""));
+        let _path = tools.isolate_path();
+        assert_eq!(resolution_text(&["a", "ghost", "b"]), MIXED_RESOLUTION);
+    }
+
+    /// What: A single root that two repositories have is read like a root in a batch.
+    ///
+    /// Inputs:
+    /// - `-Si a` prints two records with different dependencies and conflicts.
+    ///
+    /// Output:
+    /// - Dependencies of the last record, conflicts of the first, from one `-Si` call.
+    ///
+    /// Details:
+    /// - Callers have seen this choice since 0.3.0.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_single_root_in_two_repositories() {
+        use crate::test_support::FakeReply;
+        let records = sync_record("a", "dep-first")
+            + "Repository      : core\nName            : a\nDepends On      : dep-last\nConflicts With  : other\n\n";
+        let tools = empty_system(&[
+            ("-Q", FakeReply::ok("old 1-1\nother 1-1\n")),
+            ("-Si a", FakeReply::ok(&records)),
+        ]);
+        let _path = tools.isolate_path();
+        let resolution = DependencyResolver::new()
+            .resolve(&[official("a")])
+            .expect("resolve");
+        let names: Vec<&str> = resolution
+            .dependencies
+            .iter()
+            .map(|dep| dep.name.as_str())
+            .collect();
+        assert_eq!(names, ["old", "dep-last"]);
+        assert_eq!(resolution.conflicts, ["old"]);
+    }
+
+    /// What: `extra/a` and `a` keep their own records.
+    ///
+    /// Inputs:
+    /// - Both roots; `extra/a` conflicts with `old`, the `a` from `core` with nothing.
+    ///
+    /// Output:
+    /// - Only `extra/a` requires the conflict entry; each root has its own dependency.
+    ///
+    /// Details:
+    /// - pacman prints `Name : a` for both, so one batch could not tell them apart.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_keeps_qualified_root_separate() {
+        use crate::test_support::FakeReply;
+        let qualified = sync_record("a", "dep-extra");
+        let bare = "Repository      : core\nName            : a\nDepends On      : dep-core\n\n";
+        let tools = empty_system(&[
+            ("-Q", FakeReply::ok("old 1-1\n")),
+            ("-Si extra/a a", FakeReply::ok(&(qualified.clone() + bare))),
+            ("-Si extra/a", FakeReply::ok(&qualified)),
+            ("-Si a", FakeReply::ok(bare)),
+        ]);
+        let _path = tools.isolate_path();
+        let resolution = DependencyResolver::new()
+            .resolve(&[official("extra/a"), official("a")])
+            .expect("resolve");
+        let parents = |name: &str| {
+            let dep = resolution.dependencies.iter().find(|dep| dep.name == name);
+            let mut parents = dep.expect(name).required_by.clone();
+            parents.dedup();
+            parents
+        };
+        assert_eq!(parents("old"), ["extra/a"]);
+        assert_eq!(parents("dep-extra"), ["extra/a"]);
+        assert_eq!(parents("dep-core"), ["a"]);
+    }
+
+    /// What: Without pacman every official root is missing and nothing fails.
+    ///
+    /// Inputs:
+    /// - Empty `PATH`; two official roots, one option-like, and one local root.
+    ///
+    /// Output:
+    /// - No dependencies; all three listed as missing.
+    ///
+    /// Details:
+    /// - None.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_without_pacman_reports_missing_roots() {
+        let tools = crate::test_support::FakeTools::new();
+        let _path = tools.isolate_path();
+        let mut local = official("loc");
+        local.source = PackageSource::Official {
+            repo: "local".to_string(),
+            arch: "x86_64".to_string(),
+        };
+        let resolution = DependencyResolver::new()
+            .resolve(&[official("a"), official("--help"), local])
+            .expect("resolve");
+        assert!(resolution.dependencies.is_empty());
+        assert_eq!(resolution.missing, ["a", "--help", "loc"]);
+    }
+
+    /// What: AUR conflicts and dependencies come from one helper answer.
+    ///
+    /// Inputs:
+    /// - Fake `paru` listing a conflict and a dependency for `aurx`.
+    ///
+    /// Output:
+    /// - The dependency is resolved; `paru` ran `--version` and `-Si` once each.
+    ///
+    /// Details:
+    /// - Before, the resolver asked twice for both.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_asks_helper_once_per_package() {
+        use crate::test_support::FakeReply;
+        let tools = empty_system(&[]);
+        tools.canned(
+            "paru",
+            &[
+                ("--version", FakeReply::ok("paru\n")),
+                (
+                    "-Si aurx",
+                    FakeReply::ok(
+                        "Name            : aurx\nDepends On      : glibc\nConflicts With  : other\n",
+                    ),
+                ),
+            ],
+            &FakeReply::fail(1, ""),
+        );
+        let _path = tools.isolate_path();
+        let resolution = DependencyResolver::new()
+            .resolve(&[
+                PackageRef::aur("aurx", "1-1"),
+                PackageRef::aur("other", "1-1"),
+            ])
+            .expect("resolve");
+        let names: Vec<&str> = resolution
+            .dependencies
+            .iter()
+            .map(|dep| dep.name.as_str())
+            .collect();
+        assert_eq!(names, ["other", "glibc"]);
+        assert_eq!(resolution.conflicts, ["other"]);
+        let asked = tools.invocations("paru");
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|args| args.join(" ") == "-Si -- aurx")
+                .count(),
+            1,
+            "{asked:?}"
+        );
+    }
+
+    /// What: A failed helper answer is not kept, and the helper is checked before each request.
+    ///
+    /// Inputs:
+    /// - Fake `paru` whose `-Si` always fails.
+    ///
+    /// Output:
+    /// - One `--version` and one `-Si` call for each of the two questions, in turn.
+    ///
+    /// Details:
+    /// - A helper that stops working between the questions gets no second request.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_checks_helper_before_each_request() {
+        use crate::test_support::FakeReply;
+        let tools = empty_system(&[]);
+        tools.canned(
+            "paru",
+            &[("--version", FakeReply::ok("paru\n"))],
+            &FakeReply::fail(1, "error: offline\n"),
+        );
+        let _path = tools.isolate_path();
+        let names = resolved_names(&PackageRef::aur("aurx", "1-1"), (false, false, false), None);
+        assert_eq!(names, Vec::<String>::new());
+        let first: Vec<String> = tools
+            .invocations("paru")
+            .into_iter()
+            .filter_map(|args| args.into_iter().next())
+            .collect();
+        assert_eq!(first, ["--version", "-Si", "--version", "-Si"]);
     }
 }

@@ -201,6 +201,8 @@
 mod arch;
 mod deptest;
 mod graph;
+mod host_facts;
+mod package_info;
 mod parse;
 mod pkgbuild;
 mod query;
@@ -208,6 +210,7 @@ mod resolve;
 mod reverse;
 mod source;
 mod srcinfo;
+mod sync_list;
 mod version;
 
 // Only the sandbox analyzer keeps a `DepTest` across lookups; deps-only builds would warn.

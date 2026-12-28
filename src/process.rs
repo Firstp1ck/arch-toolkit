@@ -20,7 +20,7 @@
 use std::io::{self, Read};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, Scope, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
@@ -636,6 +636,81 @@ impl ToolCommand {
             stderr,
         })
     }
+}
+
+/// What: A read-only tool query running on its own thread, see [`overlap`].
+///
+/// Inputs:
+/// - Built by [`overlap`].
+///
+/// Output:
+/// - [`Overlapped::join`] returns the query's result.
+///
+/// Details:
+/// - Keeps the query so that `join` can run it inline when no thread could be started.
+#[cfg_attr(
+    not(feature = "deps"),
+    allow(dead_code, reason = "only the deps feature uses it")
+)]
+pub struct Overlapped<'scope, T, F> {
+    /// Running thread; `None` when it could not be started.
+    handle: Option<ScopedJoinHandle<'scope, T>>,
+    /// The query itself.
+    run: F,
+}
+
+impl<T, F: Fn() -> T> Overlapped<'_, T, F> {
+    /// What: Wait for the query.
+    ///
+    /// Inputs:
+    /// - None.
+    ///
+    /// Output:
+    /// - The query's result.
+    ///
+    /// Details:
+    /// - Runs the query on the calling thread when its thread could not be started.
+    #[cfg_attr(
+        not(feature = "deps"),
+        allow(dead_code, reason = "only the deps feature uses it")
+    )]
+    pub fn join(self) -> T {
+        self.handle
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_else(self.run)
+    }
+}
+
+/// What: Start an independent read-only tool query while the caller runs another one.
+///
+/// Inputs:
+/// - `scope`: Thread scope that bounds the query's lifetime.
+/// - `run`: Query to run; every tool call in it keeps its own deadline.
+///
+/// Output:
+/// - [`Overlapped`] to join.
+///
+/// Details:
+/// - The caller's `tracing` subscriber and span also apply on the new thread, so logs do not
+///   depend on whether a query was overlapped.
+#[cfg_attr(
+    not(feature = "deps"),
+    allow(dead_code, reason = "only the deps feature uses it")
+)]
+pub fn overlap<'scope, T, F>(scope: &'scope Scope<'scope, '_>, run: F) -> Overlapped<'scope, T, F>
+where
+    T: Send + 'scope,
+    F: Fn() -> T + Copy + Send + 'scope,
+{
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let span = tracing::Span::current();
+    let handle = std::thread::Builder::new()
+        .name("atk-query".to_string())
+        .spawn_scoped(scope, move || {
+            tracing::dispatcher::with_default(&dispatch, || span.in_scope(run))
+        })
+        .ok();
+    Overlapped { handle, run }
 }
 
 /// What: Start a thread draining one pipe into a capped buffer.
