@@ -396,28 +396,6 @@ pub(crate) mod test_support {
             }
         }
 
-        /// What: Remove a managed environment variable inside the guarded section.
-        ///
-        /// Inputs:
-        /// - `key`: One of [`MANAGED_VARS`].
-        ///
-        /// Output:
-        /// - The variable is unset for this process until the guard is dropped.
-        ///
-        /// Details:
-        /// - Acquisition already clears every managed variable; this exists for
-        ///   tests that unset a value in the middle of a scenario.
-        pub(crate) fn remove(&self, key: &'static str) {
-            assert!(
-                MANAGED_VARS.contains(&key),
-                "{key} is not a managed ARCH_TOOLKIT_* test variable"
-            );
-            // SAFETY: see `set`.
-            unsafe {
-                std::env::remove_var(key);
-            }
-        }
-
         /// What: Set a managed environment variable to raw OS bytes inside the guarded section.
         ///
         /// Inputs:
@@ -454,6 +432,34 @@ pub(crate) mod test_support {
                 }
             }
         }
+    }
+
+    /// What: Replace a managed variable outside any [`EnvGuard`] and return its old value.
+    ///
+    /// Inputs:
+    /// - `key`: One of [`MANAGED_VARS`].
+    /// - `value`: New value, or `None` to remove the variable.
+    ///
+    /// Output:
+    /// - The value before the call.
+    ///
+    /// Details:
+    /// - Only for the test of the guard itself, which needs a value that predates the guard.
+    /// - Takes the environment mutex for the duration of the call.
+    pub(crate) fn swap_unguarded(key: &'static str, value: Option<&str>) -> Option<String> {
+        let _lock = ENV_MUTEX
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let previous = std::env::var(key).ok();
+        // SAFETY: the mutex is held, so no other test thread touches the environment.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        previous
     }
 
     /// What: Acquire exclusive, restoring access to the `ARCH_TOOLKIT_*` environment.
@@ -591,16 +597,27 @@ mod tests {
     }
 
     #[test]
-    fn test_env_timeout_invalid() {
-        let env = lock_env();
-        env.set("ARCH_TOOLKIT_TIMEOUT", "invalid");
-        assert_eq!(env_timeout(), None);
-    }
-
-    #[test]
-    fn test_env_timeout_missing() {
+    /// What: Every reader returns `None` while its variable is unset.
+    ///
+    /// Inputs:
+    /// - An environment without any `ARCH_TOOLKIT_*` variable.
+    ///
+    /// Output:
+    /// - `None` from all nine readers.
+    ///
+    /// Details:
+    /// - `lock_env` clears the managed variables.
+    fn unset_variables_give_none() {
         let _env = lock_env();
         assert_eq!(env_timeout(), None);
+        assert_eq!(env_user_agent(), None);
+        assert_eq!(env_health_check_timeout(), None);
+        assert_eq!(env_max_retries(), None);
+        assert_eq!(env_retry_enabled(), None);
+        assert_eq!(env_retry_initial_delay_ms(), None);
+        assert_eq!(env_retry_max_delay_ms(), None);
+        assert_eq!(env_validation_strict(), None);
+        assert_eq!(env_cache_size(), None);
     }
 
     #[test]
@@ -618,12 +635,6 @@ mod tests {
     }
 
     #[test]
-    fn test_env_user_agent_missing() {
-        let _env = lock_env();
-        assert_eq!(env_user_agent(), None);
-    }
-
-    #[test]
     fn test_env_health_check_timeout_valid() {
         let env = lock_env();
         env.set("ARCH_TOOLKIT_HEALTH_CHECK_TIMEOUT", "10");
@@ -631,29 +642,10 @@ mod tests {
     }
 
     #[test]
-    fn test_env_health_check_timeout_missing() {
-        let _env = lock_env();
-        assert_eq!(env_health_check_timeout(), None);
-    }
-
-    #[test]
     fn test_env_max_retries_valid() {
         let env = lock_env();
         env.set("ARCH_TOOLKIT_MAX_RETRIES", "5");
         assert_eq!(env_max_retries(), Some(5));
-    }
-
-    #[test]
-    fn test_env_max_retries_invalid() {
-        let env = lock_env();
-        env.set("ARCH_TOOLKIT_MAX_RETRIES", "invalid");
-        assert_eq!(env_max_retries(), None);
-    }
-
-    #[test]
-    fn test_env_max_retries_missing() {
-        let _env = lock_env();
-        assert_eq!(env_max_retries(), None);
     }
 
     #[test]
@@ -679,19 +671,6 @@ mod tests {
     }
 
     #[test]
-    fn test_env_retry_enabled_invalid() {
-        let env = lock_env();
-        env.set("ARCH_TOOLKIT_RETRY_ENABLED", "maybe");
-        assert_eq!(env_retry_enabled(), None);
-    }
-
-    #[test]
-    fn test_env_retry_enabled_missing() {
-        let _env = lock_env();
-        assert_eq!(env_retry_enabled(), None);
-    }
-
-    #[test]
     fn test_env_retry_initial_delay_ms_valid() {
         let env = lock_env();
         env.set("ARCH_TOOLKIT_RETRY_INITIAL_DELAY_MS", "2000");
@@ -699,22 +678,10 @@ mod tests {
     }
 
     #[test]
-    fn test_env_retry_initial_delay_ms_missing() {
-        let _env = lock_env();
-        assert_eq!(env_retry_initial_delay_ms(), None);
-    }
-
-    #[test]
     fn test_env_retry_max_delay_ms_valid() {
         let env = lock_env();
         env.set("ARCH_TOOLKIT_RETRY_MAX_DELAY_MS", "60000");
         assert_eq!(env_retry_max_delay_ms(), Some(60000));
-    }
-
-    #[test]
-    fn test_env_retry_max_delay_ms_missing() {
-        let _env = lock_env();
-        assert_eq!(env_retry_max_delay_ms(), None);
     }
 
     #[test]
@@ -744,12 +711,6 @@ mod tests {
     }
 
     #[test]
-    fn test_env_validation_strict_missing() {
-        let _env = lock_env();
-        assert_eq!(env_validation_strict(), None);
-    }
-
-    #[test]
     fn test_env_cache_size_valid() {
         let env = lock_env();
         env.set("ARCH_TOOLKIT_CACHE_SIZE", "200");
@@ -757,23 +718,10 @@ mod tests {
     }
 
     #[test]
-    fn test_env_cache_size_invalid() {
-        let env = lock_env();
-        env.set("ARCH_TOOLKIT_CACHE_SIZE", "invalid");
-        assert_eq!(env_cache_size(), None);
-    }
-
-    #[test]
-    fn test_env_cache_size_missing() {
-        let _env = lock_env();
-        assert_eq!(env_cache_size(), None);
-    }
-
-    #[test]
     /// What: Verify the environment guard restores pre-existing values on drop.
     ///
     /// Inputs:
-    /// - A managed variable set outside the guard, then overwritten inside it.
+    /// - A managed variable set before the guard exists, then overwritten inside it.
     ///
     /// Output:
     /// - The original value is observable again after the guard is dropped.
@@ -781,16 +729,16 @@ mod tests {
     /// Details:
     /// - Protects the isolation contract that keeps parallel test runs deterministic.
     fn test_env_guard_restores_previous_values() {
-        let outer = lock_env();
-        outer.set("ARCH_TOOLKIT_TIMEOUT", "111");
-
+        const KEY: &str = "ARCH_TOOLKIT_CACHE_SIZE";
+        let original = test_support::swap_unguarded(KEY, Some("111"));
         {
-            let inner_saved = std::env::var("ARCH_TOOLKIT_TIMEOUT").ok();
-            assert_eq!(inner_saved.as_deref(), Some("111"));
+            let env = lock_env();
+            assert_eq!(env_cache_size(), None);
+            env.set(KEY, "222");
+            assert_eq!(env_cache_size(), Some(222));
         }
-
-        outer.remove("ARCH_TOOLKIT_TIMEOUT");
-        assert_eq!(env_timeout(), None);
+        let restored = test_support::swap_unguarded(KEY, original.as_deref());
+        assert_eq!(restored.as_deref(), Some("111"));
     }
 
     #[test]

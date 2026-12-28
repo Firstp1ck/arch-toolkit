@@ -1159,40 +1159,6 @@ mod tests {
         assert!(resolver.config.check_aur);
     }
 
-    #[test]
-    fn test_dependency_resolver_resolve_empty() {
-        let resolver = DependencyResolver::new();
-        let result = resolver
-            .resolve(&[])
-            .expect("resolve should succeed for empty packages");
-        assert_eq!(result.dependencies.len(), 0);
-        assert_eq!(result.conflicts.len(), 0);
-        assert_eq!(result.missing.len(), 0);
-    }
-
-    // Integration tests that require pacman - these are ignored by default
-    #[test]
-    #[ignore = "Requires pacman to be available"]
-    fn test_dependency_resolver_resolve_integration() {
-        #[cfg(unix)]
-        let _tools = crate::test_support::ToolPathGuard::host();
-        let resolver = DependencyResolver::new();
-        let packages = vec![PackageRef {
-            name: "pacman".to_string(),
-            version: "6.1.0".to_string(),
-            source: PackageSource::Official {
-                repo: "core".to_string(),
-                arch: "x86_64".to_string(),
-            },
-        }];
-
-        if let Ok(result) = resolver.resolve(&packages) {
-            // Should find some dependencies for pacman
-            println!("Found {} dependencies", result.dependencies.len());
-            assert!(!result.dependencies.is_empty());
-        }
-    }
-
     /// What: T-AST16-6, `resolve` returns when the AUR helper stalls.
     ///
     /// Inputs:

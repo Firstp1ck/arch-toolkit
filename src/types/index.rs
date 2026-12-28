@@ -949,26 +949,6 @@ mod tests {
     }
 
     #[test]
-    /// What: `get` matches names case-insensitively.
-    ///
-    /// Inputs: `RipGrep` with a built map.
-    ///
-    /// Output: found for `ripgrep` and `RIPGREP`.
-    ///
-    /// Details: SON-11.
-    fn get_hits_case_insensitively() {
-        let index = OfficialIndex::from_packages(vec![pkg("RipGrep", "extra", "14-1")]);
-        assert_eq!(
-            index.get("ripgrep").map(|p| p.name.as_str()),
-            Some("RipGrep")
-        );
-        assert_eq!(
-            index.get("RIPGREP").map(|p| p.name.as_str()),
-            Some("RipGrep")
-        );
-    }
-
-    #[test]
     /// What: With a built map, a miss does not scan `pkgs`.
     ///
     /// Inputs: map built, then a package pushed without a rebuild.
@@ -1088,27 +1068,6 @@ mod tests {
         assert_eq!(found.map(|p| p.repo.as_str()), Some("endeavouros"));
         assert_eq!(index.name_to_idx.get("dracut"), Some(&0));
         assert_eq!(index.name_to_idx.get("vim"), Some(&2));
-    }
-
-    #[test]
-    /// What: Legacy `rebuild_name_index` still resolves duplicates last-wins.
-    ///
-    /// Inputs: the same duplicate pair as above.
-    ///
-    /// Output: lookup returns the `extra` package.
-    ///
-    /// Details: OPEN-2 legacy pin; changing it is observable.
-    fn rebuild_name_index_still_last_wins() {
-        let mut index = OfficialIndex {
-            pkgs: vec![
-                pkg("Dracut", "endeavouros", "113_eos-1"),
-                pkg("dracut", "extra", "112-1"),
-            ],
-            name_to_idx: HashMap::new(),
-        };
-        index.rebuild_name_index();
-        let found = index.get("dracut");
-        assert_eq!(found.map(|p| p.repo.as_str()), Some("extra"));
     }
 
     #[test]

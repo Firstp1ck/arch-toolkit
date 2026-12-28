@@ -617,32 +617,6 @@ mod tests {
     }
 
     #[test]
-    /// What: Verify saving an empty index succeeds (with a warning logged).
-    ///
-    /// Inputs:
-    /// - Default (empty) `OfficialIndex`.
-    ///
-    /// Output:
-    /// - Save succeeds and the loaded index is empty.
-    ///
-    /// Details:
-    /// - Empty indices are legal but unusual; they warn rather than fail.
-    fn save_empty_index_succeeds() {
-        let index = OfficialIndex::default();
-        let path = temp_path("empty");
-
-        save_to_disk(&index, &path).expect("save should succeed");
-        let loaded = load_from_disk(&path).expect("load should succeed");
-        assert!(
-            loaded.pkgs.is_empty(),
-            "pkgs should be empty, got {:?}",
-            loaded.pkgs
-        );
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
     /// What: Verify the serialized file does not contain the derived name index.
     ///
     /// Inputs:

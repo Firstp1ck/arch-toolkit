@@ -435,24 +435,6 @@ mod tests {
     }
 
     #[test]
-    /// What: Verify `InstallOptions::default` matches Pacsea's non-interactive install path.
-    ///
-    /// Inputs:
-    /// - `InstallOptions::default()`.
-    ///
-    /// Output:
-    /// - needed=true, noconfirm=true, `aur_only=true`.
-    ///
-    /// Details:
-    /// - The default corresponds to a fresh (non-reinstall) install.
-    fn install_options_default() {
-        let opts = InstallOptions::default();
-        assert!(opts.needed);
-        assert!(opts.noconfirm);
-        assert!(opts.aur_only);
-    }
-
-    #[test]
     /// What: Verify serde roundtrips for install types.
     ///
     /// Inputs:

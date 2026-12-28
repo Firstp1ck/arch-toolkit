@@ -251,173 +251,6 @@ mod tests {
         assert!(!is_system_package(""));
     }
 
-    #[test]
-    /// What: Test `determine_dependency_source` with installed core package.
-    ///
-    /// Inputs:
-    /// - Mock pacman -Qi output for a core package.
-    ///
-    /// Output:
-    /// - Returns `(DependencySource::Official { repo: "core" }, true)`.
-    ///
-    /// Details:
-    /// - Tests parsing of pacman -Qi output for installed core packages.
-    fn test_determine_dependency_source_installed_core() {
-        // This test would require mocking Command, which is complex
-        // Instead, we test the parsing logic separately
-        let sample_output = "Repository      : core\nName            : glibc\n";
-        let mut found_repo = None;
-        for line in sample_output.lines() {
-            if line.starts_with("Repository")
-                && let Some(colon_pos) = line.find(':')
-            {
-                let repo = line[colon_pos + 1..].trim().to_lowercase();
-                let is_core = repo == "core";
-                found_repo = Some((repo, is_core));
-                break;
-            }
-        }
-        assert_eq!(found_repo, Some(("core".to_string(), true)));
-    }
-
-    #[test]
-    /// What: Test `determine_dependency_source` with installed extra package.
-    ///
-    /// Inputs:
-    /// - Mock pacman -Qi output for an extra package.
-    ///
-    /// Output:
-    /// - Returns `(DependencySource::Official { repo: "extra" }, false)`.
-    ///
-    /// Details:
-    /// - Tests parsing of pacman -Qi output for installed extra packages.
-    fn test_determine_dependency_source_installed_extra() {
-        let sample_output = "Repository      : extra\nName            : firefox\n";
-        let mut found_repo = None;
-        for line in sample_output.lines() {
-            if line.starts_with("Repository")
-                && let Some(colon_pos) = line.find(':')
-            {
-                let repo = line[colon_pos + 1..].trim().to_lowercase();
-                let is_core = repo == "core";
-                found_repo = Some((repo, is_core));
-                break;
-            }
-        }
-        assert_eq!(found_repo, Some(("extra".to_string(), false)));
-    }
-
-    #[test]
-    /// What: Test `determine_dependency_source` with installed local package.
-    ///
-    /// Inputs:
-    /// - Mock pacman -Qi output for a local package.
-    ///
-    /// Output:
-    /// - Returns `(DependencySource::Local, false)`.
-    ///
-    /// Details:
-    /// - Tests parsing of pacman -Qi output for local packages.
-    fn test_determine_dependency_source_installed_local() {
-        let sample_output = "Repository      : local\nName            : custom-package\n";
-        let mut found_repo = None;
-        for line in sample_output.lines() {
-            if line.starts_with("Repository")
-                && let Some(colon_pos) = line.find(':')
-            {
-                let repo = line[colon_pos + 1..].trim().to_lowercase();
-                if repo == "local" || repo.is_empty() {
-                    found_repo = Some("local");
-                    break;
-                }
-            }
-        }
-        assert_eq!(found_repo, Some("local"));
-    }
-
-    #[test]
-    /// What: Test `determine_dependency_source` with uninstalled official package.
-    ///
-    /// Inputs:
-    /// - Mock pacman -Si output for an official package.
-    ///
-    /// Output:
-    /// - Returns `(DependencySource::Official { repo }, is_core)`.
-    ///
-    /// Details:
-    /// - Tests parsing of pacman -Si output for uninstalled official packages.
-    fn test_determine_dependency_source_not_installed_official() {
-        let sample_output = "Repository      : extra\nName            : firefox\n";
-        let mut found_repo = None;
-        for line in sample_output.lines() {
-            if line.starts_with("Repository")
-                && let Some(colon_pos) = line.find(':')
-            {
-                let repo = line[colon_pos + 1..].trim().to_lowercase();
-                let is_core = repo == "core";
-                found_repo = Some((repo, is_core));
-                break;
-            }
-        }
-        assert_eq!(found_repo, Some(("extra".to_string(), false)));
-    }
-
-    #[test]
-    /// What: Test `determine_dependency_source` fallback behavior.
-    ///
-    /// Inputs:
-    /// - Package name that triggers fallback logic.
-    ///
-    /// Output:
-    /// - Returns reasonable defaults based on `is_system_package()`.
-    ///
-    /// Details:
-    /// - Tests fallback when pacman commands fail or repository cannot be determined.
-    fn test_determine_dependency_source_fallback() {
-        // Test fallback logic: if is_system_package returns true, should default to core
-        let is_core = is_system_package("glibc");
-        assert!(is_core);
-        let expected_repo = if is_core { "core" } else { "extra" };
-        assert_eq!(expected_repo, "core");
-
-        // Test fallback logic: if is_system_package returns false, should default to extra
-        let is_core = is_system_package("firefox");
-        assert!(!is_core);
-        let expected_repo = if is_core { "core" } else { "extra" };
-        assert_eq!(expected_repo, "extra");
-    }
-
-    #[test]
-    /// What: Test parsing repository field from pacman output.
-    ///
-    /// Inputs:
-    /// - Various pacman output formats.
-    ///
-    /// Output:
-    /// - Correctly extracts repository name and determines if core.
-    ///
-    /// Details:
-    /// - Tests edge cases in parsing pacman output.
-    fn test_parse_repository_field() {
-        let test_cases = vec![
-            ("Repository      : core", ("core", true)),
-            ("Repository      : extra", ("extra", false)),
-            ("Repository      : community", ("community", false)),
-            ("Repository      : local", ("local", false)),
-            ("Repository: core", ("core", true)),
-            ("Repository : extra", ("extra", false)),
-        ];
-
-        for (input, (expected_repo, expected_is_core)) in test_cases {
-            if let Some(colon_pos) = input.find(':') {
-                let repo = input[colon_pos + 1..].trim().to_lowercase();
-                let is_core = repo == "core";
-                assert_eq!(repo, expected_repo);
-                assert_eq!(is_core, expected_is_core);
-            }
-        }
-    }
-
     // Integration tests that require pacman - these are ignored by default
     #[test]
     #[ignore = "Requires pacman to be available"]
@@ -591,6 +424,48 @@ mod origin_tests {
                 determine_dependency_source(name, &installed(name)),
                 expect(name)
             );
+        }
+    }
+
+    #[test]
+    /// What: A package that is not installed gets its repository from the sync databases.
+    ///
+    /// Inputs:
+    /// - Empty installed set; `pacman -Si` answers for `glibc` (core), `ripgrep` (extra) and
+    ///   `odd` (no `Repository` field), and not-found for `aurpkg`.
+    ///
+    /// Output:
+    /// - `core` with the core flag, `extra` without it, `extra` as the assumed repository, `Aur`.
+    ///
+    /// Details:
+    /// - Only `core` may set the flag.
+    fn not_installed_package_uses_sync_repository() {
+        let tools = FakeTools::new();
+        tools.canned(
+            "pacman",
+            &[
+                (
+                    "-Si glibc",
+                    FakeReply::ok("Repository      : core\nName            : glibc\n"),
+                ),
+                (
+                    "-Si ripgrep",
+                    FakeReply::ok("Repository      : extra\nName            : ripgrep\n"),
+                ),
+                ("-Si odd", FakeReply::ok("Name            : odd\n")),
+            ],
+            &FakeReply::fail(1, "error: package 'aurpkg' was not found\n"),
+        );
+        let _path = tools.isolate_path();
+        let official = |repo: &str| DependencySource::Official { repo: repo.into() };
+        let none: HashSet<String> = HashSet::new();
+        for (name, expected) in [
+            ("glibc", (official("core"), true)),
+            ("ripgrep", (official("extra"), false)),
+            ("odd", (official("extra"), false)),
+            ("aurpkg", (DependencySource::Aur, false)),
+        ] {
+            assert_eq!(determine_dependency_source(name, &none), expected, "{name}");
         }
     }
 }

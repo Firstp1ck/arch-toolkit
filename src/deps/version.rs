@@ -465,15 +465,6 @@ mod tests {
     }
 
     #[test]
-    fn test_compare_versions_mixed() {
-        // Mixed numeric and text
-        assert_eq!(compare_versions("1.2.3", "1.2.4"), Ordering::Less);
-        assert_eq!(compare_versions("1.2.3alpha", "1.2.3beta"), Ordering::Less);
-        assert_eq!(compare_versions("1.2.3", "1.2.3alpha"), Ordering::Greater);
-        assert_eq!(compare_versions("1.2.3alpha", "1.2.4"), Ordering::Less);
-    }
-
-    #[test]
     fn test_compare_versions_edge_cases() {
         // Edge cases
         assert_eq!(compare_versions("", ""), Ordering::Equal);

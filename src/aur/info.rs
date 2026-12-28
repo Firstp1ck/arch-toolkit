@@ -492,114 +492,45 @@ mod tests {
         assert_eq!(packages.len(), 0);
     }
 
-    #[test]
-    fn test_info_parses_valid_response() {
-        let json = json!({
-            "results": [
-                {
-                    "Name": "yay",
-                    "Version": "12.3.4-1",
-                    "Description": "AUR helper",
-                    "URL": "https://github.com/Jguer/yay",
-                    "License": ["MIT"],
-                    "Groups": [],
-                    "Provides": [],
-                    "Depends": ["git", "go"],
-                    "MakeDepends": ["git"],
-                    "OptDepends": ["sudo: privilege escalation"],
-                    "Conflicts": [],
-                    "Replaces": [],
-                    "Maintainer": "someuser",
-                    "FirstSubmitted": 1_234_567_890,
-                    "LastModified": 1_234_567_891,
-                    "Popularity": 3.0,
-                    "NumVotes": 100,
-                    "OutOfDate": null
-                }
-            ]
-        });
-
-        let results = json
-            .get("results")
-            .and_then(Value::as_array)
-            .expect("test JSON should have results array");
-        let mut packages = Vec::new();
-
-        for pkg in results {
-            let name = s(pkg, "Name");
-            if name.is_empty() {
-                continue;
-            }
-
-            let version = s(pkg, "Version");
-            let description = s(pkg, "Description");
-            let url = s(pkg, "URL");
-
-            let licenses = arrs(pkg, &["License", "Licenses"]);
-            let groups = arrs(pkg, &["Groups", "Group"]);
-            let provides = arrs(pkg, &["Provides"]);
-            let depends = arrs(pkg, &["Depends"]);
-            let make_depends = arrs(pkg, &["MakeDepends"]);
-            let opt_depends = arrs(pkg, &["OptDepends"]);
-            let conflicts = arrs(pkg, &["Conflicts"]);
-            let replaces = arrs(pkg, &["Replaces"]);
-
-            let maintainer_str = s(pkg, "Maintainer");
-            let maintainer = if maintainer_str.is_empty() {
-                None
-            } else {
-                Some(maintainer_str)
-            };
-
-            let first_submitted = pkg
-                .get("FirstSubmitted")
-                .and_then(Value::as_i64)
-                .filter(|&ts| ts > 0);
-            let last_modified = pkg
-                .get("LastModified")
-                .and_then(Value::as_i64)
-                .filter(|&ts| ts > 0);
-
-            let popularity = pkg.get("Popularity").and_then(Value::as_f64);
-            let num_votes = u64_of(pkg, &["NumVotes", "Votes"]);
-
-            let out_of_date = pkg
-                .get("OutOfDate")
-                .and_then(Value::as_i64)
-                .and_then(|ts| u64::try_from(ts).ok())
-                .filter(|&ts| ts > 0);
-
-            let orphaned = maintainer.is_none();
-
-            packages.push(AurPackageDetails {
-                name,
-                version,
-                description,
-                url,
-                licenses,
-                groups,
-                provides,
-                depends,
-                make_depends,
-                opt_depends,
-                conflicts,
-                replaces,
-                maintainer,
-                first_submitted,
-                last_modified,
-                popularity,
-                num_votes,
-                out_of_date,
-                orphaned,
-            });
-        }
-
-        assert_eq!(packages.len(), 1);
-        assert_eq!(packages[0].name, "yay");
-        assert_eq!(packages[0].version, "12.3.4-1");
-        assert_eq!(packages[0].depends, vec!["git", "go"]);
-        assert_eq!(packages[0].opt_depends, vec!["sudo: privilege escalation"]);
-        assert_eq!(packages[0].num_votes, Some(100));
+    #[tokio::test]
+    /// What: Every field of an info row reaches the returned details.
+    ///
+    /// Inputs:
+    /// - One maintained row with all fields and one orphaned row with a name only.
+    ///
+    /// Output:
+    /// - The first package with all its values; the second one orphaned.
+    ///
+    /// Details:
+    /// - Goes through the real request path; compared as JSON because the type has no `PartialEq`.
+    async fn info_maps_every_field() {
+        let body = json!({"results": [
+            {"Name": "yay", "Version": "12.3.4-1", "Description": "AUR helper",
+             "URL": "https://example.invalid/yay", "License": ["MIT"], "Groups": ["tools"],
+             "Provides": ["yay-cli"], "Depends": ["git", "go"], "MakeDepends": ["make"],
+             "OptDepends": ["sudo: privilege escalation"], "Conflicts": ["yay-bin"],
+             "Replaces": ["yaourt"], "Maintainer": "someuser", "FirstSubmitted": 1_234_567_890,
+             "LastModified": 1_234_567_891, "Popularity": 3.0, "NumVotes": 100,
+             "OutOfDate": 1_234_567_892},
+            {"Name": "old"}
+        ]});
+        let packages = info_with_body(&body.to_string()).await.expect("info");
+        assert_eq!(packages.len(), 2);
+        assert_eq!(
+            serde_json::to_value(&packages[0]).expect("serialize"),
+            json!({
+                "name": "yay", "version": "12.3.4-1", "description": "AUR helper",
+                "url": "https://example.invalid/yay", "licenses": ["MIT"], "groups": ["tools"],
+                "provides": ["yay-cli"], "depends": ["git", "go"], "make_depends": ["make"],
+                "opt_depends": ["sudo: privilege escalation"], "conflicts": ["yay-bin"],
+                "replaces": ["yaourt"], "maintainer": "someuser",
+                "first_submitted": 1_234_567_890, "last_modified": 1_234_567_891,
+                "popularity": 3.0, "num_votes": 100, "out_of_date": 1_234_567_892,
+                "orphaned": false
+            })
+        );
+        assert!(packages[1].orphaned);
+        assert_eq!(packages[1].maintainer, None);
     }
 
     #[tokio::test]
